@@ -309,23 +309,28 @@ pub async fn collect_turn_stream_bounded(
                     on_delta(&delta);
                     text.push_str(&delta);
                 }
-                // Preserve exact part order and bind thought_signature to its text block.
-                match blocks.last_mut() {
-                    Some(ContentBlock::Text {
-                        text: existing,
-                        thought_signature: existing_sig,
-                    }) if existing_sig.is_none() => {
-                        existing.push_str(&delta);
-                        if thought_signature.is_some() {
-                            *existing_sig = thought_signature;
+                // Preserve exact original part boundaries: never merge a signed Gemini part
+                // into a preceding unsigned text block.
+                if thought_signature.is_some() {
+                    blocks.push(ContentBlock::Text {
+                        text: delta,
+                        thought_signature,
+                    });
+                } else {
+                    match blocks.last_mut() {
+                        Some(ContentBlock::Text {
+                            text: existing,
+                            thought_signature: None,
+                        }) => {
+                            existing.push_str(&delta);
                         }
-                    }
-                    _ => {
-                        if !delta.is_empty() || thought_signature.is_some() {
-                            blocks.push(ContentBlock::Text {
-                                text: delta,
-                                thought_signature,
-                            });
+                        _ => {
+                            if !delta.is_empty() {
+                                blocks.push(ContentBlock::Text {
+                                    text: delta,
+                                    thought_signature: None,
+                                });
+                            }
                         }
                     }
                 }

@@ -2,7 +2,7 @@
 
 use crate::ProviderError;
 use petunia_types::{CanonicalMessage, CanonicalRole, ContentBlock, ModelOrigin};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
 /// Cross-provider replay adapter (`SPEC.md` §5):
 /// - Replays `OpaqueReasoning`, `thought_signature`, and native `provider_call_id` ONLY when
@@ -10,16 +10,15 @@ use std::collections::{HashMap, HashSet};
 /// - Strips foreign opaque reasoning blocks cleanly (never stringifies into assistant text).
 /// - Clears foreign `provider_call_id` and `thought_signature` so cross-provider replays
 ///   always use canonical normalized `^[A-Za-z0-9_-]{1,64}$` `call_id`s.
-/// - Forbids switching providers while ANY tool-call batch is still open (unanswered `call_id`s),
-///   including ordinary non-thinking tool calls and batches with unknown origin.
+/// - Tracks EVERY pending tool call's individual origin (supporting multiple open batches or
+///   repeated IDs) and forbids switching providers while ANY foreign or unknown-origin call
+///   remains unanswered.
 pub fn adapt_messages_for_origin(
     messages: &[CanonicalMessage],
     target_origin: &ModelOrigin,
 ) -> Result<Vec<CanonicalMessage>, ProviderError> {
-    let mut pending_calls: HashSet<String> = HashSet::new();
-    let mut open_batch_origin: Option<ModelOrigin> = None;
-    let mut open_batch_unknown_origin = false;
-    let mut call_origins: HashMap<String, Option<ModelOrigin>> = HashMap::new();
+    let mut pending_call_origins: HashMap<String, VecDeque<Option<ModelOrigin>>> = HashMap::new();
+    let mut result_origin_queues: HashMap<String, VecDeque<Option<ModelOrigin>>> = HashMap::new();
 
     for msg in messages {
         let inferred_origin = msg.origin.clone().or_else(|| {
@@ -29,44 +28,38 @@ pub fn adapt_messages_for_origin(
             })
         });
 
-        let mut msg_opened_calls = false;
         for block in &msg.blocks {
             match block {
                 ContentBlock::ToolCall { call_id, .. } => {
-                    pending_calls.insert(call_id.clone());
-                    call_origins.insert(call_id.clone(), inferred_origin.clone());
-                    msg_opened_calls = true;
+                    pending_call_origins
+                        .entry(call_id.clone())
+                        .or_default()
+                        .push_back(inferred_origin.clone());
+                    result_origin_queues
+                        .entry(call_id.clone())
+                        .or_default()
+                        .push_back(inferred_origin.clone());
                 }
                 ContentBlock::ToolResult { call_id, .. } => {
-                    pending_calls.remove(call_id);
+                    if let Some(q) = pending_call_origins.get_mut(call_id) {
+                        q.pop_front();
+                        if q.is_empty() {
+                            pending_call_origins.remove(call_id);
+                        }
+                    }
                 }
                 ContentBlock::OpaqueReasoning { .. } | ContentBlock::Text { .. } => {}
             }
         }
-
-        if msg_opened_calls {
-            match &inferred_origin {
-                Some(orig) => {
-                    open_batch_origin = Some(orig.clone());
-                    open_batch_unknown_origin = false;
-                }
-                None => {
-                    open_batch_origin = None;
-                    open_batch_unknown_origin = true;
-                }
-            }
-        }
-
-        if pending_calls.is_empty() {
-            open_batch_origin = None;
-            open_batch_unknown_origin = false;
-        }
     }
 
-    if !pending_calls.is_empty()
-        && (open_batch_unknown_origin || open_batch_origin.as_ref() != Some(target_origin))
-    {
-        return Err(ProviderError::OpenToolBatchSwitchForbidden);
+    // Reject if ANY unanswered tool call has unknown origin or a different origin than target.
+    for origins in pending_call_origins.values() {
+        for orig in origins {
+            if orig.as_ref() != Some(target_origin) {
+                return Err(ProviderError::OpenToolBatchSwitchForbidden);
+            }
+        }
     }
 
     let mut out = Vec::with_capacity(messages.len());
@@ -86,7 +79,6 @@ pub fn adapt_messages_for_origin(
                     if origin == target_origin {
                         filtered_blocks.push(block.clone());
                     }
-                    // Foreign opaque reasoning is stripped silently, never stringified.
                 }
                 ContentBlock::Text {
                     text,
@@ -131,11 +123,12 @@ pub fn adapt_messages_for_origin(
                     is_error,
                     content,
                 } => {
-                    let result_same_origin = call_origins
-                        .get(call_id)
-                        .and_then(|o| o.as_ref())
-                        .or(msg_origin)
-                        == Some(target_origin);
+                    let matched_origin = result_origin_queues
+                        .get_mut(call_id)
+                        .and_then(|q| q.pop_front())
+                        .flatten();
+                    let result_same_origin =
+                        matched_origin.as_ref().or(msg_origin) == Some(target_origin);
                     filtered_blocks.push(ContentBlock::ToolResult {
                         call_id: call_id.clone(),
                         provider_call_id: if result_same_origin {
@@ -225,7 +218,6 @@ mod tests {
             },
         ];
 
-        // Same origin preserves opaque reasoning, signatures, and provider_call_id.
         let same = adapt_messages_for_origin(&history, &anthropic).unwrap();
         assert_eq!(same[1].blocks.len(), 3);
         assert!(matches!(
@@ -244,7 +236,6 @@ mod tests {
             } if pid == "weird:raw/id"
         ));
 
-        // Foreign origin strips opaque reasoning, signatures, and foreign provider_call_id.
         let foreign = adapt_messages_for_origin(&history, &openai).unwrap();
         assert_eq!(foreign[1].blocks.len(), 2);
         assert!(matches!(
@@ -274,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn forbids_provider_switch_with_open_ordinary_tool_batch() {
+    fn forbids_provider_switch_when_earlier_foreign_call_remains_open() {
         let anthropic = ModelOrigin {
             provider: "anthropic".into(),
             api_protocol: ApiProtocol::AnthropicMessages,
@@ -285,18 +276,30 @@ mod tests {
             api_protocol: ApiProtocol::OpenAiResponses,
             model: "gpt-5.2".into(),
         };
-        // No OpaqueReasoning block at all — ordinary tool call batch only!
-        let history = vec![CanonicalMessage {
-            role: CanonicalRole::Assistant,
-            origin: Some(anthropic),
-            blocks: vec![ContentBlock::ToolCall {
-                call_id: "tc_1".into(),
-                provider_call_id: None,
-                name: "read_file".into(),
-                arguments: json!({}),
-                thought_signature: None,
-            }],
-        }];
+        let history = vec![
+            CanonicalMessage {
+                role: CanonicalRole::Assistant,
+                origin: Some(anthropic),
+                blocks: vec![ContentBlock::ToolCall {
+                    call_id: "tc_foreign_open".into(),
+                    provider_call_id: None,
+                    name: "read_file".into(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                }],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::Assistant,
+                origin: Some(openai.clone()),
+                blocks: vec![ContentBlock::ToolCall {
+                    call_id: "tc_same_open".into(),
+                    provider_call_id: None,
+                    name: "read_other".into(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                }],
+            },
+        ];
         let err = adapt_messages_for_origin(&history, &openai).unwrap_err();
         assert!(matches!(err, ProviderError::OpenToolBatchSwitchForbidden));
     }

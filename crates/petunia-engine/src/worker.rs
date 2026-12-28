@@ -4,26 +4,27 @@ use crate::executor::RunExecutor;
 use crate::tools::ToolExecutor;
 use petunia_db::{DbDoorbell, DoorbellEvent, PetuniaDb, CHANNEL_RUNS, CHANNEL_SIGNALS};
 use petunia_providers::ProviderRegistry;
-use petunia_types::PetuniaConfig;
+use petunia_types::{redact_sensitive_text, PetuniaConfig};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 /// Active worker pool backed by Postgres `FOR UPDATE SKIP LOCKED`, a dedicated `PgListener`
-/// doorbell, authorized live in-flight cancellation routing + reconnect reconciliation,
-/// expired-lease reaping, and bounded SIGTERM step drain.
+/// doorbell, revocable authorized live cancellation wakeups + reconnect reconciliation,
+/// expired-lease reaping, supervised worker `JoinSet`, and bounded SIGTERM step drain.
 pub struct WorkerPool {
     db: PetuniaDb,
     config: Arc<PetuniaConfig>,
     providers: Arc<ProviderRegistry>,
     tools: Arc<dyn ToolExecutor>,
     worker_prefix: String,
-    active_cancels: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+    active_cancels: Arc<Mutex<HashMap<Uuid, Arc<Notify>>>>,
 }
 
 impl WorkerPool {
@@ -44,7 +45,10 @@ impl WorkerPool {
         }
     }
 
-    pub async fn run_until_shutdown(self, shutdown: CancellationToken) {
+    /// Runs the worker pool until `shutdown` is triggered, OR returns `Err(...)` immediately if
+    /// any worker task exits or panics unexpectedly so the supervisor can fail loudly instead of
+    /// serving `/health` with dead workers.
+    pub async fn run_until_shutdown(self, shutdown: CancellationToken) -> Result<(), String> {
         let wakeup = Arc::new(Notify::new());
 
         // 1. Dedicated non-pooled PgListener doorbell for runs + authorized live cancel signals.
@@ -62,7 +66,6 @@ impl WorkerPool {
                     }
                     match DbDoorbell::connect(&db_url, &[CHANNEL_RUNS, CHANNEL_SIGNALS]).await {
                         Ok(mut bell) => {
-                            // Always rescan queued runs AND active cancel signals after LISTEN!
                             wakeup.notify_waiters();
                             reconcile_active_cancels(&db, &active_cancels).await;
 
@@ -78,8 +81,8 @@ impl WorkerPool {
                                                 && let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await
                                             {
                                                 let guard = active_cancels.lock().await;
-                                                if let Some(tok) = guard.get(&run_id) {
-                                                    tok.cancel();
+                                                if let Some(notify) = guard.get(&run_id) {
+                                                    notify.notify_waiters();
                                                 }
                                             }
                                         }
@@ -136,8 +139,8 @@ impl WorkerPool {
             })
         };
 
-        // 3. Worker consumers.
-        let mut worker_handles = Vec::with_capacity(self.config.worker.concurrency);
+        // 3. Continuously supervised worker consumers in a JoinSet.
+        let mut worker_set: JoinSet<String> = JoinSet::new();
         for slot in 0..self.config.worker.concurrency {
             let worker_id = format!("{}-slot-{}", self.worker_prefix, slot);
             let db = self.db.clone();
@@ -148,13 +151,13 @@ impl WorkerPool {
             let active_cancels = self.active_cancels.clone();
             let shutdown = shutdown.clone();
 
-            worker_handles.push(tokio::spawn(async move {
+            worker_set.spawn(async move {
                 let executor = RunExecutor::new(db.clone(), config.clone(), providers, tools);
                 let poll_interval = Duration::from_secs(config.worker.poll_fallback_seconds);
 
                 loop {
                     if shutdown.is_cancelled() {
-                        return;
+                        return worker_id;
                     }
                     match db
                         .claim_next_primary_run(&worker_id, config.worker.lease_seconds)
@@ -162,20 +165,18 @@ impl WorkerPool {
                     {
                         Ok(Some(lease)) => {
                             let run_id = lease.run_id;
-                            let cancel_tok = CancellationToken::new();
+                            let cancel_notify = Arc::new(Notify::new());
                             {
                                 let mut guard = active_cancels.lock().await;
-                                guard.insert(run_id, cancel_tok.clone());
+                                guard.insert(run_id, cancel_notify.clone());
                             }
 
-                            // Reconcile once right after registration in case a cancel arrived
-                            // between claim and registration.
                             if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
-                                cancel_tok.cancel();
+                                cancel_notify.notify_waiters();
                             }
 
                             let outcome = executor
-                                .execute_claimed_run(lease.clone(), cancel_tok, shutdown.clone())
+                                .execute_claimed_run(lease.clone(), cancel_notify, shutdown.clone())
                                 .await;
 
                             {
@@ -186,12 +187,13 @@ impl WorkerPool {
                             match outcome {
                                 Ok(o) => info!(%run_id, ?o, "run finished"),
                                 Err(e) => {
-                                    warn!(%run_id, error = %e, "unrecoverable run error; transitioning run to failed");
+                                    let safe_err = redact_sensitive_text(&e.to_string());
+                                    warn!(%run_id, error = %safe_err, "unrecoverable run error; transitioning run to failed");
                                     let _ = db
                                         .fail_run_fenced(
                                             &lease,
                                             lease.turn_count,
-                                            &json!({"code": "engine_error", "message": e.to_string()}),
+                                            &json!({"code": "engine_error", "message": safe_err}),
                                         )
                                         .await;
                                 }
@@ -200,7 +202,7 @@ impl WorkerPool {
                         }
                         Ok(None) => {
                             tokio::select! {
-                                _ = shutdown.cancelled() => return,
+                                _ = shutdown.cancelled() => return worker_id,
                                 _ = wakeup.notified() => {}
                                 _ = tokio::time::sleep(poll_interval) => {}
                             }
@@ -208,46 +210,83 @@ impl WorkerPool {
                         Err(e) => {
                             warn!(%worker_id, error = %e, "claim loop error");
                             tokio::select! {
-                                _ = shutdown.cancelled() => return,
+                                _ = shutdown.cancelled() => return worker_id,
                                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                             }
                         }
                     }
                 }
-            }));
+            });
         }
 
-        // Wait for shutdown signal, then wait bounded drain period for workers to finish current step.
-        shutdown.cancelled().await;
+        // Continuously observe worker JoinSet while waiting for shutdown so any worker panic
+        // triggers immediate pool failure instead of silently wedging a user's queue!
+        let mut fatal_worker_err: Option<String> = None;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    break;
+                }
+                joined = worker_set.join_next() => {
+                    match joined {
+                        Some(Ok(wid)) => {
+                            if !shutdown.is_cancelled() {
+                                error!(worker_id = %wid, "worker exited unexpectedly; initiating shutdown");
+                                fatal_worker_err = Some(format!("worker `{wid}` exited unexpectedly"));
+                                shutdown.cancel();
+                                break;
+                            }
+                        }
+                        Some(Err(join_err)) => {
+                            error!(error = %join_err, "worker task panicked; initiating shutdown");
+                            fatal_worker_err = Some(format!("worker task panicked: {join_err}"));
+                            shutdown.cancel();
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        // Wait bounded drain period for remaining workers to finish their current step.
         let drain_limit = Duration::from_secs(self.config.server.graceful_drain_seconds);
         let _ = tokio::time::timeout(drain_limit, async {
-            for h in worker_handles {
-                let _ = h.await;
+            while let Some(res) = worker_set.join_next().await {
+                if let Err(join_err) = res {
+                    error!(error = %join_err, "worker task panicked during drain");
+                    if fatal_worker_err.is_none() {
+                        fatal_worker_err = Some(format!("worker panicked during drain: {join_err}"));
+                    }
+                }
             }
         })
         .await;
 
+        worker_set.abort_all();
         doorbell_handle.abort();
         reaper_handle.abort();
+
+        if let Some(err) = fatal_worker_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 }
 
-/// Checks Postgres for authorized pending cancel signals across every locally running run.
-/// Called on initial `PgListener` connect and after every reconnect (`ResyncRequired`).
 async fn reconcile_active_cancels(
     db: &PetuniaDb,
-    active_cancels: &Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+    active_cancels: &Arc<Mutex<HashMap<Uuid, Arc<Notify>>>>,
 ) {
-    let entries: Vec<(Uuid, CancellationToken)> = {
+    let entries: Vec<(Uuid, Arc<Notify>)> = {
         let guard = active_cancels.lock().await;
-        guard.iter().map(|(id, tok)| (*id, tok.clone())).collect()
+        guard.iter().map(|(id, n)| (*id, n.clone())).collect()
     };
 
-    for (run_id, tok) in entries {
-        if !tok.is_cancelled()
-            && let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await
-        {
-            tok.cancel();
+    for (run_id, notify) in entries {
+        if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
+            notify.notify_waiters();
         }
     }
 }

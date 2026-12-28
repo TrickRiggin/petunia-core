@@ -221,6 +221,8 @@ CREATE TABLE effect_claims (
     arguments_sha256 TEXT NOT NULL,
     ownership_mode TEXT NOT NULL CHECK (ownership_mode IN ('engine', 'broker_passthrough')),
     is_final_reply BOOLEAN NOT NULL DEFAULT false,
+    last_worker_id TEXT,
+    last_lease_epoch BIGINT,
     status TEXT NOT NULL CHECK (status IN (
         'pending_confirmation', 'claimed', 'dispatching',
         'retryable', 'reconciliation_required', 'completed', 'failed', 'not_executed'
@@ -479,10 +481,13 @@ CREATE TRIGGER trg_tool_calls_append_only
 BEFORE UPDATE OR DELETE ON tool_calls
 FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
--- Trigger 4: effect_claims identity lock, terminal immutability & audited reconciliation guard
+-- Trigger 4: effect_claims identity lock, lease-fenced updates, terminal immutability & admin reconciliation guard
 CREATE OR REPLACE FUNCTION fn_effect_claims_guard() RETURNS TRIGGER AS $$
 DECLARE
     res_action TEXT;
+    res_operator TEXT;
+    res_evidence TEXT;
+    evidence_changed BOOLEAN;
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'effect_claims rows cannot be deleted';
@@ -499,32 +504,78 @@ BEGIN
         RAISE EXCEPTION 'effect_claims identity columns are immutable';
     END IF;
 
+    evidence_changed := (
+        NEW.external_receipt_id IS DISTINCT FROM OLD.external_receipt_id
+        OR NEW.provider_mutation_count IS DISTINCT FROM OLD.provider_mutation_count
+        OR NEW.outbound_message_count IS DISTINCT FROM OLD.outbound_message_count
+        OR NEW.safe_output IS DISTINCT FROM OLD.safe_output
+        OR NEW.safe_error IS DISTINCT FROM OLD.safe_error
+        OR NEW.confirmation_challenge IS DISTINCT FROM OLD.confirmation_challenge
+        OR NEW.completed_at IS DISTINCT FROM OLD.completed_at
+    );
+
+    -- Terminal claims are completely immutable.
     IF OLD.status IN ('completed', 'not_executed') THEN
         IF NEW.status IS DISTINCT FROM OLD.status
-           OR NEW.external_receipt_id IS DISTINCT FROM OLD.external_receipt_id
-           OR NEW.provider_mutation_count IS DISTINCT FROM OLD.provider_mutation_count
-           OR NEW.outbound_message_count IS DISTINCT FROM OLD.outbound_message_count
-           OR NEW.safe_output IS DISTINCT FROM OLD.safe_output
-           OR NEW.safe_error IS DISTINCT FROM OLD.safe_error
-           OR NEW.confirmation_challenge IS DISTINCT FROM OLD.confirmation_challenge
+           OR evidence_changed
            OR NEW.resolution IS DISTINCT FROM OLD.resolution
-           OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at
-           OR NEW.completed_at IS DISTINCT FROM OLD.completed_at THEN
+           OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at THEN
             RAISE EXCEPTION 'effect_claim % is terminal (%) and immutable',
                 OLD.effect_claim_id, OLD.status;
         END IF;
+        RETURN NEW;
     END IF;
 
-    IF OLD.status = 'reconciliation_required'
-       AND NEW.status IS DISTINCT FROM 'reconciliation_required' THEN
+    -- Reconciliation-parked claims: evidence cannot be mutated without audited active-admin resolution.
+    IF OLD.status = 'reconciliation_required' THEN
+        IF NEW.status = 'reconciliation_required' THEN
+            IF evidence_changed OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at THEN
+                RAISE EXCEPTION 'effect_claim % evidence cannot be modified while remaining in reconciliation_required',
+                    OLD.effect_claim_id;
+            END IF;
+            IF NEW.resolution IS DISTINCT FROM OLD.resolution THEN
+                IF NEW.resolution IS NULL OR jsonb_typeof(NEW.resolution) <> 'object' THEN
+                    RAISE EXCEPTION 'effect_claim % keep_open resolution must be a JSON object', OLD.effect_claim_id;
+                END IF;
+                res_action := COALESCE(NEW.resolution->>'action', '');
+                res_operator := lower(COALESCE(BTRIM(NEW.resolution->>'operator'), ''));
+                res_evidence := COALESCE(BTRIM(NEW.resolution->>'evidence'), BTRIM(NEW.resolution->>'reason'), '');
+                IF res_action <> 'keep_open' OR res_evidence = ''
+                   OR NOT EXISTS (
+                       SELECT 1 FROM users u
+                       WHERE u.email = res_operator AND u.status = 'active' AND u.authority = 'admin'
+                   ) THEN
+                    RAISE EXCEPTION 'effect_claim % keep_open requires active admin operator and evidence/reason',
+                        OLD.effect_claim_id;
+                END IF;
+            END IF;
+            RETURN NEW;
+        END IF;
+
         IF NEW.resolution IS NULL
            OR jsonb_typeof(NEW.resolution) <> 'object'
-           OR COALESCE(BTRIM(NEW.resolution->>'operator'), '') = ''
            OR NEW.reconciled_at IS NULL THEN
             RAISE EXCEPTION 'effect_claim % cannot leave reconciliation_required without audited operator resolution and reconciled_at',
                 OLD.effect_claim_id;
         END IF;
+
         res_action := COALESCE(NEW.resolution->>'action', '');
+        res_operator := lower(COALESCE(BTRIM(NEW.resolution->>'operator'), ''));
+        res_evidence := COALESCE(BTRIM(NEW.resolution->>'evidence'), BTRIM(NEW.resolution->>'reason'), '');
+
+        IF res_operator = '' OR res_evidence = '' THEN
+            RAISE EXCEPTION 'effect_claim % reconciliation requires active admin operator and non-empty evidence/reason',
+                OLD.effect_claim_id;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM users u
+            WHERE u.email = res_operator AND u.status = 'active' AND u.authority = 'admin'
+        ) THEN
+            RAISE EXCEPTION 'effect_claim % reconciliation operator (%) must be an active admin',
+                OLD.effect_claim_id, res_operator;
+        END IF;
+
         IF NOT (
             (res_action = 'confirm_completed' AND NEW.status = 'completed')
             OR (res_action = 'confirm_not_executed' AND NEW.status = 'not_executed')
@@ -532,6 +583,30 @@ BEGIN
             RAISE EXCEPTION 'effect_claim % invalid reconciliation action (%) for target status (%)',
                 OLD.effect_claim_id, res_action, NEW.status;
         END IF;
+
+        RETURN NEW;
+    END IF;
+
+    -- Reaper / crash-park path: dispatching -> reconciliation_required with unchanged evidence.
+    IF OLD.status = 'dispatching' AND NEW.status = 'reconciliation_required' THEN
+        IF evidence_changed THEN
+            RAISE EXCEPTION 'effect_claim % cannot alter evidence when parking into reconciliation_required',
+                OLD.effect_claim_id;
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    -- All other mutations on non-terminal claims require an active unexpired lease on the owning run.
+    IF NOT EXISTS (
+        SELECT 1 FROM runs r
+        WHERE r.run_id = OLD.run_id
+          AND r.status = 'running'
+          AND r.lease_expires_at > clock_timestamp()
+          AND (NEW.last_lease_epoch IS NULL OR r.lease_epoch = NEW.last_lease_epoch)
+          AND (NEW.last_worker_id IS NULL OR r.lease_owner = NEW.last_worker_id)
+    ) THEN
+        RAISE EXCEPTION 'effect_claim % mutation rejected: owning run % has no matching active unexpired lease',
+            OLD.effect_claim_id, OLD.run_id;
     END IF;
 
     RETURN NEW;
@@ -542,20 +617,36 @@ CREATE TRIGGER trg_effect_claims_guard
 BEFORE UPDATE OR DELETE ON effect_claims
 FOR EACH ROW EXECUTE FUNCTION fn_effect_claims_guard();
 
--- Trigger 4b: effect_claim_attempts identity immutability & no-delete guard
+-- Trigger 4b: effect_claim_attempts lease-fenced insert/update & identity immutability guard
 CREATE OR REPLACE FUNCTION fn_effect_claim_attempts_guard() RETURNS TRIGGER AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'effect_claim_attempts rows cannot be deleted';
     END IF;
 
-    IF OLD.attempt_id IS DISTINCT FROM NEW.attempt_id
-       OR OLD.effect_claim_id IS DISTINCT FROM NEW.effect_claim_id
-       OR OLD.attempt_no IS DISTINCT FROM NEW.attempt_no
-       OR OLD.worker_id IS DISTINCT FROM NEW.worker_id
-       OR OLD.lease_epoch IS DISTINCT FROM NEW.lease_epoch
-       OR OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
-        RAISE EXCEPTION 'effect_claim_attempts identity columns are immutable';
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.attempt_id IS DISTINCT FROM NEW.attempt_id
+           OR OLD.effect_claim_id IS DISTINCT FROM NEW.effect_claim_id
+           OR OLD.attempt_no IS DISTINCT FROM NEW.attempt_no
+           OR OLD.worker_id IS DISTINCT FROM NEW.worker_id
+           OR OLD.lease_epoch IS DISTINCT FROM NEW.lease_epoch
+           OR OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
+            RAISE EXCEPTION 'effect_claim_attempts identity columns are immutable';
+        END IF;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM effect_claims ec
+        JOIN runs r ON r.run_id = ec.run_id
+        WHERE ec.effect_claim_id = NEW.effect_claim_id
+          AND r.status = 'running'
+          AND r.lease_epoch = NEW.lease_epoch
+          AND r.lease_owner = NEW.worker_id
+          AND r.lease_expires_at > clock_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'effect_claim_attempts % rejected: worker (%) epoch (%) does not hold active unexpired lease',
+            NEW.effect_claim_id, NEW.worker_id, NEW.lease_epoch;
     END IF;
 
     RETURN NEW;
@@ -563,7 +654,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER trg_effect_claim_attempts_guard
-BEFORE UPDATE OR DELETE ON effect_claim_attempts
+BEFORE INSERT OR UPDATE OR DELETE ON effect_claim_attempts
 FOR EACH ROW EXECUTE FUNCTION fn_effect_claim_attempts_guard();
 
 -- Trigger 5: user_memory anti-poisoning / add-only provenance guard

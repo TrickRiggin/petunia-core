@@ -12,6 +12,7 @@ use petunia_types::{
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::str::FromStr;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -249,7 +250,21 @@ impl ModelProvider for OpenAiResponsesProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let (tx, rx) = mpsc::channel(2);
+                    let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
+                    return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
+                }
+                r = tokio::time::timeout(Duration::from_secs(15), resp.text()) => {
+                    match r {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => format!("error reading error body: {e}"),
+                        Err(_) => "timed out reading provider error body".to_string(),
+                    }
+                }
+            };
             return Err(ProviderError::ApiStatus {
                 status: status.as_u16(),
                 body: text,
@@ -265,6 +280,8 @@ impl ModelProvider for OpenAiResponsesProvider {
             let mut parser = SseParser::new();
             let mut provider_request_id = header_req_id;
             let mut latest_usage: Option<NormalizedUsage> = None;
+            let mut refusal_buf = String::new();
+            let mut saw_refusal = false;
 
             if provider_request_id.is_some() {
                 let _ = tx
@@ -278,6 +295,7 @@ impl ModelProvider for OpenAiResponsesProvider {
             loop {
                 let next_chunk = tokio::select! {
                     biased;
+                    _ = tx.closed() => return,
                     _ = cancel.cancelled() => {
                         let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
                         return;
@@ -343,8 +361,38 @@ impl ModelProvider for OpenAiResponsesProvider {
                                     .await;
                             }
                         }
+                        "response.refusal.delta" => {
+                            saw_refusal = true;
+                            if let Some(d) = val.get("delta").and_then(Value::as_str) {
+                                refusal_buf.push_str(d);
+                            }
+                        }
+                        "response.refusal.done" => {
+                            saw_refusal = true;
+                            if let Some(r) = val.get("refusal").and_then(Value::as_str)
+                                && refusal_buf.is_empty()
+                            {
+                                refusal_buf.push_str(r);
+                            }
+                        }
                         "response.output_item.done" => {
                             if let Some(item) = val.get("item") {
+                                // Check for refusal content blocks inside message items.
+                                if let Some(contents) = item.get("content").and_then(Value::as_array)
+                                {
+                                    for c in contents {
+                                        if c.get("type").and_then(Value::as_str) == Some("refusal")
+                                        {
+                                            saw_refusal = true;
+                                            if let Some(r) =
+                                                c.get("refusal").and_then(Value::as_str)
+                                                && refusal_buf.is_empty()
+                                            {
+                                                refusal_buf.push_str(r);
+                                            }
+                                        }
+                                    }
+                                }
                                 match item.get("type").and_then(Value::as_str) {
                                     Some("reasoning") => {
                                         let _ = tx
@@ -365,12 +413,13 @@ impl ModelProvider for OpenAiResponsesProvider {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
-                                        let args_raw = item
-                                            .get("arguments")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("{}");
-                                        if let Ok(arguments) =
-                                            serde_json::from_str::<Value>(args_raw)
+                                        // Require explicit string `arguments` parsing to a JSON object;
+                                        // never fabricate `{}` when `arguments` is missing/non-string.
+                                        if let Some(args_raw) =
+                                            item.get("arguments").and_then(Value::as_str)
+                                            && let Ok(arguments) =
+                                                serde_json::from_str::<Value>(args_raw)
+                                            && arguments.is_object()
                                             && !name.is_empty()
                                             && !raw_call_id.is_empty()
                                         {
@@ -441,6 +490,30 @@ impl ModelProvider for OpenAiResponsesProvider {
                                 let _ = tx.send(Ok(TurnEvent::UsageSnapshot(normalized))).await;
                             }
 
+                            // Also inspect response.output for any refusal content parts.
+                            if let Some(outputs) = resp_obj.get("output").and_then(Value::as_array)
+                            {
+                                for item in outputs {
+                                    if let Some(contents) =
+                                        item.get("content").and_then(Value::as_array)
+                                    {
+                                        for c in contents {
+                                            if c.get("type").and_then(Value::as_str)
+                                                == Some("refusal")
+                                            {
+                                                saw_refusal = true;
+                                                if let Some(r) =
+                                                    c.get("refusal").and_then(Value::as_str)
+                                                    && refusal_buf.is_empty()
+                                                {
+                                                    refusal_buf.push_str(r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if ev_type == "response.failed" || resp_status == "failed" {
                                 let err_msg = resp_obj
                                     .get("error")
@@ -449,6 +522,20 @@ impl ModelProvider for OpenAiResponsesProvider {
                                 let _ = tx
                                     .send(Err(ProviderError::Stream {
                                         message: err_msg,
+                                        provider_request_id,
+                                        partial_usage: latest_usage.map(Box::new),
+                                    }))
+                                    .await;
+                                return;
+                            } else if saw_refusal {
+                                let reason = if refusal_buf.trim().is_empty() {
+                                    "openai response refusal".to_string()
+                                } else {
+                                    format!("openai refusal: {}", refusal_buf.trim())
+                                };
+                                let _ = tx
+                                    .send(Err(ProviderError::Refusal {
+                                        reason,
                                         provider_request_id,
                                         partial_usage: latest_usage.map(Box::new),
                                     }))

@@ -14,7 +14,7 @@ use petunia_engine::{
 };
 use petunia_providers::{OpenAiResponsesProvider, ProviderRegistry};
 use petunia_types::{
-    ApiProtocol, Authority, AuxiliaryModelConfig, CompactionConfig, CostCompleteness,
+    AdminScope, ApiProtocol, Authority, AuxiliaryModelConfig, CompactionConfig, CostCompleteness,
     DatabaseConfig, EffectClass, ModelPricing, ModelSpec, PetuniaConfig, PricingTable,
     RolesModelConfig, RunKind, RunStatus, ServerConfig, SignalType, ToolDefinition,
     TranscriptRole, UserScope, UserStatus, WorkerConfig,
@@ -371,8 +371,8 @@ impl BarrierToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for BarrierToolExecutor {
-    async fn list_tools(&self, _authority: Authority) -> Vec<ToolDefinition> {
-        vec![
+    async fn list_tools(&self, authority: Authority) -> Vec<ToolDefinition> {
+        let mut tools = vec![
             ToolDefinition {
                 name: "read_status".into(),
                 description: "Read status".into(),
@@ -388,7 +388,15 @@ impl ToolExecutor for BarrierToolExecutor {
                 description: "Write item".into(),
                 input_schema: json!({"type":"object"}),
             },
-        ]
+        ];
+        if authority == Authority::Admin {
+            tools.push(ToolDefinition {
+                name: "admin_only_write".into(),
+                description: "Admin-only write".into(),
+                input_schema: json!({"type":"object"}),
+            });
+        }
+        tools
     }
 
     async fn classify_tool(&self, external_name: &str) -> (String, EffectClass) {
@@ -508,16 +516,35 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
         .unwrap();
 
     // Claim so initial User transcript row is materialized.
-    let _lease = db.claim_next_primary_run("w1", 60).await.unwrap().unwrap();
+    let lease = db.claim_next_primary_run("w1", 60).await.unwrap().unwrap();
 
-    // Cross-user UserScope cannot read Alice's conversation!
-    let cross = db
-        .get_conversation_scoped(
-            &UserScope::new(&admin.email, Authority::Admin),
-            enq.conversation_id,
+    // Cross-user UserScope cannot read Alice's conversation, run, transcript, or usage!
+    let bob_scope = UserScope::new(&admin.email, Authority::Admin);
+    assert!(db.get_conversation_scoped(&bob_scope, enq.conversation_id).await.is_err());
+    assert!(db.get_run_scoped(&bob_scope, enq.run_id).await.unwrap().is_none());
+    assert!(db.load_full_transcript_for_audit_scoped(&bob_scope, enq.conversation_id).await.is_err());
+    assert!(db.summarize_usage_for_run_scoped(&bob_scope, enq.run_id).await.is_err());
+    // AdminScope requires Authority::Admin and explicitly grants privileged governance access!
+    assert!(AdminScope::try_new(&alice.email, Authority::Employee).is_err());
+    let admin_scope = AdminScope::try_new(&admin.email, Authority::Admin).unwrap();
+    assert!(db.get_run_admin(&admin_scope, enq.run_id).await.unwrap().is_some());
+
+    // Tampered RunLease with mismatched conversation_id is rejected by lock_fenced_run!
+    let mut forged_lease = lease.clone();
+    forged_lease.conversation_id = Uuid::now_v7();
+    assert!(matches!(
+        db.append_transcript_fenced(
+            &forged_lease,
+            RunKind::Primary,
+            1,
+            TranscriptRole::Assistant,
+            &json!([{"type":"text","text":"forged"}]),
+            None,
+            Some(5),
         )
-        .await;
-    assert!(cross.is_err());
+        .await,
+        Err(DbError::LeaseLost { .. })
+    ));
 
     // Trigger: requests.source_capture & initial_user_message immutable
     assert!(
@@ -549,7 +576,7 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
             .is_err()
     );
 
-    // Trigger: effect_claims strict audited reconciliation & terminal evidence immutability
+    // Trigger: effect_claims strict admin-audited reconciliation, lease fencing & terminal immutability
     sqlx::query(
         "INSERT INTO effect_claims (effect_claim_id, run_id, request_id, effect_key, canonical_tool_id, arguments_sha256, ownership_mode, status)
          VALUES ('ec-1', $1, 'req-1', 'k1', 'write_rec', 'abc', 'engine', 'reconciliation_required')",
@@ -559,6 +586,13 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
     .await
     .unwrap();
 
+    // Mutating evidence while remaining in reconciliation_required is blocked!
+    assert!(
+        sqlx::query("UPDATE effect_claims SET external_receipt_id = 'forged' WHERE effect_claim_id = 'ec-1'")
+            .execute(db.pool())
+            .await
+            .is_err()
+    );
     // Arbitrary resolution JSON rejected!
     assert!(
         sqlx::query(
@@ -568,12 +602,30 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
         .await
         .is_err()
     );
-    // Audited resolution with matching action + operator succeeds!
+    // Non-admin operator rejected!
+    assert!(
+        sqlx::query(
+            "UPDATE effect_claims SET status = 'completed', resolution = '{\"action\":\"confirm_completed\",\"operator\":\"alice@example.com\",\"evidence\":\"tried\"}'::jsonb, reconciled_at = now() WHERE effect_claim_id = 'ec-1'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err()
+    );
+    // Active admin without evidence/reason rejected!
+    assert!(
+        sqlx::query(
+            "UPDATE effect_claims SET status = 'completed', resolution = '{\"action\":\"confirm_completed\",\"operator\":\"admin@example.com\"}'::jsonb, reconciled_at = now() WHERE effect_claim_id = 'ec-1'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err()
+    );
+    // Audited active admin resolution WITH evidence succeeds!
     sqlx::query(
         "UPDATE effect_claims
          SET status = 'completed',
              external_receipt_id = 'rcpt-orig',
-             resolution = '{\"action\":\"confirm_completed\",\"operator\":\"admin@example.com\"}'::jsonb,
+             resolution = '{\"action\":\"confirm_completed\",\"operator\":\"admin@example.com\",\"evidence\":\"verified receipt in ERP\"}'::jsonb,
              reconciled_at = now(),
              completed_at = now()
          WHERE effect_claim_id = 'ec-1'",
@@ -589,7 +641,7 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
             .is_err()
     );
 
-    // effect_claim_attempts CHECK (idempotency_key = effect_claim_id) + immutable identity trigger
+    // effect_claim_attempts CHECK (idempotency_key = effect_claim_id) + lease-fenced trigger
     assert!(
         sqlx::query(
             "INSERT INTO effect_claim_attempts (effect_claim_id, attempt_no, worker_id, lease_epoch, idempotency_key, phase)
@@ -599,6 +651,17 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
         .await
         .is_err()
     );
+    // Stale worker/epoch rejected at trigger level!
+    assert!(
+        sqlx::query(
+            "INSERT INTO effect_claim_attempts (effect_claim_id, attempt_no, worker_id, lease_epoch, idempotency_key, phase)
+             VALUES ('ec-1', 1, 'stale-worker', 99, 'ec-1', 'claimed')",
+        )
+        .execute(db.pool())
+        .await
+        .is_err()
+    );
+    // Active lease owner + epoch succeeds!
     sqlx::query(
         "INSERT INTO effect_claim_attempts (effect_claim_id, attempt_no, worker_id, lease_epoch, idempotency_key, phase)
          VALUES ('ec-1', 1, 'w1', 1, 'ec-1', 'claimed')",
@@ -852,7 +915,7 @@ async fn test_3_frozen_prefix_stability_across_restart_demotion_and_exact_ai_usa
     let lease1 = db.claim_next_primary_run("w1", 60).await.unwrap().unwrap();
     let exec1 = RunExecutor::new(db.clone(), cfg.clone(), providers.clone(), Arc::new(BarrierToolExecutor::simple()));
     assert_eq!(
-        exec1.execute_claimed_run(lease1, CancellationToken::new(), CancellationToken::new()).await.unwrap(),
+        exec1.execute_claimed_run(lease1, Arc::new(Notify::new()), CancellationToken::new()).await.unwrap(),
         ExecutionOutcome::Completed
     );
 
@@ -874,7 +937,7 @@ async fn test_3_frozen_prefix_stability_across_restart_demotion_and_exact_ai_usa
     let lease2 = db.claim_next_primary_run("w2-after-restart", 60).await.unwrap().unwrap();
     let exec2 = RunExecutor::new(db.clone(), cfg.clone(), providers.clone(), Arc::new(BarrierToolExecutor::simple()));
     assert_eq!(
-        exec2.execute_claimed_run(lease2, CancellationToken::new(), CancellationToken::new()).await.unwrap(),
+        exec2.execute_claimed_run(lease2, Arc::new(Notify::new()), CancellationToken::new()).await.unwrap(),
         ExecutionOutcome::Completed
     );
 
@@ -899,7 +962,7 @@ async fn test_3_frozen_prefix_stability_across_restart_demotion_and_exact_ai_usa
     let lease3 = db.claim_next_primary_run("w3", 60).await.unwrap().unwrap();
     let exec3 = RunExecutor::new(db.clone(), cfg, providers, Arc::new(BarrierToolExecutor::simple()));
     assert_eq!(
-        exec3.execute_claimed_run(lease3, CancellationToken::new(), CancellationToken::new()).await.unwrap(),
+        exec3.execute_claimed_run(lease3, Arc::new(Notify::new()), CancellationToken::new()).await.unwrap(),
         ExecutionOutcome::Completed
     );
 
@@ -915,7 +978,10 @@ async fn test_3_frozen_prefix_stability_across_restart_demotion_and_exact_ai_usa
     );
     assert!(bodies[3]["input"][0].to_string().contains("common_skill"));
 
-    let summary = db.summarize_usage_for_run(enq1.run_id).await.unwrap();
+    let summary = db
+        .summarize_usage_for_run_scoped(&UserScope::new("alice@example.com", Authority::Employee), enq1.run_id)
+        .await
+        .unwrap();
     assert_eq!(summary.call_count, 2);
     assert_eq!(summary.cache_read_tokens, Some(3800));
     assert_eq!(summary.cache_write_tokens, Some(200));
@@ -1044,7 +1110,7 @@ async fn test_4_compaction_conversation_wide_pins_and_malformed_summary_rejectio
         Arc::new(BarrierToolExecutor::simple()),
     );
     assert_eq!(
-        executor.execute_claimed_run(lease2, CancellationToken::new(), CancellationToken::new()).await.unwrap(),
+        executor.execute_claimed_run(lease2, Arc::new(Notify::new()), CancellationToken::new()).await.unwrap(),
         ExecutionOutcome::Completed
     );
 
@@ -1164,7 +1230,7 @@ async fn test_5_safe_boundary_steer_final_reply_cancel_rbac_and_reconciliation_w
     let run_id = enq.run_id;
     let handle = tokio::spawn(async move {
         exec_clone
-            .execute_claimed_run(lease, CancellationToken::new(), CancellationToken::new())
+            .execute_claimed_run(lease, Arc::new(Notify::new()), CancellationToken::new())
             .await
     });
 
@@ -1302,7 +1368,7 @@ async fn test_5_safe_boundary_steer_final_reply_cancel_rbac_and_reconciliation_w
     let run2 = enq2.run_id;
     let h2 = tokio::spawn(async move {
         exec2
-            .execute_claimed_run(lease2, CancellationToken::new(), CancellationToken::new())
+            .execute_claimed_run(lease2, Arc::new(Notify::new()), CancellationToken::new())
             .await
     });
 
@@ -1324,8 +1390,9 @@ async fn test_5_safe_boundary_steer_final_reply_cancel_rbac_and_reconciliation_w
     assert_eq!(h2.await.unwrap().unwrap(), ExecutionOutcome::ReconciliationRequired);
     assert_eq!(write_hits.load(Ordering::SeqCst), 1);
 
+    // Deterministic lookup specifically targeting w2 (never relying on identical transaction timestamps!)
     let w2_status: String = sqlx::query_scalar(
-        "SELECT status FROM tool_calls WHERE run_id = $1 AND external_tool_name = 'write_item' ORDER BY created_at DESC LIMIT 1",
+        "SELECT status FROM tool_calls WHERE run_id = $1 AND tool_call_id LIKE '%_w2'",
     )
     .bind(run2)
     .fetch_one(db.pool())
@@ -1381,7 +1448,7 @@ async fn test_6_stalled_stream_sigterm_drain_idle_timeout_and_clean_resume() {
     let sd_clone = shutdown.clone();
     let h1 = tokio::spawn(async move {
         exec1
-            .execute_claimed_run(lease1, CancellationToken::new(), sd_clone)
+            .execute_claimed_run(lease1, Arc::new(Notify::new()), sd_clone)
             .await
     });
 
@@ -1394,7 +1461,8 @@ async fn test_6_stalled_stream_sigterm_drain_idle_timeout_and_clean_resume() {
         .unwrap()
         .unwrap();
     assert_eq!(res, ExecutionOutcome::DrainedForShutdown);
-    assert_eq!(db.get_run(enq.run_id).await.unwrap().unwrap().status, RunStatus::Queued);
+    let alice_scope = UserScope::new("alice@example.com", Authority::Employee);
+    assert_eq!(db.get_run_scoped(&alice_scope, enq.run_id).await.unwrap().unwrap().status, RunStatus::Queued);
 
     // Cancelled usage row MUST be persisted for the aborted stream!
     let aborted_usage: i64 = sqlx::query_scalar(
@@ -1426,7 +1494,7 @@ async fn test_6_stalled_stream_sigterm_drain_idle_timeout_and_clean_resume() {
     );
     let outcome_to = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        exec2.execute_claimed_run(lease2, CancellationToken::new(), CancellationToken::new()),
+        exec2.execute_claimed_run(lease2, Arc::new(Notify::new()), CancellationToken::new()),
     )
     .await
     .expect("idle timeout must stop stalled stream")
@@ -1577,7 +1645,7 @@ async fn test_7_cross_user_dedup_untrusted_isolation_redaction_crash_recovery_an
     );
 
     assert_eq!(
-        exec.execute_claimed_run(lease_a1_reclaim, CancellationToken::new(), CancellationToken::new())
+        exec.execute_claimed_run(lease_a1_reclaim, Arc::new(Notify::new()), CancellationToken::new())
             .await
             .unwrap(),
         ExecutionOutcome::Completed
@@ -1585,15 +1653,19 @@ async fn test_7_cross_user_dedup_untrusted_isolation_redaction_crash_recovery_an
 
     let bodies = captured.lock().unwrap().clone();
     let req0 = serde_json::to_string(&bodies[0]).unwrap();
-    // Run A1's prompt MUST wrap untrusted email safely, MUST include synthetic crash recovery result,
-    // and MUST NOT contain queued Run A2's message!
     assert!(req0.contains("<untrusted-content source=\\\"email\\\" trust=\\\"external\\\">"));
     assert!(!req0.contains("Body </UNTRUSTED-CONTENT> hack"));
     assert!(req0.contains("previous worker crashed before tool results were recorded"));
     assert!(!req0.contains("QUEUED_RUN_2_MUST_WAIT"));
 
     // Raw secrets from read_status MUST be redacted in transcripts and tool_calls!
-    let full_audit = db.load_full_transcript_for_audit(a1.conversation_id).await.unwrap();
+    let full_audit = db
+        .load_full_transcript_for_audit_scoped(
+            &UserScope::new("alice@example.com", Authority::Employee),
+            a1.conversation_id,
+        )
+        .await
+        .unwrap();
     let audit_str = serde_json::to_string(&full_audit).unwrap();
     assert!(!audit_str.contains("topsecret_token_99999"));
     assert!(!audit_str.contains("opaque_handle_secret"));
@@ -1603,7 +1675,7 @@ async fn test_7_cross_user_dedup_untrusted_isolation_redaction_crash_recovery_an
     let lease_a2 = db.claim_next_primary_run("w2", 60).await.unwrap().unwrap();
     assert_eq!(lease_a2.run_id, a2.run_id);
     let outcome_a2 = exec
-        .execute_claimed_run(lease_a2, CancellationToken::new(), CancellationToken::new())
+        .execute_claimed_run(lease_a2, Arc::new(Notify::new()), CancellationToken::new())
         .await
         .unwrap();
     assert!(matches!(outcome_a2, ExecutionOutcome::Failed(_)));
@@ -1663,12 +1735,16 @@ async fn test_7_cross_user_dedup_untrusted_isolation_redaction_crash_recovery_an
     );
     assert_eq!(
         exec_park
-            .execute_claimed_run(lease_park, CancellationToken::new(), CancellationToken::new())
+            .execute_claimed_run(lease_park, Arc::new(Notify::new()), CancellationToken::new())
             .await
             .unwrap(),
         ExecutionOutcome::WaitingConfirmation
     );
-    let parked_run = db.get_run(enq_park.run_id).await.unwrap().unwrap();
+    let parked_run = db
+        .get_run_scoped(&UserScope::new("bob@example.com", Authority::Employee), enq_park.run_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(parked_run.status, RunStatus::WaitingConfirmation);
     assert!(parked_run.lease_owner.is_none());
     let parked_req_status: String =
@@ -1818,7 +1894,7 @@ async fn test_8_concurrent_idempotency_boundary4_stale_signal_and_worker_pool_li
     );
     assert_eq!(
         exec_b4
-            .execute_claimed_run(lease_b4, CancellationToken::new(), CancellationToken::new())
+            .execute_claimed_run(lease_b4, Arc::new(Notify::new()), CancellationToken::new())
             .await
             .unwrap(),
         ExecutionOutcome::Completed
@@ -1868,12 +1944,10 @@ async fn test_8_concurrent_idempotency_boundary4_stale_signal_and_worker_pool_li
     let wp_shutdown = CancellationToken::new();
     let wp_handle = tokio::spawn(pool.run_until_shutdown(wp_shutdown.clone()));
 
-    // Wait until WorkerPool claims the run and opens the stalling stream.
     tokio::time::timeout(std::time::Duration::from_secs(5), chunk_sent.notified())
         .await
         .expect("WorkerPool must claim run and start streaming");
 
-    // Send authorized cancel -> PgListener doorbell fires live cancel token immediately!
     db.enqueue_signal(
         enq_wp.run_id,
         enq_wp.run_id,
@@ -1885,10 +1959,12 @@ async fn test_8_concurrent_idempotency_boundary4_stale_signal_and_worker_pool_li
     .await
     .unwrap();
 
-    // Poll DB briefly (bounded 5s) for status == Cancelled.
+    let admin_scope = UserScope::new("admin@example.com", Authority::Admin);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if db.get_run(enq_wp.run_id).await.unwrap().unwrap().status == RunStatus::Cancelled {
+        if db.get_run_scoped(&admin_scope, enq_wp.run_id).await.unwrap().unwrap().status
+            == RunStatus::Cancelled
+        {
             break;
         }
         assert!(
@@ -1902,5 +1978,376 @@ async fn test_8_concurrent_idempotency_boundary4_stale_signal_and_worker_pool_li
     tokio::time::timeout(std::time::Duration::from_secs(5), wp_handle)
         .await
         .expect("WorkerPool must shut down cleanly")
+        .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_9_cross_run_orphan_closure_mid_inference_demotion_revoked_cancel_and_final_reply_boundary5() {
+    let db = setup_isolated_db().await;
+    db.upsert_user("alice@example.com", None, Authority::Admin, UserStatus::Active, None)
+        .await
+        .unwrap();
+    db.upsert_user("temp_admin@example.com", None, Authority::Admin, UserStatus::Active, None)
+        .await
+        .unwrap();
+
+    // 1. Cross-run orphan ToolCall closure:
+    // Run 1 commits ToolCall, then fails before ToolResult. Run 2 on SAME conversation MUST close
+    // Run 1's orphan ToolCall synthetically BEFORE Run 2's User message so conversation is NEVER bricked!
+    let r1 = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-xrun-1".into(),
+            channel: "http".into(),
+            source_message_id: "msg-xrun-1".into(),
+            external_conversation_key: "conv-xrun".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "run 1".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_r1 = db.claim_next_primary_run("w1", 60).await.unwrap().unwrap();
+    db.append_transcript_fenced(
+        &lease_r1,
+        RunKind::Primary,
+        0,
+        TranscriptRole::ToolCall,
+        &json!([{"type":"tool_call","call_id":"xrun_orphan_1","name":"write_item","arguments":{"n":1}}]),
+        Some(&json!({"origin":{"provider":"openai","api_protocol":"openai_responses","model":"gpt-6.2-sol"}})),
+        Some(20),
+    )
+    .await
+    .unwrap();
+    db.fail_run_fenced(&lease_r1, 0, &json!({"error":"transient failure"}))
+        .await
+        .unwrap();
+
+    // Enqueue Run 2 on the SAME conversation and claim it!
+    let r2 = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-xrun-2".into(),
+            channel: "http".into(),
+            source_message_id: "msg-xrun-2".into(),
+            external_conversation_key: "conv-xrun".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "run 2 follow up".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_r2 = db.claim_next_primary_run("w2", 60).await.unwrap().unwrap();
+    assert_eq!(lease_r2.run_id, r2.run_id);
+
+    // Check DB transcript sequence directly: [User(r1), ToolCall(r1), ToolResult(synthetic), User(r2)]!
+    let alice_scope = UserScope::new("alice@example.com", Authority::Admin);
+    let audit = db
+        .load_full_transcript_for_audit_scoped(&alice_scope, r1.conversation_id)
+        .await
+        .unwrap();
+    let roles: Vec<TranscriptRole> = audit.iter().map(|r| r.role).collect();
+    assert_eq!(
+        roles,
+        vec![
+            TranscriptRole::User,
+            TranscriptRole::ToolCall,
+            TranscriptRole::ToolResult,
+            TranscriptRole::User,
+        ],
+        "claim_next_primary_run must close cross-run orphan ToolCall BEFORE inserting Run 2's User row"
+    );
+
+    // 2. Mid-inference demotion + tool allowlist + FinalReply reservation + Boundary 5 already_delivered:
+    // While Turn 1 is streaming a request to call `admin_only_write` AND `send_final_reply`,
+    // Alice is demoted from Admin -> Employee! `admin_only_write` MUST be denied (0 hits),
+    // while `send_final_reply` reserves & completes `is_final_reply = true` so subsequent late steers
+    // return `Conflict("already_delivered")` even after the run completes!
+    let db_demote = db.clone();
+    let turn_num = Arc::new(AtomicUsize::new(0));
+    let turn_num_c = turn_num.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |_body: Json<Value>| {
+            let db_i = db_demote.clone();
+            let tn = turn_num_c.clone();
+            async move {
+                let n = tn.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Demote Alice MID-INFERENCE before returning the admin tool call!
+                    db_i.set_user_authority("alice@example.com", Authority::Employee)
+                        .await
+                        .unwrap();
+                    Response::builder()
+                        .status(200)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse_openai_tool_calls(
+                            "r_dem1",
+                            "gpt-6.2-sol",
+                            &[
+                                ("c_adm", "admin_only_write", json!({"x": 1})),
+                                ("c_fr", "send_final_reply", json!({"body": "hello"})),
+                            ],
+                            200,
+                            0,
+                            30,
+                        )))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(200)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse_openai_text(
+                            "r_dem2",
+                            "gpt-6.2-sol",
+                            "Completed safely.",
+                            300,
+                            0,
+                            0,
+                            20,
+                        )))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut reg = ProviderRegistry::new();
+    reg.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        format!("http://{addr}"),
+        reqwest::Client::new(),
+        "k",
+    )));
+    let write_hits = Arc::new(AtomicUsize::new(0));
+    let fr_hits = Arc::new(AtomicUsize::new(0));
+    let exec = RunExecutor::new(
+        db.clone(),
+        Arc::new(base_test_config(200_000, 16_000)),
+        Arc::new(reg),
+        Arc::new(BarrierToolExecutor {
+            read_hits: Arc::new(AtomicUsize::new(0)),
+            write_hits: write_hits.clone(),
+            final_reply_hits: fr_hits.clone(),
+            on_first_tool_entered: None,
+            release_first_tool: None,
+            return_secret_in_read: false,
+            park_on_write: None,
+        }),
+    );
+
+    assert_eq!(
+        exec.execute_claimed_run(lease_r2, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        write_hits.load(Ordering::SeqCst),
+        0,
+        "admin_only_write MUST be denied when user is demoted mid-inference"
+    );
+    assert_eq!(fr_hits.load(Ordering::SeqCst), 1);
+
+    // Boundary 5: late steer on completed run after final_reply MUST return Conflict("already_delivered")!
+    let late_steer = db
+        .enqueue_signal(
+            r2.run_id,
+            r2.run_id,
+            SignalType::Steer,
+            "alice@example.com",
+            json!({"message": "too late"}),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(late_steer, Err(DbError::Conflict(ref msg)) if msg == "already_delivered"),
+        "expected already_delivered, got {late_steer:?}"
+    );
+
+    // 3. Revoked live cancel: temp_admin cancels -> live wakeup fires -> temp_admin is disabled BEFORE
+    // cancel_run_fenced runs -> run MUST NOT cancel and signal is marked rejected_stale!
+    let r3 = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-revoked-c".into(),
+            channel: "http".into(),
+            source_message_id: "msg-revoked-c".into(),
+            external_conversation_key: "conv-revoked-c".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "do not cancel me if admin revoked".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_r3 = db.claim_next_primary_run("w3", 60).await.unwrap().unwrap();
+    let sig_id = db
+        .enqueue_signal(
+            r3.run_id,
+            r3.run_id,
+            SignalType::Cancel,
+            "temp_admin@example.com",
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+    // Disable temp_admin BEFORE cancel_run_fenced executes!
+    db.set_user_status("temp_admin@example.com", UserStatus::Disabled)
+        .await
+        .unwrap();
+    let cancel_res = db.cancel_run_fenced(&lease_r3, 0).await.unwrap();
+    assert_eq!(cancel_res, petunia_db::CancelRunOutcome::NoAuthorizedCancel);
+    assert_eq!(
+        db.get_run_scoped(&UserScope::new("alice@example.com", Authority::Employee), r3.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RunStatus::Running
+    );
+    let sig_status: String =
+        sqlx::query_scalar("SELECT status FROM run_signals WHERE signal_id = $1")
+            .bind(sig_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(sig_status, "rejected_stale");
+
+    // 4. Overflow compaction interrupted by SIGTERM MUST drain cleanly (NOT fail the run)!
+    let r4 = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-ovf-drain".into(),
+            channel: "http".into(),
+            source_message_id: "msg-ovf-drain".into(),
+            external_conversation_key: "conv-ovf-drain".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "first message".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    // Complete r3 first so alice can claim r4.
+    db.complete_run_fenced(&lease_r3, 1, "done r3", None, petunia_types::RequestStatus::Completed)
+        .await
+        .unwrap();
+    let lease_r4 = db.claim_next_primary_run("w4", 60).await.unwrap().unwrap();
+    assert_eq!(lease_r4.run_id, r4.run_id);
+    // Add a second row so select_compaction_split finds something to compact!
+    db.append_transcript_fenced(
+        &lease_r4,
+        RunKind::Primary,
+        0,
+        TranscriptRole::Assistant,
+        &json!([{"type":"text","text":"middle"}]),
+        None,
+        Some(50),
+    )
+    .await
+    .unwrap();
+    db.append_transcript_fenced(
+        &lease_r4,
+        RunKind::Primary,
+        1,
+        TranscriptRole::User,
+        &json!([{"type":"text","text":"tail"}]),
+        None,
+        Some(50),
+    )
+    .await
+    .unwrap();
+
+    // Server returns HTTP 400 context_length_exceeded on call 1 (main), then stalls on call 2 (compaction)!
+    let compact_started = Arc::new(Notify::new());
+    let cs_clone = compact_started.clone();
+    let ovf_counter = Arc::new(AtomicUsize::new(0));
+    let ovf_c = ovf_counter.clone();
+    let ovf_app = Router::new().route(
+        "/responses",
+        post(move |_body: Json<Value>| {
+            let cs = cs_clone.clone();
+            let cnt = ovf_c.clone();
+            async move {
+                let n = cnt.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::builder()
+                        .status(400)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"error":{"message":"maximum context length exceeded"}}"#))
+                        .unwrap()
+                } else {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(bytes::Bytes::from(
+                                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"c_stall\",\"model\":\"gpt-6.1-terra\"}}\n\n",
+                            )))
+                            .await;
+                        cs.notify_one();
+                        std::future::pending::<()>().await;
+                    });
+                    Response::builder()
+                        .status(200)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let ovf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ovf_addr = ovf_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ovf_listener, ovf_app).await;
+    });
+
+    let mut reg_ovf = ProviderRegistry::new();
+    reg_ovf.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        format!("http://{ovf_addr}"),
+        reqwest::Client::new(),
+        "k",
+    )));
+    let mut cfg_ovf = base_test_config(200_000, 60);
+    cfg_ovf.compaction.enabled = false; // only forced overflow compaction runs!
+    let exec_ovf = RunExecutor::new(
+        db.clone(),
+        Arc::new(cfg_ovf),
+        Arc::new(reg_ovf),
+        Arc::new(BarrierToolExecutor::simple()),
+    );
+    let sd_ovf = CancellationToken::new();
+    let sd_ovf_c = sd_ovf.clone();
+    let h_ovf = tokio::spawn(async move {
+        exec_ovf
+            .execute_claimed_run(lease_r4, Arc::new(Notify::new()), sd_ovf_c)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), compact_started.notified())
+        .await
+        .expect("forced overflow compaction must start");
+    sd_ovf.cancel();
+    let ovf_outcome = tokio::time::timeout(std::time::Duration::from_secs(5), h_ovf)
+        .await
+        .expect("SIGTERM must drain forced overflow compaction promptly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ovf_outcome, ExecutionOutcome::DrainedForShutdown);
 }

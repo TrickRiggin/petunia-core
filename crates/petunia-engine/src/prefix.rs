@@ -74,6 +74,7 @@ pub async fn assemble_or_load_prefix(
         "api_protocol": model.api_protocol.as_str(),
         "model": model.model,
         "reasoning_effort": model.reasoning_effort,
+        "max_output_tokens": model.max_output_tokens,
         "allow_parallel_tool_calls": allow_parallel_tool_calls,
         "authority_rank": scope.authority().rank(),
         "tool_contract_hash": tool_contract_hash,

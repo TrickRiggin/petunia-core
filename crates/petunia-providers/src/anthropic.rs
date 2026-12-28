@@ -10,6 +10,7 @@ use petunia_types::{
     NormalizedUsage, UsageStatus,
 };
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -254,7 +255,21 @@ impl ModelProvider for AnthropicMessagesProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let (tx, rx) = mpsc::channel(2);
+                    let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
+                    return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
+                }
+                r = tokio::time::timeout(Duration::from_secs(15), resp.text()) => {
+                    match r {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => format!("error reading error body: {e}"),
+                        Err(_) => "timed out reading provider error body".to_string(),
+                    }
+                }
+            };
             return Err(ProviderError::ApiStatus {
                 status: status.as_u16(),
                 body: text,
@@ -277,6 +292,7 @@ impl ModelProvider for AnthropicMessagesProvider {
             loop {
                 let next_chunk = tokio::select! {
                     biased;
+                    _ = tx.closed() => return,
                     _ = cancel.cancelled() => {
                         let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
                         return;

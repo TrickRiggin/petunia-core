@@ -146,6 +146,11 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
     "bearer_token",
     "x-api-key",
     "x-goog-api-key",
+    "uploadurl",
+    "upload_url",
+    "presigned_url",
+    "sas_url",
+    "sas_token",
 ];
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -205,10 +210,57 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
     }
 
-    // Scrub `Bearer <token>` (case-insensitive) and common secret prefixes.
+    // Scrub `Bearer <token>` (case-insensitive), signed URL query tokens, and common secret prefixes.
     s = redact_bearer_tokens(&s);
+    s = redact_url_query_secrets(&s);
     for prefix in ["sk-ant-", "sk-proj-", "sk-or-", "sk-", "AIza", "ghp_", "gho_"] {
         s = redact_prefixed_tokens(&s, prefix, 16);
+    }
+    s
+}
+
+fn redact_url_query_secrets(input: &str) -> String {
+    let mut s = input.to_string();
+    for param in [
+        "sig=",
+        "X-Amz-Signature=",
+        "x-amz-signature=",
+        "X-Amz-Security-Token=",
+        "access_token=",
+        "api_key=",
+        "apikey=",
+        "key=",
+        "token=",
+    ] {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let p_bytes = param.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let preceded_by_query = i > 0 && matches!(bytes[i - 1], b'?' | b'&');
+            if preceded_by_query
+                && i + p_bytes.len() <= bytes.len()
+                && bytes[i..i + p_bytes.len()].eq_ignore_ascii_case(p_bytes)
+            {
+                out.push_str(&s[i..i + p_bytes.len()]);
+                i += p_bytes.len();
+                let val_start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'&' | b'"' | b'\'' | b')' | b'>' | b'}' | b']')
+                {
+                    i += 1;
+                }
+                if i > val_start {
+                    out.push_str("[REDACTED]");
+                }
+                continue;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        s = out;
     }
     s
 }
@@ -321,19 +373,23 @@ mod tests {
     }
 
     #[test]
-    fn safe_output_sanitizer_scrubs_secrets_and_headers() {
+    fn safe_output_sanitizer_scrubs_secrets_headers_and_upload_urls() {
         let raw = json!({
             "ok": true,
             "authorization": "Bearer supersecret123456",
             "context_handle": "opaque_ctx_999",
-            "note": "leaked Bearer tok_abcdefghij and sk-ant-1234567890abcdef"
+            "uploadUrl": "https://graph.microsoft.com/upload?sig=abc123456&se=2026",
+            "note": "leaked Bearer tok_abcdefghij and sk-ant-1234567890abcdef and https://s3.example/x?X-Amz-Signature=deadbeef99&foo=1"
         });
         let clean = sanitize_safe_output(&raw);
         assert_eq!(clean["authorization"], "[REDACTED]");
         assert_eq!(clean["context_handle"], "[REDACTED]");
+        assert_eq!(clean["uploadUrl"], "[REDACTED]");
         let note = clean["note"].as_str().unwrap();
         assert!(!note.contains("tok_abcdefghij"));
         assert!(!note.contains("sk-ant-1234567890abcdef"));
+        assert!(!note.contains("deadbeef99"));
+        assert!(note.contains("foo=1"));
     }
 
     #[test]

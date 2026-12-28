@@ -3,7 +3,8 @@
 use crate::models::AdminEventRow;
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    ApiProtocol, CallKind, CallOutcomeStatus, CostCompleteness, NormalizedUsage,
+    AdminScope, ApiProtocol, CallKind, CallOutcomeStatus, CostCompleteness, NormalizedUsage,
+    UserScope,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -110,7 +111,35 @@ impl PetuniaDb {
         Ok(usage_id)
     }
 
-    pub async fn summarize_usage_for_run(&self, run_id: Uuid) -> Result<UsageSummary, DbError> {
+    /// User-scoped usage rollup: verifies `run_id` belongs to `scope.email()`.
+    pub async fn summarize_usage_for_run_scoped(
+        &self,
+        scope: &UserScope,
+        run_id: Uuid,
+    ) -> Result<UsageSummary, DbError> {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE run_id = $1 AND user_email = $2)",
+        )
+        .bind(run_id)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+        if !owned {
+            return Err(DbError::NotFound(format!("run {run_id}")));
+        }
+        self.summarize_usage_for_run_inner(run_id).await
+    }
+
+    /// Admin-scoped usage rollup across any user's run.
+    pub async fn summarize_usage_for_run_admin(
+        &self,
+        _admin: &AdminScope,
+        run_id: Uuid,
+    ) -> Result<UsageSummary, DbError> {
+        self.summarize_usage_for_run_inner(run_id).await
+    }
+
+    async fn summarize_usage_for_run_inner(&self, run_id: Uuid) -> Result<UsageSummary, DbError> {
         let row = sqlx::query(
             "SELECT
                 COUNT(*)::bigint AS call_count,

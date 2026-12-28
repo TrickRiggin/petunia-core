@@ -3,7 +3,8 @@
 use crate::models::{ActiveWindow, CompactionCheckpointRow, RunLease, TranscriptRow};
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    EffectClass, PinnedClaim, PinnedState, RunKind, RunStatus, TranscriptRole, UserScope,
+    AdminScope, EffectClass, PinnedClaim, PinnedState, RunKind, RunStatus, TranscriptRole,
+    UserScope,
 };
 use serde_json::Value;
 use sqlx::Row;
@@ -255,8 +256,37 @@ impl PetuniaDb {
         })
     }
 
-    /// Loads complete append-only audit history (including pre-compaction turns) for Governance.
-    pub async fn load_full_transcript_for_audit(
+    /// Loads complete append-only audit history (including pre-compaction turns) strictly scoped to `UserScope`.
+    pub async fn load_full_transcript_for_audit_scoped(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+    ) -> Result<Vec<TranscriptRow>, DbError> {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM conversations WHERE conversation_id = $1 AND user_email = $2
+            )",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+        if !owned {
+            return Err(DbError::NotFound(format!("conversation {conversation_id}")));
+        }
+        self.load_full_transcript_inner(conversation_id).await
+    }
+
+    /// Privileged admin audit history loader across any user's conversation.
+    pub async fn load_full_transcript_for_audit_admin(
+        &self,
+        _admin: &AdminScope,
+        conversation_id: Uuid,
+    ) -> Result<Vec<TranscriptRow>, DbError> {
+        self.load_full_transcript_inner(conversation_id).await
+    }
+
+    async fn load_full_transcript_inner(
         &self,
         conversation_id: Uuid,
     ) -> Result<Vec<TranscriptRow>, DbError> {
@@ -391,21 +421,36 @@ impl PetuniaDb {
     }
 
     /// Deterministically extracts active claims, completed receipt IDs, pending confirmations,
-    /// and staged artifact paths across the ENTIRE conversation (`conversation_id`), so later
-    /// runs never lose operational receipts from earlier runs during compaction.
+    /// and staged artifact paths across the ENTIRE conversation (`conversation_id`), verified
+    /// under `UserScope` ownership.
     pub async fn extract_pinned_state(
         &self,
+        scope: &UserScope,
         conversation_id: Uuid,
         prior_staged_paths: &[String],
     ) -> Result<PinnedState, DbError> {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM conversations WHERE conversation_id = $1 AND user_email = $2
+            )",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+        if !owned {
+            return Err(DbError::NotFound(format!("conversation {conversation_id}")));
+        }
+
         let claim_rows = sqlx::query(
             "SELECT ec.effect_claim_id, ec.canonical_tool_id, ec.status, ec.external_receipt_id
              FROM effect_claims ec
              JOIN runs r ON r.run_id = ec.run_id
-             WHERE r.conversation_id = $1
+             WHERE r.conversation_id = $1 AND r.user_email = $2
              ORDER BY ec.created_at ASC",
         )
         .bind(conversation_id)
+        .bind(scope.email())
         .fetch_all(&self.pool)
         .await?;
 
@@ -445,10 +490,11 @@ impl PetuniaDb {
             "SELECT tc.tool_call_id, tc.safe_output
              FROM tool_calls tc
              JOIN runs r ON r.run_id = tc.run_id
-             WHERE r.conversation_id = $1 AND tc.status = 'succeeded'
+             WHERE r.conversation_id = $1 AND r.user_email = $2 AND tc.status = 'succeeded'
              ORDER BY tc.created_at ASC",
         )
         .bind(conversation_id)
+        .bind(scope.email())
         .fetch_all(&self.pool)
         .await?;
 

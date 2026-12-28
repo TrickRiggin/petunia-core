@@ -9,20 +9,115 @@ use crate::tools::{
 use crate::EngineError;
 use petunia_db::transcripts::ToolCallAuditRecord;
 use petunia_db::{
-    DbError, DrainReleaseOutcome, PetuniaDb, RecordUsageInput, RunLease, SteerConsumeOutcome,
+    CancelRunOutcome, DbError, DrainReleaseOutcome, FinalReplyReservation, PetuniaDb,
+    RecordUsageInput, RunLease, SteerConsumeOutcome,
 };
 use petunia_providers::{collect_turn_stream_bounded, ProviderError, ProviderRegistry, TurnRequest};
 use petunia_types::{
-    canonical_json_sha256, sanitize_safe_output, Authority, CallKind, CallOutcomeStatus,
-    ContentBlock, EffectClass, ModelSpec, NormalizedUsage, PetuniaConfig, RequestStatus, RunKind,
-    RunStatus, SignalType, TranscriptRole, UserScope, UserStatus,
+    canonical_json_sha256, redact_sensitive_text, sanitize_safe_output, Authority, CallKind,
+    CallOutcomeStatus, ContentBlock, EffectClass, ModelSpec, NormalizedUsage, OwnershipMode,
+    PetuniaConfig, RequestStatus, RunKind, RunStatus, SignalType, TranscriptRole, UserScope,
+    UserStatus,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+/// RAII guard that unconditionally cancels a `CancellationToken` when dropped—even during a panic unwind.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Scoped per-turn abort token that cancels immediately when `lease_cancel`, `shutdown`, or
+/// an authorized live `cancel_wakeup` fires, and cleanly stops its watcher task on drop.
+struct ScopedTurnAbort {
+    token: CancellationToken,
+    _watcher_stop: CancelOnDrop,
+}
+
+impl ScopedTurnAbort {
+    fn new(
+        db: PetuniaDb,
+        run_id: uuid::Uuid,
+        lease_cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+        cancel_wakeup: Option<Arc<Notify>>,
+    ) -> Self {
+        let token = CancellationToken::new();
+        let watcher_stop = CancellationToken::new();
+        if lease_cancel.is_cancelled() || shutdown.is_cancelled() {
+            token.cancel();
+            return Self {
+                token,
+                _watcher_stop: CancelOnDrop(watcher_stop),
+            };
+        }
+
+        let lease_c = lease_cancel.clone();
+        let sd_c = shutdown.clone();
+        let tok_c = token.clone();
+        let stop_c = watcher_stop.clone();
+
+        tokio::spawn(async move {
+            loop {
+                match &cancel_wakeup {
+                    Some(notify) => {
+                        tokio::select! {
+                            biased;
+                            _ = stop_c.cancelled() => return,
+                            _ = lease_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = sd_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = notify.notified() => {
+                                // Only abort the current turn if an active owner/admin cancel exists!
+                                if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
+                                    tok_c.cancel();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = stop_c.cancelled() => return,
+                            _ = lease_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = sd_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            token,
+            _watcher_stop: CancelOnDrop(watcher_stop),
+        }
+    }
+
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
 
 pub struct RunExecutor {
     pub db: PetuniaDb,
@@ -65,32 +160,32 @@ impl RunExecutor {
     }
 
     /// Executes one claimed primary run through all 5 safe step boundaries (`SPEC.md` §6.2),
-    /// with an independent lease-heartbeat task enforcing a monotonic local safety deadline.
+    /// with an independent RAII-guarded lease-heartbeat task enforcing a DB-anchored monotonic
+    /// safety deadline.
     pub async fn execute_claimed_run(
         &self,
         lease: RunLease,
-        user_cancel: CancellationToken,
+        cancel_wakeup: Arc<Notify>,
         shutdown_token: CancellationToken,
     ) -> Result<ExecutionOutcome, EngineError> {
         let lease_cancel = CancellationToken::new();
         let heartbeat_stop = CancellationToken::new();
+        // RAII guard ensures a panic inside `run_loop` ALWAYS stops the heartbeat task immediately!
+        let _hb_drop_guard = CancelOnDrop(heartbeat_stop.clone());
 
-        // Spawn dedicated lease heartbeat with monotonic local safety deadline;
-        // self-abort via `lease_cancel` (distinct from `user_cancel` and `shutdown_token`)
-        // before lease expiry if renewal fails or stalls!
         let hb_handle = {
             let db = self.db.clone();
             let lease_clone = lease.clone();
             let hb_interval = Duration::from_secs(self.config.worker.heartbeat_seconds);
             let lease_secs = self.config.worker.lease_seconds;
-            // Abort slightly ahead of DB lease expiry so two workers cannot overlap.
-            let safety_margin_secs = (lease_secs / 6).clamp(1, 10);
-            let safe_window = Duration::from_secs(lease_secs.saturating_sub(safety_margin_secs).max(1));
+            let safety_margin = Duration::from_secs((lease_secs / 6).clamp(1, 10));
+            let initial_safe_window =
+                Duration::from_secs(lease_secs).saturating_sub(safety_margin).max(Duration::from_secs(1));
             let lease_cancel = lease_cancel.clone();
             let hb_stop = heartbeat_stop.clone();
 
             tokio::spawn(async move {
-                let mut local_deadline = Instant::now() + safe_window;
+                let mut local_deadline = Instant::now() + initial_safe_window;
                 let mut next_tick = Instant::now() + hb_interval;
                 loop {
                     tokio::select! {
@@ -102,11 +197,22 @@ impl RunExecutor {
                             return;
                         }
                         _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_tick)) => {
-                            let renew_fut = db.renew_lease(&lease_clone, lease_secs);
-                            let remaining = local_deadline.saturating_duration_since(Instant::now());
-                            match tokio::time::timeout(remaining, renew_fut).await {
-                                Ok(Ok(Some(_new_db_expiry))) => {
-                                    local_deadline = Instant::now() + safe_window;
+                            // Anchor new deadline to `renew_started` (BEFORE the RPC!) using the DB's
+                            // returned `(lease_expires_at - db_now)` so slow renewals can never overrun expiry!
+                            let renew_started = Instant::now();
+                            let remaining = local_deadline.saturating_duration_since(renew_started);
+                            match tokio::time::timeout(remaining, db.renew_lease(&lease_clone, lease_secs)).await {
+                                Ok(Ok(Some(renewal))) => {
+                                    let db_ttl = (renewal.lease_expires_at - renewal.db_now)
+                                        .max(time::Duration::ZERO)
+                                        .unsigned_abs();
+                                    let safe_ttl = db_ttl.saturating_sub(safety_margin);
+                                    if safe_ttl.is_zero() {
+                                        warn!(run_id = %lease_clone.run_id, "renewed DB TTL smaller than safety margin; self-aborting");
+                                        lease_cancel.cancel();
+                                        return;
+                                    }
+                                    local_deadline = renew_started + safe_ttl;
                                     next_tick = Instant::now() + hb_interval;
                                 }
                                 Ok(Ok(None)) => {
@@ -132,7 +238,7 @@ impl RunExecutor {
         };
 
         let result = self
-            .run_loop(&lease, user_cancel, lease_cancel.clone(), shutdown_token)
+            .run_loop(&lease, cancel_wakeup, lease_cancel.clone(), shutdown_token)
             .await;
 
         heartbeat_stop.cancel();
@@ -144,7 +250,7 @@ impl RunExecutor {
     async fn run_loop(
         &self,
         lease: &RunLease,
-        user_cancel: CancellationToken,
+        cancel_wakeup: Arc<Notify>,
         lease_cancel: CancellationToken,
         shutdown_token: CancellationToken,
     ) -> Result<ExecutionOutcome, EngineError> {
@@ -185,9 +291,8 @@ impl RunExecutor {
             )
             .await;
 
-        // Crash recovery: if a prior worker crashed AFTER committing a `ToolCall` row and BEFORE
-        // committing its matching `ToolResult` row, synthetically close the dangling batch cleanly
-        // so the model never receives an invalid open tool batch on reclaim.
+        // Same-run crash recovery: if a prior worker crashed AFTER committing a `ToolCall` row and
+        // BEFORE committing its `ToolResult`, synthetically close the dangling batch cleanly now.
         if let Some(outcome) = self
             .recover_dangling_tool_batch_if_any(lease, active_authority, &mut turn_index)
             .await?
@@ -200,7 +305,6 @@ impl RunExecutor {
                 return Ok(ExecutionOutcome::LeaseLost);
             }
 
-            // Step-level SIGTERM drain: cleanly release lease at step boundary for next deployment.
             if shutdown_token.is_cancelled() {
                 return self.finish_drain(lease, turn_index).await;
             }
@@ -227,7 +331,7 @@ impl RunExecutor {
                     .await;
             }
 
-            // Re-verify user status & authority on EVERY turn (mid-run disable or demotion takes effect!).
+            // Re-verify user status & authority on EVERY turn.
             let user = self.db.get_user(&lease.user_email).await?.ok_or_else(|| {
                 EngineError::Invariant(format!("missing user {}", lease.user_email))
             })?;
@@ -254,7 +358,10 @@ impl RunExecutor {
             {
                 SignalDrainResult::LeaseLost => return Ok(ExecutionOutcome::LeaseLost),
                 SignalDrainResult::CancelAuthorized => {
-                    return self.finish_cancelled(lease, turn_index).await;
+                    if let Some(outcome) = self.finish_cancelled(lease, turn_index).await? {
+                        return Ok(outcome);
+                    }
+                    // Cancel was revoked concurrently between check and lock; continue run cleanly!
                 }
                 SignalDrainResult::Continue { .. } => {}
             }
@@ -265,14 +372,10 @@ impl RunExecutor {
             if shutdown_token.is_cancelled() {
                 return self.finish_drain(lease, turn_index).await;
             }
-            if user_cancel.is_cancelled() {
-                return self.finish_cancelled(lease, turn_index).await;
-            }
 
             let model_spec = self.model_for_authority(active_authority).clone();
             let main_provider = self.providers.resolve(&model_spec)?;
 
-            // Load active primary window & check hybrid compaction trigger.
             let scope = UserScope::new(&lease.user_email, active_authority);
             let mut conv = self
                 .db
@@ -283,57 +386,68 @@ impl RunExecutor {
                 .load_active_primary_window(&scope, lease.conversation_id)
                 .await?;
 
-            let compact_abort = combined_abort_token(&lease_cancel, &user_cancel, &shutdown_token);
-            match maybe_compact_window(
-                &self.db,
-                lease,
-                &conv,
-                &window,
-                turn_index,
-                &model_spec,
-                &compaction_spec,
-                compaction_provider.clone(),
-                &self.config.compaction,
-                &self.config.pricing,
-                idle_timeout,
-                Some(run_deadline),
-                compact_abort,
-                false,
-            )
-            .await
             {
-                Ok(CompactionOutcome::Compacted(_, _)) => {
-                    conv = self
-                        .db
-                        .get_conversation_scoped(&scope, lease.conversation_id)
-                        .await?;
-                    window = self
-                        .db
-                        .load_active_primary_window(&scope, lease.conversation_id)
-                        .await?;
-                }
-                Ok(CompactionOutcome::Cancelled) => {
-                    if lease_cancel.is_cancelled() {
+                let compact_abort = ScopedTurnAbort::new(
+                    self.db.clone(),
+                    lease.run_id,
+                    &lease_cancel,
+                    &shutdown_token,
+                    Some(cancel_wakeup.clone()),
+                );
+                match maybe_compact_window(
+                    &self.db,
+                    &scope,
+                    lease,
+                    &conv,
+                    &window,
+                    turn_index,
+                    &model_spec,
+                    &compaction_spec,
+                    compaction_provider.clone(),
+                    &self.config.compaction,
+                    &self.config.pricing,
+                    idle_timeout,
+                    Some(run_deadline),
+                    compact_abort.token(),
+                    false,
+                )
+                .await
+                {
+                    Ok(CompactionOutcome::Compacted(_, _)) => {
+                        conv = self
+                            .db
+                            .get_conversation_scoped(&scope, lease.conversation_id)
+                            .await?;
+                        window = self
+                            .db
+                            .load_active_primary_window(&scope, lease.conversation_id)
+                            .await?;
+                    }
+                    Ok(CompactionOutcome::Cancelled) => {
+                        if lease_cancel.is_cancelled() {
+                            return Ok(ExecutionOutcome::LeaseLost);
+                        }
+                        if shutdown_token.is_cancelled() {
+                            return self.finish_drain(lease, turn_index).await;
+                        }
+                        if let Some(outcome) = self.finish_cancelled(lease, turn_index).await? {
+                            return Ok(outcome);
+                        }
+                        // Revoked live cancel: retry turn cleanly.
+                        continue;
+                    }
+                    Ok(CompactionOutcome::Failed(reason)) => {
+                        warn!(run_id = %lease.run_id, %reason, "routine compaction failed; proceeding without advancing checkpoint");
+                    }
+                    Ok(CompactionOutcome::Skipped) => {}
+                    Err(EngineError::Db(DbError::LeaseLost { .. })) => {
                         return Ok(ExecutionOutcome::LeaseLost);
                     }
-                    if shutdown_token.is_cancelled() {
-                        return self.finish_drain(lease, turn_index).await;
-                    }
-                    if user_cancel.is_cancelled() {
-                        return self.finish_cancelled(lease, turn_index).await;
-                    }
+                    Err(e) => return Err(e),
                 }
-                Ok(CompactionOutcome::Failed(reason)) => {
-                    warn!(run_id = %lease.run_id, %reason, "routine compaction failed; proceeding without advancing checkpoint");
-                }
-                Ok(CompactionOutcome::Skipped) => {}
-                Err(EngineError::Db(DbError::LeaseLost { .. })) => {
-                    return Ok(ExecutionOutcome::LeaseLost);
-                }
-                Err(e) => return Err(e),
             }
 
-            let authorized_tools = self.tools.list_tools(active_authority).await;
+            let mut authorized_tools = self.tools.list_tools(active_authority).await;
             let (prefix, updated_conv) = match assemble_or_load_prefix(
                 &self.db,
                 lease,
@@ -342,7 +456,7 @@ impl RunExecutor {
                 &conv,
                 &self.config.company_agents_md,
                 &model_spec,
-                authorized_tools,
+                authorized_tools.clone(),
                 true,
             )
             .await
@@ -378,7 +492,6 @@ impl RunExecutor {
             // ================================================================
             // LLM STREAM & BOUNDARY 2: Stream terminal + exact usage recording
             // ================================================================
-            let stream_abort = combined_abort_token(&lease_cancel, &user_cancel, &shutdown_token);
             let call_started = Instant::now();
             let remaining_budget = run_deadline.saturating_duration_since(Instant::now());
             if remaining_budget.is_zero() {
@@ -392,138 +505,150 @@ impl RunExecutor {
                     .await;
             }
 
-            let stream_res = tokio::time::timeout(
-                remaining_budget,
-                main_provider.stream_turn(turn_req, stream_abort.clone()),
-            )
-            .await;
+            let collected = {
+                let stream_abort = ScopedTurnAbort::new(
+                    self.db.clone(),
+                    lease.run_id,
+                    &lease_cancel,
+                    &shutdown_token,
+                    Some(cancel_wakeup.clone()),
+                );
+                let stream_res = tokio::time::timeout(
+                    remaining_budget,
+                    main_provider.stream_turn(turn_req, stream_abort.token()),
+                )
+                .await;
 
-            let collected = match stream_res {
-                Ok(Ok(stream)) => {
-                    collect_turn_stream_bounded(
-                        stream,
-                        &model_spec.model,
-                        idle_timeout,
-                        Some(run_deadline),
-                        stream_abort.clone(),
-                        |_| {},
-                    )
-                    .await
-                }
-                Ok(Err(e)) => {
-                    let latency_ms = call_started.elapsed().as_millis() as i32;
-                    let usage = e
-                        .partial_usage()
-                        .cloned()
-                        .unwrap_or_else(NormalizedUsage::unavailable);
-                    let (cost_usd, completeness) =
-                        self.config.pricing.compute_cost(&model_spec.model, &usage);
-                    let _ = self
-                        .db
-                        .record_ai_usage(RecordUsageInput {
-                            run_id: Some(lease.run_id),
-                            parent_run_id: None,
-                            request_id: Some(&lease.request_id),
-                            user_email: Some(&lease.user_email),
-                            call_kind: CallKind::Main,
-                            turn_index: Some(turn_index),
-                            provider: &model_spec.provider,
-                            api_protocol: model_spec.api_protocol,
-                            requested_model: &model_spec.model,
-                            served_model: &model_spec.model,
-                            provider_request_id: e.provider_request_id(),
-                            status: if e.is_timeout() {
-                                CallOutcomeStatus::Timeout
-                            } else {
-                                CallOutcomeStatus::Failed
-                            },
-                            usage: &usage,
-                            cost_usd,
-                            cost_completeness: completeness,
-                            latency_ms: Some(latency_ms),
-                            metadata: &json!({
-                                "prompt_epoch": prefix.prompt_epoch,
-                                "prefix_hash": prefix.system_hash,
-                                "cache_key_scope": "conversation",
-                                "error": e.to_string(),
-                            }),
-                        })
-                        .await;
-
-                    if !overflow_retried && e.is_context_overflow() {
-                        overflow_retried = true;
-                        let compact_abort =
-                            combined_abort_token(&lease_cancel, &user_cancel, &shutdown_token);
-                        match maybe_compact_window(
-                            &self.db,
-                            lease,
-                            &conv,
-                            &window,
-                            turn_index,
-                            &model_spec,
-                            &compaction_spec,
-                            compaction_provider.clone(),
-                            &self.config.compaction,
-                            &self.config.pricing,
+                match stream_res {
+                    Ok(Ok(stream)) => {
+                        collect_turn_stream_bounded(
+                            stream,
+                            &model_spec.model,
                             idle_timeout,
                             Some(run_deadline),
-                            compact_abort,
-                            true,
+                            stream_abort.token(),
+                            |_| {},
                         )
                         .await
-                        {
-                            Ok(CompactionOutcome::Compacted(_, _)) => continue,
-                            Err(EngineError::Db(DbError::LeaseLost { .. })) => {
-                                return Ok(ExecutionOutcome::LeaseLost);
-                            }
-                            _ => {}
-                        }
                     }
+                    Ok(Err(e)) => {
+                        let latency_ms = call_started.elapsed().as_millis() as i32;
+                        let safe_err = redact_sensitive_text(&e.to_string());
+                        let usage = e
+                            .partial_usage()
+                            .cloned()
+                            .unwrap_or_else(NormalizedUsage::unavailable);
+                        let (cost_usd, completeness) =
+                            self.config.pricing.compute_cost(&model_spec.model, &usage);
+                        if let Err(usage_err) = self
+                            .db
+                            .record_ai_usage(RecordUsageInput {
+                                run_id: Some(lease.run_id),
+                                parent_run_id: None,
+                                request_id: Some(&lease.request_id),
+                                user_email: Some(&lease.user_email),
+                                call_kind: CallKind::Main,
+                                turn_index: Some(turn_index),
+                                provider: &model_spec.provider,
+                                api_protocol: model_spec.api_protocol,
+                                requested_model: &model_spec.model,
+                                served_model: &model_spec.model,
+                                provider_request_id: e.provider_request_id(),
+                                status: if e.is_timeout() {
+                                    CallOutcomeStatus::Timeout
+                                } else {
+                                    CallOutcomeStatus::Failed
+                                },
+                                usage: &usage,
+                                cost_usd,
+                                cost_completeness: completeness,
+                                latency_ms: Some(latency_ms),
+                                metadata: &json!({
+                                    "prompt_epoch": prefix.prompt_epoch,
+                                    "prefix_hash": prefix.system_hash,
+                                    "cache_key_scope": "conversation",
+                                    "error": safe_err,
+                                }),
+                            })
+                            .await
+                        {
+                            warn!(run_id = %lease.run_id, error = %usage_err, "failed to record pre-stream error ai_usage");
+                        }
 
-                    return self
-                        .finish_failed(
-                            lease,
-                            turn_index,
-                            &json!({"error": e.to_string()}),
-                            &e.to_string(),
-                        )
-                        .await;
-                }
-                Err(_) => {
-                    let latency_ms = call_started.elapsed().as_millis() as i32;
-                    let usage = NormalizedUsage::unavailable();
-                    let (cost_usd, completeness) =
-                        self.config.pricing.compute_cost(&model_spec.model, &usage);
-                    let _ = self
-                        .db
-                        .record_ai_usage(RecordUsageInput {
-                            run_id: Some(lease.run_id),
-                            parent_run_id: None,
-                            request_id: Some(&lease.request_id),
-                            user_email: Some(&lease.user_email),
-                            call_kind: CallKind::Main,
-                            turn_index: Some(turn_index),
-                            provider: &model_spec.provider,
-                            api_protocol: model_spec.api_protocol,
-                            requested_model: &model_spec.model,
-                            served_model: &model_spec.model,
-                            provider_request_id: None,
-                            status: CallOutcomeStatus::Timeout,
-                            usage: &usage,
-                            cost_usd,
-                            cost_completeness: completeness,
-                            latency_ms: Some(latency_ms),
-                            metadata: &json!({"error": "run_timeout_opening_stream"}),
-                        })
-                        .await;
-                    return self
-                        .finish_failed(
-                            lease,
-                            turn_index,
-                            &json!({"code": "run_timeout", "message": "model stream open exceeded run deadline"}),
-                            "run_timeout",
-                        )
-                        .await;
+                        if !overflow_retried && e.is_context_overflow() {
+                            overflow_retried = true;
+                            match self
+                                .run_forced_overflow_compaction(
+                                    &scope,
+                                    lease,
+                                    &conv,
+                                    &window,
+                                    turn_index,
+                                    &model_spec,
+                                    &compaction_spec,
+                                    compaction_provider.clone(),
+                                    idle_timeout,
+                                    run_deadline,
+                                    &lease_cancel,
+                                    &shutdown_token,
+                                    cancel_wakeup.clone(),
+                                )
+                                .await?
+                            {
+                                OverflowAction::RetryTurn => continue,
+                                OverflowAction::Stop(outcome) => return Ok(outcome),
+                                OverflowAction::Fail => {}
+                            }
+                        }
+
+                        return self
+                            .finish_failed(
+                                lease,
+                                turn_index,
+                                &json!({"error": safe_err}),
+                                &safe_err,
+                            )
+                            .await;
+                    }
+                    Err(_) => {
+                        let latency_ms = call_started.elapsed().as_millis() as i32;
+                        let usage = NormalizedUsage::unavailable();
+                        let (cost_usd, completeness) =
+                            self.config.pricing.compute_cost(&model_spec.model, &usage);
+                        if let Err(usage_err) = self
+                            .db
+                            .record_ai_usage(RecordUsageInput {
+                                run_id: Some(lease.run_id),
+                                parent_run_id: None,
+                                request_id: Some(&lease.request_id),
+                                user_email: Some(&lease.user_email),
+                                call_kind: CallKind::Main,
+                                turn_index: Some(turn_index),
+                                provider: &model_spec.provider,
+                                api_protocol: model_spec.api_protocol,
+                                requested_model: &model_spec.model,
+                                served_model: &model_spec.model,
+                                provider_request_id: None,
+                                status: CallOutcomeStatus::Timeout,
+                                usage: &usage,
+                                cost_usd,
+                                cost_completeness: completeness,
+                                latency_ms: Some(latency_ms),
+                                metadata: &json!({"error": "run_timeout_opening_stream"}),
+                            })
+                            .await
+                        {
+                            warn!(run_id = %lease.run_id, error = %usage_err, "failed to record timeout ai_usage");
+                        }
+                        return self
+                            .finish_failed(
+                                lease,
+                                turn_index,
+                                &json!({"code": "run_timeout", "message": "model stream open exceeded run deadline"}),
+                                "run_timeout",
+                            )
+                            .await;
+                    }
                 }
             };
 
@@ -569,7 +694,6 @@ impl RunExecutor {
                 })
                 .await?;
 
-            // Lease-fenced conversation token usage update (skipped if lease already lost).
             if !lease_cancel.is_cancelled()
                 && let Some(prompt_tokens) = collected.usage.total_prompt_input_tokens()
                 && let Err(DbError::LeaseLost { .. }) = self
@@ -593,57 +717,44 @@ impl RunExecutor {
                 if shutdown_token.is_cancelled() {
                     return self.finish_drain(lease, turn_index).await;
                 }
-                // User cancel: commit visible text only (never unfinished reasoning/tool calls).
-                if !collected.text.is_empty() {
-                    let _ = self
-                        .db
-                        .append_transcript_fenced(
-                            lease,
-                            RunKind::Primary,
-                            turn_index,
-                            TranscriptRole::Assistant,
-                            &json!([{"type": "text", "text": collected.text}]),
-                            None,
-                            Some((collected.text.len() / 4).max(1) as i32),
-                        )
-                        .await;
+                // Re-verify an active authorized cancel exists BEFORE committing partial text & cancelling!
+                match self.finish_cancelled(lease, turn_index).await? {
+                    Some(outcome) => return Ok(outcome),
+                    None => {
+                        // Cancel was revoked mid-stream before consumption; continue loop cleanly!
+                        continue;
+                    }
                 }
-                return self.finish_cancelled(lease, turn_index).await;
             }
 
             if let Some(err) = collected.error {
-                // Uniform overflow compact-and-retry for in-stream SSE context-overflow errors too!
+                let safe_err = redact_sensitive_text(&err.to_string());
                 if !overflow_retried && err.is_context_overflow() {
                     overflow_retried = true;
-                    let compact_abort =
-                        combined_abort_token(&lease_cancel, &user_cancel, &shutdown_token);
-                    match maybe_compact_window(
-                        &self.db,
-                        lease,
-                        &conv,
-                        &window,
-                        turn_index,
-                        &model_spec,
-                        &compaction_spec,
-                        compaction_provider.clone(),
-                        &self.config.compaction,
-                        &self.config.pricing,
-                        idle_timeout,
-                        Some(run_deadline),
-                        compact_abort,
-                        true,
-                    )
-                    .await
+                    match self
+                        .run_forced_overflow_compaction(
+                            &scope,
+                            lease,
+                            &conv,
+                            &window,
+                            turn_index,
+                            &model_spec,
+                            &compaction_spec,
+                            compaction_provider.clone(),
+                            idle_timeout,
+                            run_deadline,
+                            &lease_cancel,
+                            &shutdown_token,
+                            cancel_wakeup.clone(),
+                        )
+                        .await?
                     {
-                        Ok(CompactionOutcome::Compacted(_, _)) => continue,
-                        Err(EngineError::Db(DbError::LeaseLost { .. })) => {
-                            return Ok(ExecutionOutcome::LeaseLost);
-                        }
-                        _ => {}
+                        OverflowAction::RetryTurn => continue,
+                        OverflowAction::Stop(outcome) => return Ok(outcome),
+                        OverflowAction::Fail => {}
                     }
                 }
 
-                // NEVER dispatch tool calls from refused, incomplete, timed-out, or errored turns!
                 let err_code = match &err {
                     ProviderError::Refusal { .. } => "provider_refusal",
                     ProviderError::IncompleteResponse { .. } => "provider_incomplete_response",
@@ -654,8 +765,8 @@ impl RunExecutor {
                     .finish_failed(
                         lease,
                         turn_index,
-                        &json!({"code": err_code, "error": err.to_string()}),
-                        &err.to_string(),
+                        &json!({"code": err_code, "error": safe_err}),
+                        &safe_err,
                     )
                     .await;
             }
@@ -680,12 +791,35 @@ impl RunExecutor {
                 })
                 .collect();
 
+            // Scrub sensitive tokens/URLs inside model-generated tool arguments BEFORE appending to
+            // the immutable transcript so secrets cannot leak into audit history.
+            let sanitized_blocks: Vec<ContentBlock> = collected
+                .blocks
+                .iter()
+                .map(|blk| match blk {
+                    ContentBlock::ToolCall {
+                        call_id,
+                        provider_call_id,
+                        name,
+                        arguments,
+                        thought_signature,
+                    } => ContentBlock::ToolCall {
+                        call_id: call_id.clone(),
+                        provider_call_id: provider_call_id.clone(),
+                        name: name.clone(),
+                        arguments: sanitize_safe_output(arguments),
+                        thought_signature: thought_signature.clone(),
+                    },
+                    other => other.clone(),
+                })
+                .collect();
+
             let role = if tool_calls.is_empty() {
                 TranscriptRole::Assistant
             } else {
                 TranscriptRole::ToolCall
             };
-            let blocks_json = serde_json::to_value(&collected.blocks)
+            let blocks_json = serde_json::to_value(&sanitized_blocks)
                 .map_err(|e| EngineError::Invariant(e.to_string()))?;
             let provider_meta = json!({
                 "origin": model_spec.origin(),
@@ -744,8 +878,6 @@ impl RunExecutor {
                             return Ok(ExecutionOutcome::Completed);
                         }
                         Err(DbError::Conflict(msg)) if msg == "pending_signal_arrived" => {
-                            // Evaluate pending signals BEFORE looping into another LLM call so
-                            // rejected/stale signals never cause a spurious trailing-assistant turn.
                             match self
                                 .drain_boundary1_signals(
                                     lease,
@@ -758,15 +890,18 @@ impl RunExecutor {
                                     return Ok(ExecutionOutcome::LeaseLost);
                                 }
                                 SignalDrainResult::CancelAuthorized => {
-                                    return self.finish_cancelled(lease, turn_index + 1).await;
+                                    if let Some(outcome) =
+                                        self.finish_cancelled(lease, turn_index + 1).await?
+                                    {
+                                        return Ok(outcome);
+                                    }
+                                    continue;
                                 }
                                 SignalDrainResult::Continue { applied_steers } => {
                                     if applied_steers > 0 {
                                         turn_index += 1;
                                         break;
                                     }
-                                    // Zero signals were applied (all late signals were stale/rejected);
-                                    // retry completion immediately!
                                     continue;
                                 }
                             }
@@ -779,9 +914,20 @@ impl RunExecutor {
             }
 
             // ================================================================
-            // BOUNDARY 3: Tool batch dispatch (parallel reads, sequential writes,
-            // fail-closed lease/signal checks, synthetic closure in source order).
+            // BOUNDARY 3: Tool batch dispatch — re-verify requester status & authority
+            // AND authorized tool allowlist right BEFORE dispatching ANY tool!
             // ================================================================
+            let post_inf_user = self.db.get_user(&lease.user_email).await?.ok_or_else(|| {
+                EngineError::Invariant(format!("missing user {}", lease.user_email))
+            })?;
+            let mut requester_disabled_mid_turn = post_inf_user.status != UserStatus::Active;
+            if post_inf_user.authority.rank() < active_authority.rank() {
+                active_authority = post_inf_user.authority;
+                authorized_tools = self.tools.list_tools(active_authority).await;
+            }
+            let authorized_names: HashSet<String> =
+                authorized_tools.iter().map(|t| t.name.clone()).collect();
+
             let ctx = ToolExecutionContext {
                 run_id: lease.run_id,
                 request_id: lease.request_id.clone(),
@@ -791,37 +937,57 @@ impl RunExecutor {
                 turn_index,
                 lease_owner: lease.lease_owner.clone(),
                 lease_epoch: lease.lease_epoch,
+                reserved_effect_claim_id: None,
             };
 
             let mut classified = Vec::with_capacity(tool_calls.len());
             for (idx, (call_id, prov_id, name, args)) in tool_calls.into_iter().enumerate() {
-                let (_canon, eff) = self.tools.classify_tool(&name).await;
-                classified.push((idx, call_id, prov_id, name, args, eff));
+                let (canon, eff) = self.tools.classify_tool(&name).await;
+                classified.push((idx, call_id, prov_id, name, canon, args, eff));
             }
 
             type IndexedToolOutcome = (String, Option<String>, String, ToolCallOutcome);
             let mut results: Vec<Option<IndexedToolOutcome>> = vec![None; classified.len()];
 
-            let tool_abort = combined_abort_token(&lease_cancel, &user_cancel, &CancellationToken::new());
+            let tool_abort = ScopedTurnAbort::new(
+                self.db.clone(),
+                lease.run_id,
+                &lease_cancel,
+                &CancellationToken::new(),
+                Some(cancel_wakeup.clone()),
+            );
 
-            // 3a. Run read-only calls concurrently with bounded semaphore.
+            // 3a. Run authorized read-only calls concurrently with bounded semaphore.
             let read_sem = Arc::new(Semaphore::new(8));
             let mut read_handles = Vec::new();
-            for (idx, call_id, prov_id, name, args, eff) in &classified {
+            for (idx, call_id, prov_id, name, canon, args, eff) in &classified {
                 if *eff == EffectClass::Read {
                     let idx = *idx;
                     let call_id = call_id.clone();
                     let prov_id = prov_id.clone();
                     let name = name.clone();
+                    let canon = canon.clone();
                     let args = args.clone();
                     let tools = self.tools.clone();
                     let ctx = ctx.clone();
-                    let cancel = tool_abort.clone();
+                    let cancel = tool_abort.token();
                     let sem = read_sem.clone();
+                    let is_allowed = !requester_disabled_mid_turn && authorized_names.contains(&name);
 
                     read_handles.push(tokio::spawn(async move {
                         let _permit = sem.acquire_owned().await;
-                        let outcome = if cancel.is_cancelled() {
+                        let outcome = if !is_allowed {
+                            synthetic_denied_outcome(
+                                &name,
+                                &canon,
+                                EffectClass::Read,
+                                if requester_disabled_mid_turn {
+                                    "user was disabled before tool dispatch"
+                                } else {
+                                    "tool is not authorized for current user authority"
+                                },
+                            )
+                        } else if cancel.is_cancelled() {
                             synthetic_cancelled_outcome(&name, EffectClass::Read)
                         } else {
                             tools
@@ -846,11 +1012,12 @@ impl RunExecutor {
                 }
             }
 
-            // 3b. Run mutating & FinalReply calls strictly sequentially, failing closed on lease/DB error!
+            // 3b. Run mutating & FinalReply calls strictly sequentially, failing closed on lease/DB error
+            // AND atomically reserving `is_final_reply` claims under the run lock before FinalReply dispatch!
             let mut parked_status: Option<RunStatus> = None;
             let mut cancel_triggered = false;
 
-            for (idx, call_id, prov_id, name, args, eff) in &classified {
+            for (idx, call_id, prov_id, name, canon, args, eff) in &classified {
                 if !eff.is_mutating() {
                     continue;
                 }
@@ -858,25 +1025,215 @@ impl RunExecutor {
                     return Ok(ExecutionOutcome::LeaseLost);
                 }
 
-                let check_steer = *eff == EffectClass::FinalReply;
+                if requester_disabled_mid_turn {
+                    results[*idx] = Some((
+                        call_id.clone(),
+                        prov_id.clone(),
+                        name.clone(),
+                        synthetic_denied_outcome(
+                            name,
+                            canon,
+                            *eff,
+                            "user was disabled before tool dispatch",
+                        ),
+                    ));
+                    continue;
+                }
+
+                if !authorized_names.contains(name) {
+                    results[*idx] = Some((
+                        call_id.clone(),
+                        prov_id.clone(),
+                        name.clone(),
+                        synthetic_denied_outcome(
+                            name,
+                            canon,
+                            *eff,
+                            "tool is not authorized for current user authority",
+                        ),
+                    ));
+                    continue;
+                }
+
+                if *eff == EffectClass::FinalReply {
+                    if cancel_triggered || parked_status.is_some() {
+                        results[*idx] = Some((
+                            call_id.clone(),
+                            prov_id.clone(),
+                            name.clone(),
+                            synthetic_cancelled_outcome(name, *eff),
+                        ));
+                        continue;
+                    }
+
+                    let args_sha = canonical_json_sha256(args);
+                    let effect_key = format!("final_reply:{turn_index}:{call_id}:{args_sha}");
+                    let reservation = match self
+                        .db
+                        .reserve_final_reply_claim_fenced(
+                            lease,
+                            turn_index,
+                            active_authority.rank(),
+                            &effect_key,
+                            canon,
+                            &args_sha,
+                            OwnershipMode::Engine,
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(DbError::LeaseLost { .. }) => return Ok(ExecutionOutcome::LeaseLost),
+                        Err(e) => return Err(e.into()),
+                    };
+
+                    let outcome = match reservation {
+                        FinalReplyReservation::BlockedByCancel => {
+                            cancel_triggered = true;
+                            synthetic_cancelled_outcome(name, *eff)
+                        }
+                        FinalReplyReservation::BlockedBySteer => {
+                            synthetic_steered_final_reply_outcome(name)
+                        }
+                        FinalReplyReservation::RequesterUnauthorized => {
+                            requester_disabled_mid_turn = true;
+                            synthetic_denied_outcome(
+                                name,
+                                canon,
+                                *eff,
+                                "requester disabled or demoted before final reply dispatch",
+                            )
+                        }
+                        FinalReplyReservation::AlreadyCompleted { effect_claim_id } => {
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon.clone(),
+                                effect_class: EffectClass::FinalReply,
+                                status: "succeeded".to_string(),
+                                is_error: false,
+                                output: json!({
+                                    "deduplicated": true,
+                                    "effect_claim_id": effect_claim_id,
+                                }),
+                                safe_error: None,
+                                effect_claim_id: Some(effect_claim_id),
+                                duration_ms: 0,
+                                park_run_status: None,
+                            }
+                        }
+                        FinalReplyReservation::Reserved { effect_claim_id } => {
+                            let mut fr_ctx = ctx.clone();
+                            fr_ctx.reserved_effect_claim_id = Some(effect_claim_id.clone());
+                            let mut out = self
+                                .tools
+                                .execute_tool(
+                                    &fr_ctx,
+                                    &ToolCallRequest {
+                                        tool_call_id: call_id.clone(),
+                                        external_name: name.clone(),
+                                        arguments: args.clone(),
+                                    },
+                                    tool_abort.token(),
+                                )
+                                .await;
+                            if out.effect_claim_id.is_none() {
+                                out.effect_claim_id = Some(effect_claim_id.clone());
+                            }
+                            let claim_status = if out.park_run_status
+                                == Some(RunStatus::ReconciliationRequired)
+                            {
+                                "reconciliation_required"
+                            } else if out.is_error {
+                                "failed"
+                            } else {
+                                "completed"
+                            };
+                            let receipt = out
+                                .output
+                                .get("receipt_id")
+                                .and_then(Value::as_str);
+                            let safe_out_val = sanitize_safe_output(&out.output);
+                            let safe_err_val = out.safe_error.as_ref().map(sanitize_safe_output);
+                            match self
+                                .db
+                                .finalize_final_reply_claim_fenced(
+                                    lease,
+                                    &effect_claim_id,
+                                    claim_status,
+                                    receipt,
+                                    Some(&safe_out_val),
+                                    safe_err_val.as_ref(),
+                                )
+                                .await
+                            {
+                                Ok(()) => {}
+                                Err(DbError::LeaseLost { .. }) => {
+                                    return Ok(ExecutionOutcome::LeaseLost);
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                            out
+                        }
+                    };
+
+                    if let Some(park) = outcome.park_run_status {
+                        parked_status = Some(park);
+                    }
+                    results[*idx] =
+                        Some((call_id.clone(), prov_id.clone(), name.clone(), outcome));
+                    continue;
+                }
+
+                // Regular Write / Irreversible tool call: re-check requester & cancel under run lock!
                 let sig_check = match self
                     .db
-                    .check_pre_write_signals_fenced(lease, turn_index, check_steer)
+                    .check_pre_write_signals_fenced(lease, turn_index, false)
                     .await
                 {
                     Ok(c) => c,
                     Err(DbError::LeaseLost { .. }) => return Ok(ExecutionOutcome::LeaseLost),
-                    Err(e) => return Err(e.into()), // Fail closed — NEVER dispatch write on DB error!
+                    Err(e) => return Err(e.into()),
                 };
 
-                if user_cancel.is_cancelled() || sig_check.authorized_cancel {
+                if !sig_check.requester_active {
+                    requester_disabled_mid_turn = true;
+                    results[*idx] = Some((
+                        call_id.clone(),
+                        prov_id.clone(),
+                        name.clone(),
+                        synthetic_denied_outcome(
+                            name,
+                            canon,
+                            *eff,
+                            "user was disabled before write dispatch",
+                        ),
+                    ));
+                    continue;
+                }
+                if sig_check.requester_authority.rank() < active_authority.rank() {
+                    active_authority = sig_check.requester_authority;
+                    let updated_tools = self.tools.list_tools(active_authority).await;
+                    if !updated_tools.iter().any(|t| t.name == *name) {
+                        results[*idx] = Some((
+                            call_id.clone(),
+                            prov_id.clone(),
+                            name.clone(),
+                            synthetic_denied_outcome(
+                                name,
+                                canon,
+                                *eff,
+                                "user was demoted before write dispatch",
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+
+                if sig_check.authorized_cancel {
                     cancel_triggered = true;
                 }
 
                 let outcome = if cancel_triggered || parked_status.is_some() {
                     synthetic_cancelled_outcome(name, *eff)
-                } else if check_steer && sig_check.authorized_steer {
-                    synthetic_steered_final_reply_outcome(name)
                 } else {
                     self.tools
                         .execute_tool(
@@ -886,7 +1243,7 @@ impl RunExecutor {
                                 external_name: name.clone(),
                                 arguments: args.clone(),
                             },
-                            tool_abort.clone(),
+                            tool_abort.token(),
                         )
                         .await
                 };
@@ -896,15 +1253,17 @@ impl RunExecutor {
                 }
                 results[*idx] = Some((call_id.clone(), prov_id.clone(), name.clone(), outcome));
             }
+            drop(tool_abort);
 
             if lease_cancel.is_cancelled() {
                 return Ok(ExecutionOutcome::LeaseLost);
             }
 
-            // 3c. Build source-ordered ToolResults & audit rows, then commit ATOMICALLY with turn_count!
+            // 3c. Build source-ordered ToolResults & audit rows, then commit ATOMICALLY with turn_count
+            // and optional parked status!
             let mut result_blocks = Vec::with_capacity(classified.len());
             let mut audits = Vec::with_capacity(classified.len());
-            for (idx, call_id, prov_id, name, args, eff) in classified {
+            for (idx, call_id, prov_id, name, _canon, args, eff) in classified {
                 let (_, _, _, outcome) = results[idx].take().unwrap_or_else(|| {
                     (
                         call_id.clone(),
@@ -987,11 +1346,92 @@ impl RunExecutor {
                 };
             }
 
-            if cancel_triggered || user_cancel.is_cancelled() {
-                return self.finish_cancelled(lease, next_turn).await;
+            if requester_disabled_mid_turn {
+                return self
+                    .finish_failed(
+                        lease,
+                        next_turn,
+                        &json!({"code": "user_disabled", "message": "user was disabled during tool batch"}),
+                        "user_disabled",
+                    )
+                    .await;
+            }
+
+            if cancel_triggered
+                && let Some(outcome) = self.finish_cancelled(lease, next_turn).await?
+            {
+                return Ok(outcome);
             }
 
             turn_index = next_turn;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_forced_overflow_compaction(
+        &self,
+        scope: &UserScope,
+        lease: &RunLease,
+        conv: &petunia_db::ConversationRow,
+        window: &petunia_db::ActiveWindow,
+        turn_index: i32,
+        model_spec: &ModelSpec,
+        compaction_spec: &ModelSpec,
+        compaction_provider: Arc<dyn petunia_providers::ModelProvider>,
+        idle_timeout: Duration,
+        run_deadline: Instant,
+        lease_cancel: &CancellationToken,
+        shutdown_token: &CancellationToken,
+        cancel_wakeup: Arc<Notify>,
+    ) -> Result<OverflowAction, EngineError> {
+        let compact_abort = ScopedTurnAbort::new(
+            self.db.clone(),
+            lease.run_id,
+            lease_cancel,
+            shutdown_token,
+            Some(cancel_wakeup),
+        );
+        match maybe_compact_window(
+            &self.db,
+            scope,
+            lease,
+            conv,
+            window,
+            turn_index,
+            model_spec,
+            compaction_spec,
+            compaction_provider,
+            &self.config.compaction,
+            &self.config.pricing,
+            idle_timeout,
+            Some(run_deadline),
+            compact_abort.token(),
+            true,
+        )
+        .await
+        {
+            Ok(CompactionOutcome::Compacted(_, _)) => Ok(OverflowAction::RetryTurn),
+            Ok(CompactionOutcome::Cancelled) => {
+                if lease_cancel.is_cancelled() {
+                    return Ok(OverflowAction::Stop(ExecutionOutcome::LeaseLost));
+                }
+                if shutdown_token.is_cancelled() {
+                    return Ok(OverflowAction::Stop(
+                        self.finish_drain(lease, turn_index).await?,
+                    ));
+                }
+                if let Some(outcome) = self.finish_cancelled(lease, turn_index).await? {
+                    return Ok(OverflowAction::Stop(outcome));
+                }
+                Ok(OverflowAction::Fail)
+            }
+            Ok(CompactionOutcome::Failed(_) | CompactionOutcome::Skipped) => {
+                Ok(OverflowAction::Fail)
+            }
+            Err(EngineError::Db(DbError::LeaseLost { .. })) => {
+                Ok(OverflowAction::Stop(ExecutionOutcome::LeaseLost))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -1105,8 +1545,6 @@ impl RunExecutor {
         turn_index: i32,
         active_authority: &mut Authority,
     ) -> Result<SignalDrainResult, EngineError> {
-        // First atomically validate all pending Cancel signals under the fenced run lock
-        // (marking unauthorized/disabled cancels `rejected_stale` immediately).
         let cancel_check = match self
             .db
             .check_pre_write_signals_fenced(lease, turn_index, false)
@@ -1126,7 +1564,6 @@ impl RunExecutor {
             Err(e) => return Err(e.into()),
         };
 
-        // Atomically consume pending Steer signals in FIFO order (single tx per steer).
         let mut applied_steers = 0usize;
         for sig in pending_signals
             .into_iter()
@@ -1196,25 +1633,29 @@ impl RunExecutor {
         error_payload: &Value,
         reason: &str,
     ) -> Result<ExecutionOutcome, EngineError> {
+        let safe_payload = sanitize_safe_output(error_payload);
+        let safe_reason = redact_sensitive_text(reason);
         match self
             .db
-            .fail_run_fenced(lease, turn_index, error_payload)
+            .fail_run_fenced(lease, turn_index, &safe_payload)
             .await
         {
             Ok(RunStatus::ReconciliationRequired) => Ok(ExecutionOutcome::ReconciliationRequired),
-            Ok(_) => Ok(ExecutionOutcome::Failed(reason.to_string())),
+            Ok(_) => Ok(ExecutionOutcome::Failed(safe_reason)),
             Err(DbError::LeaseLost { .. }) => Ok(ExecutionOutcome::LeaseLost),
             Err(e) => Err(e.into()),
         }
     }
 
+    /// Returns `Ok(Some(outcome))` if the run was terminated/lost, or `Ok(None)` if no authorized
+    /// pending cancel signal remained (e.g., sender was disabled before consumption).
     async fn finish_cancelled(
         &self,
         lease: &RunLease,
         turn_index: i32,
-    ) -> Result<ExecutionOutcome, EngineError> {
+    ) -> Result<Option<ExecutionOutcome>, EngineError> {
         match self.db.cancel_run_fenced(lease, turn_index).await {
-            Ok(RunStatus::ReconciliationRequired) => {
+            Ok(CancelRunOutcome::ReconciliationRequired) => {
                 let _ = self
                     .db
                     .append_admin_event(
@@ -1224,9 +1665,9 @@ impl RunExecutor {
                         &json!({"reason": "cancel_during_ambiguous_write"}),
                     )
                     .await;
-                Ok(ExecutionOutcome::ReconciliationRequired)
+                Ok(Some(ExecutionOutcome::ReconciliationRequired))
             }
-            Ok(_) => {
+            Ok(CancelRunOutcome::Cancelled) => {
                 let _ = self
                     .db
                     .append_admin_event(
@@ -1236,38 +1677,19 @@ impl RunExecutor {
                         &json!({"turn_index": turn_index}),
                     )
                     .await;
-                Ok(ExecutionOutcome::Cancelled)
+                Ok(Some(ExecutionOutcome::Cancelled))
             }
-            Err(DbError::LeaseLost { .. }) => Ok(ExecutionOutcome::LeaseLost),
+            Ok(CancelRunOutcome::NoAuthorizedCancel) => Ok(None),
+            Err(DbError::LeaseLost { .. }) => Ok(Some(ExecutionOutcome::LeaseLost)),
             Err(e) => Err(e.into()),
         }
     }
 }
 
-/// Returns a child token that cancels as soon as any of the three parent tokens cancels.
-fn combined_abort_token(
-    a: &CancellationToken,
-    b: &CancellationToken,
-    c: &CancellationToken,
-) -> CancellationToken {
-    let out = CancellationToken::new();
-    if a.is_cancelled() || b.is_cancelled() || c.is_cancelled() {
-        out.cancel();
-        return out;
-    }
-    let a = a.clone();
-    let b = b.clone();
-    let c = c.clone();
-    let out_clone = out.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = a.cancelled() => out_clone.cancel(),
-            _ = b.cancelled() => out_clone.cancel(),
-            _ = c.cancelled() => out_clone.cancel(),
-            _ = out_clone.cancelled() => {}
-        }
-    });
-    out
+enum OverflowAction {
+    RetryTurn,
+    Stop(ExecutionOutcome),
+    Fail,
 }
 
 fn synthetic_cancelled_outcome(tool_name: &str, effect_class: EffectClass) -> ToolCallOutcome {
@@ -1283,6 +1705,30 @@ fn synthetic_cancelled_outcome(tool_name: &str, effect_class: EffectClass) -> To
             "tool": tool_name,
         }),
         safe_error: Some(json!({"code": "aborted_before_dispatch"})),
+        effect_claim_id: None,
+        duration_ms: 0,
+        park_run_status: None,
+    }
+}
+
+fn synthetic_denied_outcome(
+    tool_name: &str,
+    canonical_tool_id: &str,
+    effect_class: EffectClass,
+    reason: &str,
+) -> ToolCallOutcome {
+    ToolCallOutcome {
+        mcp_server: None,
+        canonical_tool_id: canonical_tool_id.to_string(),
+        effect_class,
+        status: "denied".to_string(),
+        is_error: true,
+        output: json!({
+            "denied": true,
+            "reason": reason,
+            "tool": tool_name,
+        }),
+        safe_error: Some(json!({"code": "unauthorized_tool_dispatch", "reason": reason})),
         effect_claim_id: None,
         duration_ms: 0,
         park_run_status: None,

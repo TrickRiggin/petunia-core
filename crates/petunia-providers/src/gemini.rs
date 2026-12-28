@@ -10,8 +10,10 @@ use petunia_types::{
     NormalizedUsage, UsageStatus,
 };
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Thin native adapter for Google Gemini `streamGenerateContent?alt=sse`.
 /// Preserves `thought: true` opaque parts and part-attached `thoughtSignature` metadata
@@ -225,7 +227,21 @@ impl ModelProvider for GoogleGeminiProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let (tx, rx) = mpsc::channel(2);
+                    let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
+                    return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
+                }
+                r = tokio::time::timeout(Duration::from_secs(15), resp.text()) => {
+                    match r {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => format!("error reading error body: {e}"),
+                        Err(_) => "timed out reading provider error body".to_string(),
+                    }
+                }
+            };
             return Err(ProviderError::ApiStatus {
                 status: status.as_u16(),
                 body: text,
@@ -243,10 +259,13 @@ impl ModelProvider for GoogleGeminiProvider {
             let mut latest_usage: Option<NormalizedUsage> = None;
             let mut latest_finish_reason: Option<String> = None;
             let mut call_seq: usize = 0;
+            let turn_nonce = Uuid::now_v7().simple().to_string();
+            let turn_suffix = &turn_nonce[20..];
 
             loop {
                 let next_chunk = tokio::select! {
                     biased;
+                    _ = tx.closed() => return,
                     _ = cancel.cancelled() => {
                         let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
                         return;
@@ -343,7 +362,7 @@ impl ModelProvider for GoogleGeminiProvider {
                                         .map(ToString::to_string);
                                     let canonical_id = match &native_id {
                                         Some(raw) => normalize_tool_call_id(raw),
-                                        None => format!("gemini_fc_{call_seq}"),
+                                        None => format!("gemini_fc_{turn_suffix}_{call_seq}"),
                                     };
                                     if !name.is_empty() {
                                         let _ = tx

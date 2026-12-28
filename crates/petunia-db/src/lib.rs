@@ -91,30 +91,38 @@ impl PetuniaDb {
         &self.database_url
     }
 
-    /// Acquires a row-level `FOR NO KEY UPDATE` lock on the active, unexpired fenced `runs` row.
-    /// Must be called inside every fenced mutation transaction BEFORE checking signals or writing
-    /// dependent rows so concurrent lease reaping / reclaims cannot race under `READ COMMITTED`.
+    /// Acquires a row-level `FOR NO KEY UPDATE` lock on the active `runs` row and verifies
+    /// full lease identity (`run_id`, `request_id`, `conversation_id`, `user_email`, `lease_epoch`,
+    /// `lease_owner`) AND checks `lease_expires_at > clock_timestamp()` AFTER the lock is held.
+    ///
+    /// Evaluating `clock_timestamp()` after locking guarantees a transaction that waited on a row
+    /// lock until after expiry can NEVER satisfy a stale transaction-start `now()` timestamp.
     pub(crate) async fn lock_fenced_run(
         tx: &mut Transaction<'_, Postgres>,
         lease: &RunLease,
     ) -> Result<(), DbError> {
-        let locked: Option<i32> = sqlx::query_scalar(
-            "SELECT 1
+        let still_valid: Option<bool> = sqlx::query_scalar(
+            "SELECT (lease_expires_at > clock_timestamp()) AS still_valid
              FROM runs
              WHERE run_id = $1
-               AND lease_epoch = $2
-               AND lease_owner = $3
+               AND request_id = $2
+               AND conversation_id = $3
+               AND user_email = $4
+               AND lease_epoch = $5
+               AND lease_owner = $6
                AND status = 'running'
-               AND lease_expires_at > now()
              FOR NO KEY UPDATE",
         )
         .bind(lease.run_id)
+        .bind(&lease.request_id)
+        .bind(lease.conversation_id)
+        .bind(&lease.user_email)
         .bind(lease.lease_epoch)
         .bind(&lease.lease_owner)
         .fetch_optional(&mut **tx)
         .await?;
 
-        if locked.is_none() {
+        if still_valid != Some(true) {
             return Err(DbError::LeaseLost {
                 run_id: lease.run_id,
                 lease_epoch: lease.lease_epoch,

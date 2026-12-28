@@ -10,6 +10,8 @@ pub enum AuthorityError {
     UnknownAuthority(String),
     #[error("unknown authority rank: {0}")]
     UnknownRank(i16),
+    #[error("admin authority required (found {0})")]
+    AdminRequired(String),
 }
 
 /// Authoritative role rank stored explicitly as SMALLINT in Postgres.
@@ -123,6 +125,27 @@ impl UserScope {
 
     pub fn authority(&self) -> Authority {
         self.authority
+    }
+}
+
+/// Explicit privileged capability marker required for cross-user governance/audit queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminScope {
+    email: String,
+}
+
+impl AdminScope {
+    pub fn try_new(email: impl AsRef<str>, authority: Authority) -> Result<Self, AuthorityError> {
+        if authority != Authority::Admin {
+            return Err(AuthorityError::AdminRequired(authority.as_str().to_string()));
+        }
+        Ok(Self {
+            email: crate::security::normalize_email(email.as_ref()),
+        })
+    }
+
+    pub fn email(&self) -> &str {
+        &self.email
     }
 }
 

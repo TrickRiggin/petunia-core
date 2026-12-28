@@ -140,8 +140,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let pool = WorkerPool::new(db, cfg.clone(), providers, tools, worker_prefix);
                 let worker_shutdown = shutdown.clone();
                 tasks.spawn(async move {
-                    pool.run_until_shutdown(worker_shutdown).await;
-                    Ok("worker")
+                    pool.run_until_shutdown(worker_shutdown)
+                        .await
+                        .map(|()| "worker")
                 });
             }
 

@@ -499,9 +499,30 @@ async fn incomplete_refused_and_premature_eof_streams_fail_closed_across_all_pro
     )
     .await;
     let oai2 = OpenAiResponsesProvider::with_base_url("openai", ApiProtocol::OpenAiResponses, u2, test_http_client(), "k");
-    let out2 = collect_turn_stream(oai2.stream_turn(req_oai, CancellationToken::new()).await.unwrap(), "gpt-6.2-sol", |_| {}).await;
+    let out2 = collect_turn_stream(oai2.stream_turn(req_oai.clone(), CancellationToken::new()).await.unwrap(), "gpt-6.2-sol", |_| {}).await;
     assert!(matches!(out2.error, Some(ProviderError::IncompleteResponse { .. })));
     assert_eq!(out2.usage.usage_status, UsageStatus::Partial);
+
+    // 2b. OpenAI refusal events + missing/non-string function_call arguments -> Refusal error & no invented `{}`!
+    let (u2b, _, _) = spawn_mock_sse_server(
+        "/responses",
+        vec![
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_ref\",\"model\":\"gpt-6.2-sol\"}}\n\n".into(),
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c_missing\",\"name\":\"write_item\"}}\n\n".into(),
+            "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Cannot comply.\"}\n\n".into(),
+            "data: {\"type\":\"response.refusal.done\",\"refusal\":\"Cannot comply.\"}\n\n".into(),
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_ref\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":5,\"total_tokens\":55}}}\n\n".into(),
+        ],
+        None,
+    )
+    .await;
+    let oai2b = OpenAiResponsesProvider::with_base_url("openai", ApiProtocol::OpenAiResponses, u2b, test_http_client(), "k");
+    let out2b = collect_turn_stream(oai2b.stream_turn(req_oai, CancellationToken::new()).await.unwrap(), "gpt-6.2-sol", |_| {}).await;
+    assert!(matches!(out2b.error, Some(ProviderError::Refusal { .. })));
+    assert!(
+        !out2b.blocks.iter().any(|b| matches!(b, ContentBlock::ToolCall { .. })),
+        "missing function_call arguments must NEVER fabricate empty JSON object"
+    );
 
     // 3. Anthropic stop_reason=refusal with tool_use -> Refusal error!
     let (u3, _, _) = spawn_mock_sse_server(
@@ -767,4 +788,75 @@ async fn openrouter_responses_captures_provider_cost_and_session_id() {
     );
     let body = captured.lock().unwrap()[0].clone();
     assert_eq!(body["session_id"], "petunia:conv:or1");
+}
+
+#[tokio::test]
+async fn gemini_keeps_unsigned_and_signed_text_parts_distinct_and_generates_unique_fallback_ids() {
+    let sse = vec![
+        "data: {\"responseId\":\"g_part1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"First unsigned part. \"}]}}]}\n\n".to_string(),
+        "data: {\"responseId\":\"g_part1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Second signed part.\",\"thoughtSignature\":\"SIG_PART_2\"},{\"functionCall\":{\"name\":\"read_x\",\"args\":{\"a\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":10,\"totalTokenCount\":60}}\n\n".to_string(),
+    ];
+    let (base_url, _, _) =
+        spawn_mock_sse_server("/v1beta/models/gemini-2.5-pro:streamGenerateContent", sse, None)
+            .await;
+    let provider = GoogleGeminiProvider::with_base_url(
+        "gemini",
+        base_url,
+        test_http_client(),
+        "gem-key",
+    );
+    let req = TurnRequest {
+        model: ModelSpec {
+            provider: "gemini".into(),
+            api_protocol: ApiProtocol::GoogleGemini,
+            model: "gemini-2.5-pro".into(),
+            reasoning_effort: None,
+            context_window: 1_000_000,
+            max_output_tokens: 1024,
+        },
+        prompt_cache_key: "k".into(),
+        system_blocks: vec![],
+        tools: vec![],
+        messages: vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("hi")],
+            origin: None,
+        }],
+        allow_parallel_tool_calls: true,
+    };
+
+    let out1 = collect_turn_stream(
+        provider.stream_turn(req.clone(), CancellationToken::new()).await.unwrap(),
+        "gemini-2.5-pro",
+        |_| {},
+    )
+    .await;
+    let out2 = collect_turn_stream(
+        provider.stream_turn(req, CancellationToken::new()).await.unwrap(),
+        "gemini-2.5-pro",
+        |_| {},
+    )
+    .await;
+
+    // Unsigned text and signed text must remain two distinct parts (never merged)!
+    assert_eq!(out1.blocks.len(), 3);
+    assert!(matches!(
+        &out1.blocks[0],
+        ContentBlock::Text { text, thought_signature: None } if text == "First unsigned part. "
+    ));
+    assert!(matches!(
+        &out1.blocks[1],
+        ContentBlock::Text { text, thought_signature: Some(sig) } if text == "Second signed part." && sig == "SIG_PART_2"
+    ));
+
+    // Synthesized fallback call_ids without native `id` MUST be unique across turns!
+    let id1 = match &out1.blocks[2] {
+        ContentBlock::ToolCall { call_id, .. } => call_id.clone(),
+        other => panic!("expected ToolCall, got {other:?}"),
+    };
+    let id2 = match &out2.blocks[2] {
+        ContentBlock::ToolCall { call_id, .. } => call_id.clone(),
+        other => panic!("expected ToolCall, got {other:?}"),
+    };
+    assert_ne!(id1, id2, "fallback Gemini call_ids must never repeat across turns");
 }
