@@ -23,8 +23,9 @@ use petunia_db::{
 };
 use petunia_sandbox::{ProfileKeyProvider, SandboxBackend};
 use petunia_types::{
-    canonical_json_sha256, redact_sensitive_text, sanitize_safe_output, sandbox_profile_for_email,
-    sha256_hex, Authority, PetuniaConfig, UserStatus,
+    canonical_json_sha256, redact_sensitive_text, redact_sensitive_text_with_secrets,
+    sanitize_safe_output_with_secrets, sandbox_profile_for_email, sha256_hex, Authority,
+    PetuniaConfig, UserStatus,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -210,15 +211,25 @@ fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn format_run_view_json(view: &CompatRunView, fallback_model: &str) -> Value {
+fn format_run_view_json(
+    view: &CompatRunView,
+    fallback_model: &str,
+    secret_refs: &[&str],
+) -> Value {
     let model = view
         .served_model
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback_model);
 
-    let safe_err = view.safe_error.as_ref().map(sanitize_safe_output);
-    let safe_out = view.output.as_deref().map(redact_sensitive_text);
+    let safe_err = view
+        .safe_error
+        .as_ref()
+        .map(|e| sanitize_safe_output_with_secrets(e, secret_refs));
+    let safe_out = view
+        .output
+        .as_deref()
+        .map(|o| redact_sensitive_text_with_secrets(o, secret_refs));
 
     let mut obj = Map::new();
     obj.insert("run_id".into(), json!(view.compat_run_id));
@@ -717,7 +728,13 @@ async fn get_profile_run(
     match state.db.get_compat_hermes_run(&profile, run_id).await {
         Ok(Some(view)) => {
             let fallback_model = state.default_model_for_authority(user.authority);
-            (StatusCode::OK, Json(format_run_view_json(&view, fallback_model))).into_response()
+            let db_secrets = state.db.redaction_secrets();
+            let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+            (
+                StatusCode::OK,
+                Json(format_run_view_json(&view, fallback_model, &secret_refs)),
+            )
+                .into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "run_not_found", "run not found"),
         Err(e) => {
@@ -747,7 +764,13 @@ async fn stop_profile_run(
     match state.db.stop_compat_hermes_run(&profile, run_id).await {
         Ok(Some(view)) => {
             let fallback_model = state.default_model_for_authority(user.authority);
-            (StatusCode::OK, Json(format_run_view_json(&view, fallback_model))).into_response()
+            let db_secrets = state.db.redaction_secrets();
+            let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+            (
+                StatusCode::OK,
+                Json(format_run_view_json(&view, fallback_model, &secret_refs)),
+            )
+                .into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "run_not_found", "run not found"),
         Err(e) => {

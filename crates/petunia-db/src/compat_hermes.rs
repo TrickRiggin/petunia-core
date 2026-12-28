@@ -2,8 +2,9 @@
 
 use crate::{DbError, PetuniaDb, CHANNEL_RUNS, CHANNEL_SIGNALS};
 use petunia_types::{
-    canonical_json_sha256, normalize_email, redact_sensitive_text, sanitize_safe_output,
-    sandbox_profile_for_email, Authority, RequestStatus, RunStatus, SignalType, UserStatus,
+    canonical_json_sha256, normalize_email, redact_sensitive_text_with_secrets,
+    sanitize_safe_output_with_secrets, sandbox_profile_for_email, Authority, RequestStatus,
+    RunStatus, SignalType, UserStatus,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -337,16 +338,21 @@ impl PetuniaDb {
         let request_id = format!("req_hermes_{}", run_id.simple());
         let admission_id = format!("adm_{}", Uuid::now_v7().simple());
         let source_msg_id = format!("compat_hermes:{}:{}", input.profile, input.idempotency_key);
-        let safe_input = redact_sensitive_text(input.input_text);
-        let source_capture = sanitize_safe_output(&json!({
-            "transport": "compat_hermes",
-            "profile": input.profile,
-            "session_id": input.session_id,
-            "session_key": input.session_key,
-            "idempotency_key": input.idempotency_key,
-            "compat_run_id": compat_run_id,
-            "admission_id": admission_id,
-        }));
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_input = redact_sensitive_text_with_secrets(input.input_text, &secret_refs);
+        let source_capture = sanitize_safe_output_with_secrets(
+            &json!({
+                "transport": "compat_hermes",
+                "profile": input.profile,
+                "session_id": input.session_id,
+                "session_key": input.session_key,
+                "idempotency_key": input.idempotency_key,
+                "compat_run_id": compat_run_id,
+                "admission_id": admission_id,
+            }),
+            &secret_refs,
+        );
         let source_capture_sha256 = canonical_json_sha256(&source_capture);
 
         sqlx::query(
@@ -1005,13 +1011,15 @@ impl PetuniaDb {
         .fetch_all(&self.pool)
         .await?;
 
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         let messages = rows
             .into_iter()
             .filter_map(|r| {
                 let role: String = r.get("role");
                 let content: Value = r.get("content");
                 let turn_index: i32 = r.get("turn_index");
-                let visible = project_visible_message_content(&content)?;
+                let visible = project_visible_message_content(&content, &secret_refs)?;
                 Some(json!({
                     "role": role,
                     "content": visible,
@@ -1026,10 +1034,13 @@ impl PetuniaDb {
 
 /// Projects ONLY visible user/assistant text blocks for `/api/sessions/<id>/messages`, strictly
 /// excluding opaque reasoning blobs (`opaque_reasoning`, `thinking`, `redacted_thinking`,
-/// `encrypted_content`, `thought_signature`, `signature`) and redacting sensitive text.
-fn project_visible_message_content(content: &Value) -> Option<Value> {
+/// `encrypted_content`, `thought_signature`, `signature`) and redacting sensitive text & exact secrets.
+fn project_visible_message_content(content: &Value, secret_refs: &[&str]) -> Option<Value> {
     match content {
-        Value::String(s) => Some(Value::String(redact_sensitive_text(s))),
+        Value::String(s) => Some(Value::String(redact_sensitive_text_with_secrets(
+            s,
+            secret_refs,
+        ))),
         Value::Array(blocks) => {
             let visible: Vec<Value> = blocks
                 .iter()
@@ -1041,7 +1052,7 @@ fn project_visible_message_content(content: &Value) -> Option<Value> {
                     let text = obj.get("text").and_then(Value::as_str)?;
                     Some(json!({
                         "type": "text",
-                        "text": redact_sensitive_text(text),
+                        "text": redact_sensitive_text_with_secrets(text, secret_refs),
                     }))
                 })
                 .collect();
@@ -1055,7 +1066,7 @@ fn project_visible_message_content(content: &Value) -> Option<Value> {
             if obj.get("type").and_then(Value::as_str) == Some("text") {
                 obj.get("text")
                     .and_then(Value::as_str)
-                    .map(|text| Value::String(redact_sensitive_text(text)))
+                    .map(|text| Value::String(redact_sensitive_text_with_secrets(text, secret_refs)))
             } else {
                 None
             }

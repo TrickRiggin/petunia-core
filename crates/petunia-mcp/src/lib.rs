@@ -310,6 +310,19 @@ impl McpRegistry {
             .collect()
     }
 
+    /// Best-effort non-blocking snapshot of configured MCP pack bearer tokens for synchronous
+    /// registration on `PetuniaDb` at startup.
+    pub fn try_snapshot_secret_values(&self) -> Vec<String> {
+        let Ok(packs) = self.packs.try_read() else {
+            return Vec::new();
+        };
+        packs
+            .values()
+            .filter_map(|p| p.raw_bearer_token.clone())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+
     /// Checks catalog pin drift across all currently connected packs (used by periodic server sweep).
     pub async fn check_all_catalog_drift(&self) -> Vec<(String, Result<bool, McpError>)> {
         let ids: Vec<String> = self.packs.read().await.keys().cloned().collect();

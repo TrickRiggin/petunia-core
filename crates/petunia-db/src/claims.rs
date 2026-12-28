@@ -3,7 +3,7 @@
 use crate::models::RunLease;
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    redact_sensitive_text, sanitize_receipt_id, sanitize_safe_output, sha256_hex, AdminScope,
+    redact_sensitive_text, sanitize_receipt_id, sha256_hex, AdminScope,
     Authority, EffectClass, OwnershipMode, RunKind, RunStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -761,8 +761,14 @@ impl PetuniaDb {
         } else {
             Some(json!(sanitized_receipts))
         };
-        let safe_output = input.safe_output.map(sanitize_safe_output);
-        let safe_error = input.safe_error.map(sanitize_safe_output);
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_output = input
+            .safe_output
+            .map(|v| petunia_types::sanitize_safe_output_with_secrets(v, &secret_refs));
+        let safe_error = input
+            .safe_error
+            .map(|v| petunia_types::sanitize_safe_output_with_secrets(v, &secret_refs));
         let safe_provider_req_id = input.provider_request_id.and_then(sanitize_receipt_id);
 
         let (attempt_phase, claim_status, keep_reserved_on_claim) = match input.outcome {
@@ -1172,40 +1178,41 @@ impl PetuniaDb {
                 .fetch_one(&mut *tx)
                 .await?;
                 if remaining_open == 0 {
-                    sqlx::query(
+                    let requeued: Option<Uuid> = sqlx::query_scalar(
                         "UPDATE runs
                          SET status = 'queued', updated_at = clock_timestamp()
-                         WHERE run_id = $1 AND status = 'reconciliation_required'",
+                         WHERE run_id = $1 AND status = 'reconciliation_required'
+                         RETURNING run_id",
                     )
                     .bind(run_id)
-                    .execute(&mut *tx)
+                    .fetch_optional(&mut *tx)
                     .await?;
-                    sqlx::query(
-                        "UPDATE requests
-                         SET status = 'queued', updated_at = clock_timestamp()
-                         WHERE request_id = $1 AND status = 'reconciliation_required'",
-                    )
-                    .bind(&request_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    // Advance `--compat-hermes` execution_generation when an already-acknowledged
-                    // compat run is reopened so any future ambiguous execution gets a distinct
-                    // generation and is never masked by the earlier resolution!
-                    sqlx::query(
-                        "UPDATE compat_hermes_runs
-                         SET execution_generation = execution_generation + 1,
-                             updated_at = clock_timestamp()
-                         WHERE run_id = $1
-                           AND resolved_generation IS NOT NULL
-                           AND resolved_generation = execution_generation",
-                    )
-                    .bind(run_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query("SELECT pg_notify('petunia_runs', $1)")
-                        .bind(run_id.to_string())
+                    if requeued.is_some() {
+                        sqlx::query(
+                            "UPDATE requests
+                             SET status = 'queued', updated_at = clock_timestamp()
+                             WHERE request_id = $1 AND status = 'reconciliation_required'",
+                        )
+                        .bind(&request_id)
                         .execute(&mut *tx)
                         .await?;
+                        // Unconditionally advance `--compat-hermes` execution_generation on EVERY
+                        // actual reopen (even if Hermes had NOT yet acknowledged the prior generation!),
+                        // so a delayed stale-generation `resolve-unknown` can NEVER settle a later attempt!
+                        sqlx::query(
+                            "UPDATE compat_hermes_runs
+                             SET execution_generation = execution_generation + 1,
+                                 updated_at = clock_timestamp()
+                             WHERE run_id = $1",
+                        )
+                        .bind(run_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query("SELECT pg_notify('petunia_runs', $1)")
+                            .bind(run_id.to_string())
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                 }
             }
         }
@@ -1366,8 +1373,12 @@ impl PetuniaDb {
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, child_lease).await?;
 
-        let safe_out = final_output.map(redact_sensitive_text);
-        let safe_err = error.map(sanitize_safe_output);
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_out = final_output
+            .map(|o| petunia_types::redact_sensitive_text_with_secrets(o, &secret_refs));
+        let safe_err =
+            error.map(|e| petunia_types::sanitize_safe_output_with_secrets(e, &secret_refs));
         sqlx::query(
             "UPDATE runs
              SET status = $2,

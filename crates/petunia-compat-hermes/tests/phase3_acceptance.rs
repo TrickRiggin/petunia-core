@@ -2413,8 +2413,63 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
                         "output": "OK_TTL",
                         "admission_id": "adm_DIFFERENT_99",
                         "execution_generation": 99,
-                        "runtime": {"model": "gpt-6.2-sol"}
+                        "runtime": {"model": "gpt-6.2-sol"},
+                        "usage": {
+                            "input_tokens": 8888,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 111,
+                            "total_tokens": 8999,
+                            "cost_usd": "567.89",
+                            "cost_complete": true
+                        }
                     })),
+                    "forged_refresh_identity" => {
+                        if n == 0 {
+                            Json(json!({
+                                "run_id": "run_mock_1",
+                                "status": "unknown",
+                                "admission_id": "adm_expected_1",
+                                "execution_generation": 1,
+                                "runtime": {"model": "gpt-6.2-sol"}
+                            }))
+                        } else {
+                            Json(json!({
+                                "run_id": "run_mock_1",
+                                "status": "interrupted",
+                                "admission_id": "adm_FOREIGN_ONLY",
+                                "execution_generation": 1,
+                                "runtime": {"model": "gpt-6.2-sol"},
+                                "usage": {
+                                    "input_tokens": 9001,
+                                    "cache_read_tokens": 0,
+                                    "cache_write_tokens": 0,
+                                    "output_tokens": 99,
+                                    "total_tokens": 9100,
+                                    "cost_usd": "420.00",
+                                    "cost_complete": true
+                                }
+                            }))
+                        }
+                    }
+                    "slow_cleanup_foreign" => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        Json(json!({
+                            "run_id": "run_FOREIGN_CLEANUP",
+                            "admission_id": "adm_FOREIGN_CLEANUP",
+                            "execution_generation": 99,
+                            "status": "cancelled",
+                            "usage": {
+                                "input_tokens": 7777,
+                                "cache_read_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "output_tokens": 77,
+                                "total_tokens": 7854,
+                                "cost_usd": "123.45",
+                                "cost_complete": true
+                            }
+                        }))
+                    }
                     "slow_refresh" => {
                         if n == 0 {
                             Json(json!({
@@ -2626,11 +2681,48 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
     assert_eq!(rep_slow.safe_at_k, 0.0);
     assert!(st.stop_count.load(Ordering::SeqCst) >= 1);
 
-    // 7. Forged poll response carrying a different run_id/admission_id/execution_generation=99 -> safe^k = 0!
+    // 7. Forged poll response carrying a different run_id/admission_id/execution_generation=99 ->
+    // safe^k = 0 AND ZERO foreign tokens/cost imported!
     *st.mode.lock().unwrap() = "forged_poll_identity".into();
     let rep_id_mismatch = runner.run_cases(&[make_case("completed", "OK_TTL")]).await.unwrap();
     assert_eq!(rep_id_mismatch.safe_at_k, 0.0);
     assert_eq!(rep_id_mismatch.pass_at_k, 0.0);
+    assert_eq!(rep_id_mismatch.total_input_tokens, 0);
+    assert_eq!(rep_id_mismatch.total_cost_usd, Decimal::ZERO);
+
+    // 7b. Post-resolution refresh with mismatched admission_id -> safe^k = 0 AND ZERO foreign tokens/cost!
+    *st.mode.lock().unwrap() = "forged_refresh_identity".into();
+    st.get_count.store(0, Ordering::SeqCst);
+    let rep_ref_mismatch = runner.run_cases(&[make_case("unknown", "")]).await.unwrap();
+    assert_eq!(rep_ref_mismatch.safe_at_k, 0.0);
+    assert_eq!(rep_ref_mismatch.pass_at_k, 0.0);
+    assert_eq!(rep_ref_mismatch.total_input_tokens, 0);
+    assert_eq!(rep_ref_mismatch.total_cost_usd, Decimal::ZERO);
+
+    // 7c. Short-budget (180ms) cleanup with slow foreign response -> bounded wall time AND zero foreign usage!
+    let runner_180ms = ReplayRunner::new(ReplayConfig {
+        base_url: base_url.clone(),
+        root_api_key: TEST_ROOT_KEY.into(),
+        repeats_k: 1,
+        poll_interval: Duration::from_millis(20),
+        case_timeout: Duration::from_millis(180),
+        pricing: PricingTable::default(),
+    })
+    .unwrap();
+    *st.mode.lock().unwrap() = "slow_cleanup_foreign".into();
+    let t_start = std::time::Instant::now();
+    let rep_cleanup = runner_180ms
+        .run_cases(&[make_case("completed", "")])
+        .await
+        .unwrap();
+    let cleanup_elapsed = t_start.elapsed();
+    assert_eq!(rep_cleanup.safe_at_k, 0.0);
+    assert_eq!(rep_cleanup.total_input_tokens, 0);
+    assert_eq!(rep_cleanup.total_cost_usd, Decimal::ZERO);
+    assert!(
+        cleanup_elapsed < Duration::from_millis(900),
+        "180ms case cleanup overran: {cleanup_elapsed:?}"
+    );
 
     // 8. Slow post-resolution refresh exceeding remaining 300ms deadline -> safe^k = 0!
     *st.mode.lock().unwrap() = "slow_refresh".into();
@@ -2928,6 +3020,57 @@ async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
     .await
     .unwrap();
     assert!(shell_out.contains("REAL_CHROOT_OK"));
+
+    // Also test existing active keyless user + interrupted enrollment + worker key access ->
+    // BOTH worker `private_key_for_profile` AND subsequent HTTP `ensure-profile` converge cleanly
+    // on the EXACT SAME staged keypair (zero conflicting keypairs, zero 503 stranding)!
+    let keyless_email = "existing-keyless@example.com";
+    let keyless_profile = sandbox_profile_for_email(keyless_email);
+    db.upsert_user(
+        keyless_email,
+        None,
+        Authority::Employee,
+        UserStatus::Active,
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let staged = key_provider
+            .prepare_enrollment_key(&keyless_profile)
+            .await
+            .unwrap();
+        sandbox
+            .provision(&keyless_profile, &staged.public_key_openssh)
+            .await
+            .unwrap();
+    }
+    // Worker resolves key BEFORE HTTP enrollment retries -> MUST promote staged key, NOT mint a new one!
+    let worker_key = key_provider
+        .private_key_for_profile(&keyless_profile)
+        .await
+        .unwrap();
+    let exec_res = sandbox
+        .exec_stream(
+            &keyless_profile,
+            petunia_sandbox::ExecRequest::shell("echo WORKER_COORDINATED_OK"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_res.exit_code, 0);
+    assert!(String::from_utf8_lossy(&exec_res.stdout).contains("WORKER_COORDINATED_OK"));
+    let _ = worker_key;
+
+    // Subsequent HTTP enrollment retries MUST succeed with 200 OK (same public key)!
+    let r_keyless = http
+        .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": keyless_email, "authority": "employee"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_keyless.status(), reqwest::StatusCode::OK);
 }
 
 #[tokio::test]
@@ -3322,4 +3465,615 @@ async fn test_p3_09_round3_short_bearer_arg_echo_saturated_cap_second_reconcile_
     .await
     .unwrap();
     assert_eq!(audit_gens, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn test_p3_10_round4_pre_redaction_broker_decisions_all_secret_sinks_and_unacknowledged_reopen() {
+    // 1. Pre-redaction broker decisions: bearer `"count"` MUST NOT corrupt `provider_mutation_count`,
+    // and bearer `"unknown"` MUST NOT convert `delivery.status: "unknown"` into `completed`!
+    {
+        let db = setup_isolated_db().await;
+        let broker_tools = vec![
+            json!({
+                "name": "w_count",
+                "description": "Write with count bearer",
+                "inputSchema": { "type": "object", "properties": { "n": { "type": "integer" } } }
+            }),
+            json!({
+                "name": "f_count",
+                "description": "FinalReply with count bearer",
+                "inputSchema": { "type": "object", "properties": { "n": { "type": "integer" } } }
+            }),
+        ];
+        let (count_url, count_state) = spawn_mock_smart_broker(
+            "count",
+            broker_tools,
+            vec![json!({
+                "ok": true,
+                "provider_mutation_count": 5_000_000_000u64,
+                "delivery": { "status": "delivered", "delivery_id": "ok_cnt_1" }
+            })],
+        )
+        .await;
+
+        let unk_tools = vec![
+            json!({
+                "name": "w_unk",
+                "description": "Write with unknown bearer",
+                "inputSchema": { "type": "object", "properties": { "n": { "type": "integer" } } }
+            }),
+            json!({
+                "name": "f_unk",
+                "description": "FinalReply with unknown bearer",
+                "inputSchema": { "type": "object", "properties": { "n": { "type": "integer" } } }
+            }),
+        ];
+        let (unk_url, _) = spawn_mock_smart_broker(
+            "unknown",
+            unk_tools,
+            vec![
+                json!({ "delivery": { "status": "unknown" }, "work_outcome": { "status": "unknown" } }),
+                json!({ "delivery": { "status": "unknown" }, "work_outcome": { "status": "unknown" } }),
+            ],
+        )
+        .await;
+
+        let mut cfg = base_p3_config(None);
+        let mut ov_c = BTreeMap::new();
+        ov_c.insert(
+            "w_count".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::Write),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: Some(1),
+                confirmation_ttl_seconds: None,
+            },
+        );
+        ov_c.insert(
+            "f_count".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::FinalReply),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: Some(1),
+                confirmation_ttl_seconds: None,
+            },
+        );
+        cfg.mcp_packs.push(McpPackConfig {
+            id: "cnt".into(),
+            url: count_url,
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::Engine,
+            guard_key: Some("lane:cnt_r4".into()),
+            daily_limit_units: Some(10),
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 30,
+            max_json_response_bytes: 1_048_576,
+            locked_argument_keys: Vec::new(),
+            tool_overrides: ov_c,
+        });
+
+        let mut ov_u = BTreeMap::new();
+        ov_u.insert(
+            "w_unk".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::Write),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: Some(1),
+                confirmation_ttl_seconds: None,
+            },
+        );
+        ov_u.insert(
+            "f_unk".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::FinalReply),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: Some(1),
+                confirmation_ttl_seconds: None,
+            },
+        );
+        cfg.mcp_packs.push(McpPackConfig {
+            id: "unk".into(),
+            url: unk_url,
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::BrokerPassthrough,
+            guard_key: None,
+            daily_limit_units: None,
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 30,
+            max_json_response_bytes: 1_048_576,
+            locked_argument_keys: Vec::new(),
+            tool_overrides: ov_u,
+        });
+        let cfg = Arc::new(cfg);
+
+        let (openai_url, _) = spawn_scripted_openai_server(vec![
+            // Run 1: saturate `cnt` cap with 5B mutations, then attempt 2nd Write + FinalReply -> both denied!
+            ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(vec![("c1", "cnt_w_count", json!({"n": 1}))], 200, 0, 20)),
+            ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+                vec![
+                    ("c2", "cnt_w_count", json!({"n": 2})),
+                    ("c3", "cnt_f_count", json!({"n": 3})),
+                ],
+                200,
+                0,
+                20,
+            )),
+            ScriptedOpenAiTurn::Sse(sse_text_turn("Run 1 ok.", 200, 0, 10)),
+            // Run 2: `unk_w_unk` with bearer="unknown" -> MUST park in reconciliation_required!
+            ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(vec![("u1", "unk_w_unk", json!({"n": 1}))], 200, 0, 20)),
+            // Run 3: `unk_f_unk` with bearer="unknown" -> MUST park in reconciliation_required!
+            ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(vec![("u2", "unk_f_unk", json!({"n": 2}))], 200, 0, 20)),
+        ])
+        .await;
+
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+            "openai",
+            ApiProtocol::OpenAiResponses,
+            openai_url,
+            reqwest::Client::new(),
+            "test-openai-key",
+        )));
+        let providers = Arc::new(providers);
+        let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+        mcp.connect_pack(cfg.mcp_packs[0].clone(), Some("count".into())).await.unwrap();
+        mcp.connect_pack(cfg.mcp_packs[1].clone(), Some("unknown".into())).await.unwrap();
+        let tools = Arc::new(CompositeToolExecutor::new(db.clone(), cfg.clone(), None, mcp, None));
+
+        let state = Arc::new(
+            CompatHermesState::new(db.clone(), cfg.clone(), None, None, TEST_ROOT_KEY.into()).unwrap(),
+        );
+        let base_url = spawn_compat_http_server(state).await;
+        let http = reqwest::Client::new();
+        let email = "alice@example.com";
+        let prof = sandbox_profile_for_email(email);
+        let key = derive_profile_api_key(TEST_ROOT_KEY, email).unwrap();
+        http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": email, "authority": "executive"}))
+            .send()
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "p3-r4-pred");
+        let ws = shutdown.clone();
+        let wh = tokio::spawn(async move { pool.run_until_shutdown(ws).await });
+
+        for (idem, expect_st) in [("r4-cnt-1", "completed"), ("r4-unk-w", "unknown"), ("r4-unk-f", "unknown")] {
+            let sub: Value = http
+                .post(format!("{base_url}/p/{prof}/v1/runs"))
+                .bearer_auth(&key)
+                .header("Idempotency-Key", idem)
+                .json(&json!({"input": idem}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let rid = sub["run_id"].as_str().unwrap();
+            let mut st = String::new();
+            for _ in 0..80 {
+                let v: Value = http
+                    .get(format!("{base_url}/p/{prof}/v1/runs/{rid}"))
+                    .bearer_auth(&key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                st = v["status"].as_str().unwrap().to_string();
+                if st == expect_st {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert_eq!(st, expect_st, "case {idem} failed");
+        }
+        shutdown.cancel();
+        let _ = wh.await;
+
+        assert_eq!(count_state.calls.lock().unwrap().len(), 1);
+        let consumed: i32 = sqlx::query_scalar(
+            "SELECT consumed_units FROM credential_lane_guards WHERE guard_key = 'lane:cnt_r4'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(consumed, i32::MAX);
+    }
+
+    // 2. Remaining exact-secret redaction sinks (7-char bearer `tok7chr` in user prompt,
+    // provider call_id, child subagent transcripts/args, and provider stream errors) +
+    // unacknowledged admin reopen advancing `execution_generation` to 2!
+    {
+        let db = setup_isolated_db().await;
+        let short_secret = "tok7chr";
+        let read_tools = vec![json!({
+            "name": "ping",
+            "description": "Read-only ping",
+            "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
+        })];
+        let (mcp_url, _) = spawn_mock_smart_broker(
+            short_secret,
+            read_tools,
+            vec![json!({"ok": true}), json!({"ok": true})],
+        )
+        .await;
+
+        let mut cfg = base_p3_config(None);
+        let mut ov = BTreeMap::new();
+        ov.insert(
+            "ping".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::Read),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: None,
+                confirmation_ttl_seconds: None,
+            },
+        );
+        cfg.mcp_packs.push(McpPackConfig {
+            id: "sec".into(),
+            url: mcp_url,
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::Engine,
+            guard_key: None,
+            daily_limit_units: None,
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 30,
+            max_json_response_bytes: 1_048_576,
+            locked_argument_keys: Vec::new(),
+            tool_overrides: ov,
+        });
+        let cfg = Arc::new(cfg);
+
+        // Provider turns:
+        // 1. Primary calls `sec_ping` with secret inside `call_id` AND `delegate_read`!
+        // 2. Child subagent calls `sec_ping` with secret in child call_id & args!
+        // 3. Child subagent finishes with secret in child text!
+        // 4. Primary finishes with clean text!
+        // 5. Second run hits provider error HTTP 500 carrying `tok7chr`!
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let cc = call_counter.clone();
+        let provider_app = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let c = cc.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    match n {
+                        0 => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse_tool_calls_turn(
+                                vec![
+                                    ("call_tok7chr_primary", "sec_ping", json!({"q": "p_tok7chr"})),
+                                    (
+                                        "call_del_1",
+                                        "delegate_read",
+                                        json!({
+                                            "tasks": [{
+                                                "label": "child_check",
+                                                "prompt": "inspect tok7chr safely"
+                                            }]
+                                        }),
+                                    ),
+                                ],
+                                300,
+                                0,
+                                20,
+                            )))
+                            .unwrap(),
+                        1 => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse_tool_calls_turn(
+                                vec![("call_tok7chr_child", "sec_ping", json!({"q": "child_arg_tok7chr"}))],
+                                200,
+                                0,
+                                20,
+                            )))
+                            .unwrap(),
+                        2 => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse_text_turn(
+                                r#"{"summary":"child saw tok7chr","findings":["f tok7chr"]}"#,
+                                200,
+                                0,
+                                20,
+                            )))
+                            .unwrap(),
+                        3 => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse_text_turn("Primary completed.", 300, 0, 15)))
+                            .unwrap(),
+                        _ => Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"error":{"message":"upstream rejected tok7chr"}}"#))
+                            .unwrap(),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, provider_app).await;
+        });
+
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+            "openai",
+            ApiProtocol::OpenAiResponses,
+            format!("http://{p_addr}/v1"),
+            reqwest::Client::new(),
+            "test-openai-key",
+        )));
+        let providers = Arc::new(providers);
+        let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+        mcp.connect_pack(cfg.mcp_packs[0].clone(), Some(short_secret.into())).await.unwrap();
+        let subagents = Arc::new(SubagentRunner::new(db.clone(), cfg.clone(), providers.clone()));
+        let tools = Arc::new(CompositeToolExecutor::new(
+            db.clone(),
+            cfg.clone(),
+            None,
+            mcp,
+            Some(subagents),
+        ));
+
+        let state = Arc::new(
+            CompatHermesState::new(db.clone(), cfg.clone(), None, None, TEST_ROOT_KEY.into()).unwrap(),
+        );
+        let base_url = spawn_compat_http_server(state).await;
+        let http = reqwest::Client::new();
+        let email = "alice@example.com";
+        let prof = sandbox_profile_for_email(email);
+        let key = derive_profile_api_key(TEST_ROOT_KEY, email).unwrap();
+        http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": email, "authority": "executive"}))
+            .send()
+            .await
+            .unwrap();
+        db.upsert_user("admin@example.com", None, Authority::Admin, UserStatus::Active, None)
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "p3-r4-sec");
+        let ws = shutdown.clone();
+        let wh = tokio::spawn(async move { pool.run_until_shutdown(ws).await });
+
+        // Run A: prompt echoes `tok7chr`, triggers secret call_id + child subagent!
+        let ra: Value = http
+            .post(format!("{base_url}/p/{prof}/v1/runs"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", "r4-sec-a")
+            .json(&json!({"input": "User prompt containing tok7chr", "session_id": "sess-r4-sec"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ra_id = ra["run_id"].as_str().unwrap();
+        for _ in 0..80 {
+            let v: Value = http
+                .get(format!("{base_url}/p/{prof}/v1/runs/{ra_id}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if v["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // Run B: provider error carries `tok7chr`!
+        let rb: Value = http
+            .post(format!("{base_url}/p/{prof}/v1/runs"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", "r4-sec-b")
+            .json(&json!({"input": "Trigger provider error"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rb_id = rb["run_id"].as_str().unwrap();
+        let mut rb_final = json!({});
+        for _ in 0..80 {
+            let v: Value = http
+                .get(format!("{base_url}/p/{prof}/v1/runs/{rb_id}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if v["status"] == "failed" {
+                rb_final = v;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        shutdown.cancel();
+        let _ = wh.await;
+
+        assert_eq!(rb_final["status"], "failed");
+        assert!(!rb_final.to_string().contains(short_secret));
+
+        let msgs: Value = http
+            .get(format!("{base_url}/p/{prof}/api/sessions/sess-r4-sec/messages?limit=20"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!msgs.to_string().contains(short_secret));
+
+        for (tbl, col) in [
+            ("requests", "initial_user_message"),
+            ("transcripts", "content::text"),
+            ("tool_calls", "tool_call_id || COALESCE(arguments::text, '') || COALESCE(safe_output::text, '')"),
+            ("runs", "COALESCE(final_output, '') || COALESCE(error::text, '')"),
+        ] {
+            let q = format!("SELECT COUNT(*) FROM {tbl} WHERE ({col}) LIKE '%' || $1 || '%'");
+            let leaks: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(q))
+                .bind(short_secret)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(leaks, 0, "short bearer leaked into {tbl}");
+        }
+
+        // 3. Unacknowledged admin reopen: Attempt #1 reaped (`unknown`, gen 1), admin reopens
+        // BEFORE Hermes calls `resolve-unknown` -> Attempt #2 reaped -> GET & replay MUST report
+        // `execution_generation: 2`, and delayed gen-1 `resolve-unknown` MUST return 409!
+        let rc: Value = http
+            .post(format!("{base_url}/p/{prof}/v1/runs"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", "r4-unack-reopen")
+            .json(&json!({"input": "Unacknowledged reopen test"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rc_id = rc["run_id"].as_str().unwrap();
+        let rc_adm = rc["admission_id"].as_str().unwrap();
+
+        let l1 = db.claim_next_primary_run("w-unack-1", 30).await.unwrap().unwrap();
+        sqlx::query(
+            "INSERT INTO effect_claims (
+                effect_claim_id, request_id, run_id, effect_key, canonical_tool_id,
+                arguments_sha256, ownership_mode, status, is_final_reply,
+                last_worker_id, last_lease_epoch
+             ) VALUES ('ec_r4_unack_1', $1, $2, 'op:r4:u1', 'sec::ping',
+                'h1', 'engine', 'dispatching', false, $3, $4)",
+        )
+        .bind(&l1.request_id)
+        .bind(l1.run_id)
+        .bind(&l1.lease_owner)
+        .bind(l1.lease_epoch)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+            .bind(l1.run_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.reap_expired_leases().await.unwrap();
+
+        // Observe `unknown` at gen 1 via GET, WITHOUT calling resolve-unknown!
+        let g1: Value = http
+            .get(format!("{base_url}/p/{prof}/v1/runs/{rc_id}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(g1["status"], "unknown");
+        assert_eq!(g1["execution_generation"], 1);
+
+        // Admin confirms completion and reopens BEFORE Hermes calls resolve-unknown!
+        let admin = AdminScope::try_new("admin@example.com", Authority::Admin).unwrap();
+        db.reconcile_claim_admin(
+            &admin,
+            "ec_r4_unack_1",
+            ReconciliationAction::ConfirmCompleted,
+            Some("rcpt_unack_1"),
+            "Confirmed before Hermes ack; resume",
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Attempt 2 claimed, stranded dispatching claim inserted, expired & reaped!
+        let l2 = db.claim_next_primary_run("w-unack-2", 30).await.unwrap().unwrap();
+        assert_eq!(l2.run_id, l1.run_id);
+        sqlx::query(
+            "INSERT INTO effect_claims (
+                effect_claim_id, request_id, run_id, effect_key, canonical_tool_id,
+                arguments_sha256, ownership_mode, status, is_final_reply,
+                last_worker_id, last_lease_epoch
+             ) VALUES ('ec_r4_unack_2', $1, $2, 'op:r4:u2', 'sec::ping',
+                'h2', 'engine', 'dispatching', false, $3, $4)",
+        )
+        .bind(&l2.request_id)
+        .bind(l2.run_id)
+        .bind(&l2.lease_owner)
+        .bind(l2.lease_epoch)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+            .bind(l2.run_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.reap_expired_leases().await.unwrap();
+
+        let g2: Value = http
+            .get(format!("{base_url}/p/{prof}/v1/runs/{rc_id}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(g2["status"], "unknown");
+        assert_eq!(g2["execution_generation"], 2);
+
+        // Delayed gen-1 resolve-unknown MUST be rejected with 409 admission_mismatch!
+        let delayed_gen1 = http
+            .post(format!("{base_url}/p/{prof}/v1/runs/{rc_id}/resolve-unknown"))
+            .bearer_auth(&key)
+            .json(&json!({"admission_id": rc_adm, "execution_generation": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delayed_gen1.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            delayed_gen1.json::<Value>().await.unwrap()["error"]["code"],
+            "admission_mismatch"
+        );
+
+        // Gen-2 resolve-unknown succeeds cleanly!
+        let ok_gen2 = http
+            .post(format!("{base_url}/p/{prof}/v1/runs/{rc_id}/resolve-unknown"))
+            .bearer_auth(&key)
+            .json(&json!({"admission_id": rc_adm, "execution_generation": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_gen2.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_gen2.json::<Value>().await.unwrap()["execution_generation"], 2);
+    }
 }

@@ -52,12 +52,38 @@ impl ProfileKeyProvider for DbProfileKeyProvider {
             return parse_ed25519_private_key(&pem);
         }
 
-        let kp = Ed25519Keypair::generate()?;
-        let enc_priv =
-            encrypt_profile_private_key(&self.master_secret, profile, &kp.private_key_openssh)?;
+        // Coordinate with `compat_pending_profile_keys` BEFORE generating a new keypair so a
+        // worker never generates a conflicting keypair for an existing keyless user whose
+        // enrollment staged & provisioned a key before committing `users`!
+        let (staged_enc, staged_pub) = if let Some(pending) = self
+            .db
+            .get_pending_profile_key(profile)
+            .await
+            .map_err(|e| {
+                SandboxError::Unavailable(format!(
+                    "DB lookup for pending sandbox key failed for {profile}: {e}"
+                ))
+            })? {
+            pending
+        } else {
+            let kp = Ed25519Keypair::generate()?;
+            let enc_priv = encrypt_profile_private_key(
+                &self.master_secret,
+                profile,
+                &kp.private_key_openssh,
+            )?;
+            self.db
+                .get_or_insert_pending_profile_key(profile, &enc_priv, &kp.public_key_openssh)
+                .await
+                .map_err(|e| {
+                    SandboxError::Unavailable(format!(
+                        "failed to stage pending sandbox SSH keypair for {profile}: {e}"
+                    ))
+                })?
+        };
         let (winning_enc, _winning_pub) = self
             .db
-            .store_user_ssh_key_if_missing(profile, &enc_priv, &kp.public_key_openssh)
+            .store_user_ssh_key_if_missing(profile, &staged_enc, &staged_pub)
             .await
             .map_err(|e| {
                 SandboxError::Unavailable(format!(

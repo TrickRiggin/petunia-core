@@ -362,9 +362,33 @@ impl PetuniaDb {
         let existing_priv: Option<Vec<u8>> = row.get("sandbox_ssh_private_key_enc");
         let existing_pub: Option<String> = row.get("sandbox_ssh_public_key");
         if let (Some(priv_enc), Some(pub_k)) = (existing_priv, existing_pub) {
+            sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+                .bind(sandbox_profile)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return Ok((priv_enc, pub_k));
         }
+
+        // Coordinate with `compat_pending_profile_keys` so a worker never overwrites an already-
+        // provisioned staged keypair on an existing keyless user!
+        let pending_row = sqlx::query(
+            "SELECT ssh_private_key_enc, ssh_public_key
+             FROM compat_pending_profile_keys
+             WHERE sandbox_profile = $1
+             FOR UPDATE",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let (winning_priv, winning_pub): (Vec<u8>, String) = match pending_row {
+            Some(pr) => (
+                pr.get::<Vec<u8>, _>("ssh_private_key_enc"),
+                pr.get::<String, _>("ssh_public_key"),
+            ),
+            None => (encrypted_private_key.to_vec(), public_key.to_string()),
+        };
 
         sqlx::query(
             "UPDATE users
@@ -374,12 +398,16 @@ impl PetuniaDb {
              WHERE sandbox_profile = $1 AND status = 'active'",
         )
         .bind(sandbox_profile)
-        .bind(encrypted_private_key)
-        .bind(public_key)
+        .bind(&winning_priv)
+        .bind(&winning_pub)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+            .bind(sandbox_profile)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok((encrypted_private_key.to_vec(), public_key.to_string()))
+        Ok((winning_priv, winning_pub))
     }
 
     /// Lists all sandbox profiles for active users (used by periodic sandbox TTL prune).

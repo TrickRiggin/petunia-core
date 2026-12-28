@@ -5,8 +5,10 @@ use crate::subagent::{
     BUILTIN_FILE_READ, BUILTIN_FILE_WRITE, BUILTIN_READ_SKILL, BUILTIN_SHELL_EXEC,
     DELEGATE_READ_TOOL_NAME,
 };
+pub use crate::tools::BrokerEnvelopeVerdict;
 use crate::tools::{
-    ToolCallOutcome, ToolCallRequest, ToolExecutionContext, ToolExecutor, ToolGuardInfo,
+    BrokerEnvelopeMeta, ToolCallOutcome, ToolCallRequest, ToolExecutionContext, ToolExecutor,
+    ToolGuardInfo,
 };
 use async_trait::async_trait;
 use petunia_db::{
@@ -25,8 +27,9 @@ use petunia_types::{
     OwnershipMode, PetuniaConfig, RunStatus, ToolDefinition, UserScope,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWrite;
@@ -100,6 +103,7 @@ pub struct CompositeToolExecutor {
     sandbox: Option<Arc<dyn SandboxBackend>>,
     mcp: Arc<McpRegistry>,
     subagents: Option<Arc<SubagentRunner>>,
+    final_reply_broker_meta: Arc<Mutex<HashMap<String, BrokerEnvelopeMeta>>>,
 }
 
 impl CompositeToolExecutor {
@@ -126,12 +130,14 @@ impl CompositeToolExecutor {
         for (ext_tool, keys) in snap.by_tool {
             db.register_tool_locked_argument_keys(&ext_tool, keys);
         }
+        db.register_redaction_secrets(mcp.try_snapshot_secret_values());
         Self {
             db,
             config,
             sandbox,
             mcp,
             subagents,
+            final_reply_broker_meta: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -144,6 +150,7 @@ impl CompositeToolExecutor {
             mcp: self.mcp.clone(),
             // Never allow subagents to nest further subagents (max_depth = 1)!
             subagents: None,
+            final_reply_broker_meta: self.final_reply_broker_meta.clone(),
         })
     }
 
@@ -183,8 +190,18 @@ impl CompositeToolExecutor {
 
         match sandbox.exec_stream(&profile, req, cancel).await {
             Ok(res) => {
-                let stdout = redact_sensitive_text(&String::from_utf8_lossy(&res.stdout));
-                let stderr = redact_sensitive_text(&String::from_utf8_lossy(&res.stderr));
+                let mut sh_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+                sh_secrets.extend(self.mcp.secret_values().await);
+                sh_secrets.extend(self.db.redaction_secrets());
+                let sh_refs: Vec<&str> = sh_secrets.iter().map(String::as_str).collect();
+                let stdout = redact_sensitive_text_with_secrets(
+                    &String::from_utf8_lossy(&res.stdout),
+                    &sh_refs,
+                );
+                let stderr = redact_sensitive_text_with_secrets(
+                    &String::from_utf8_lossy(&res.stderr),
+                    &sh_refs,
+                );
                 let is_err = res.exit_code != 0 || res.timed_out || res.cancelled;
                 ToolCallOutcome {
                     mcp_server: Some("sandbox".into()),
@@ -746,7 +763,10 @@ finally:
         }
 
         let mut locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
-        locked_secrets.extend(self.mcp.secret_values().await);
+        let mcp_secrets = self.mcp.secret_values().await;
+        self.db.register_redaction_secrets(mcp_secrets.iter().cloned());
+        locked_secrets.extend(mcp_secrets);
+        locked_secrets.extend(self.db.redaction_secrets());
         let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
 
         // 1. Read-only MCP tool: direct dispatch with principal-scoped read cache & coalescing.
@@ -841,6 +861,30 @@ finally:
                 .await
             {
                 Ok(res) => {
+                    // Classify broker envelope & extract typed counts STRICTLY BEFORE redaction
+                    // so short exact-secret bearers (e.g. `"count"`, `"unknown"`) can never corrupt
+                    // JSON keys or status strings before settlement!
+                    let envelope = classify_broker_envelope(&res.output);
+                    let raw_mutations = extract_broker_mutation_count(&res.output);
+                    let raw_outbound = extract_broker_outbound_count(&res.output);
+                    let embedded_status = res
+                        .output
+                        .get("http_status")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|&c| (400..=599).contains(&c));
+
+                    if let Ok(mut meta_map) = self.final_reply_broker_meta.lock() {
+                        meta_map.insert(
+                            claim_id.clone(),
+                            BrokerEnvelopeMeta {
+                                verdict: envelope,
+                                mutation_count: raw_mutations,
+                                outbound_count: raw_outbound,
+                            },
+                        );
+                    }
+
                     let mut safe_out = sanitize_safe_output_with_secrets(&res.output, &secret_refs);
                     let receipts = extract_and_scrub_receipts(&mut safe_out);
                     if let Some(first_rcpt) = receipts.first()
@@ -849,7 +893,6 @@ finally:
                         obj.entry("receipt_id".to_string())
                             .or_insert_with(|| Value::String(first_rcpt.clone()));
                     }
-                    let envelope = classify_broker_envelope(&safe_out);
                     let partial_batch = envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
                     let envelope_failed = envelope == BrokerEnvelopeVerdict::UpstreamFailed;
                     let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse
@@ -861,11 +904,6 @@ finally:
                     } else {
                         json!(res.dispatch_outcome)
                     };
-                    let embedded_status = safe_out
-                        .get("http_status")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u16::try_from(n).ok())
-                        .filter(|&c| (400..=599).contains(&c));
                     let detected_status = match res.http_status {
                         Some(200) | None => embedded_status.or(res.http_status),
                         other => other,
@@ -1140,108 +1178,128 @@ finally:
                     )
                     .await;
 
-                let (attempt_outcome, mut safe_out, safe_err, http_status, is_err, park_status) =
-                    match call_res {
-                        Ok(res) => {
-                            let mut cleaned =
-                                sanitize_safe_output_with_secrets(&res.output, &secret_refs);
-                            let envelope = classify_broker_envelope(&cleaned);
-                            let partial_batch =
-                                envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
-                            let envelope_failed =
-                                envelope == BrokerEnvelopeVerdict::UpstreamFailed;
-                            match res.dispatch_outcome {
-                                DispatchOutcome::NotSent => (
-                                    ClaimAttemptOutcome::NotSent,
-                                    cleaned,
-                                    Some(json!({"code": "not_sent_retryable"})),
-                                    None,
-                                    true,
-                                    None,
-                                ),
-                                DispatchOutcome::SentNoResponse => (
-                                    ClaimAttemptOutcome::SentNoResponse,
-                                    cleaned,
-                                    Some(json!({"code": "sent_no_response"})),
-                                    None,
-                                    true,
-                                    Some(RunStatus::ReconciliationRequired),
-                                ),
-                                DispatchOutcome::Responded if partial_batch => (
-                                    ClaimAttemptOutcome::PartialBatch,
-                                    cleaned,
-                                    Some(json!({"code": "partial_batch_mutation"})),
-                                    res.http_status,
-                                    true,
-                                    Some(RunStatus::ReconciliationRequired),
-                                ),
-                                DispatchOutcome::Responded if !res.is_error && !envelope_failed => (
-                                    ClaimAttemptOutcome::RespondedSuccess,
-                                    cleaned,
-                                    None,
-                                    res.http_status,
-                                    false,
-                                    None,
-                                ),
-                                DispatchOutcome::Responded => {
-                                    // Check if upstream returned an embedded 4xx/5xx status inside an MCP error payload too!
-                                    let embedded_status = cleaned
-                                        .get("http_status")
-                                        .and_then(Value::as_u64)
-                                        .and_then(|n| u16::try_from(n).ok())
-                                        .filter(|&c| (400..=599).contains(&c));
-                                    let detected_status = match res.http_status {
-                                        Some(200) | None => embedded_status.or(res.http_status),
-                                        other => other,
-                                    };
-                                    let err_json = json!({
-                                        "code": "upstream_error",
-                                        "http_status": detected_status,
-                                    });
-                                    // Scrub any rejected receipt_id inside error outputs too.
-                                    let _ = extract_and_scrub_receipts(&mut cleaned);
-                                    (
-                                        ClaimAttemptOutcome::RespondedError {
-                                            http_status: detected_status,
-                                        },
-                                        cleaned,
-                                        Some(err_json),
-                                        detected_status,
-                                        true,
-                                        None,
-                                    )
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let safe = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-                            let outcome = if matches!(
-                                e,
-                                petunia_mcp::McpError::Cancelled
-                                    | petunia_mcp::McpError::MissingLockedArgument { .. }
-                                    | petunia_mcp::McpError::ToolNotFound(_)
-                                    | petunia_mcp::McpError::PackNotFound(_)
-                            ) {
-                                ClaimAttemptOutcome::NotSent
-                            } else {
-                                ClaimAttemptOutcome::SentNoResponse
-                            };
-                            let park = (outcome == ClaimAttemptOutcome::SentNoResponse)
-                                .then_some(RunStatus::ReconciliationRequired);
-                            (
-                                outcome,
-                                json!({"error": safe}),
-                                Some(json!({"code": "mcp_transport_error"})),
+                let (
+                    attempt_outcome,
+                    mut safe_out,
+                    safe_err,
+                    http_status,
+                    is_err,
+                    park_status,
+                    actual_mutations,
+                    outbound_count,
+                ) = match call_res {
+                    Ok(res) => {
+                        // Classify envelope & extract typed counts STRICTLY BEFORE redaction!
+                        let envelope = classify_broker_envelope(&res.output);
+                        let raw_mutations = extract_broker_mutation_count(&res.output);
+                        let raw_outbound = extract_broker_outbound_count(&res.output);
+                        let embedded_status = res
+                            .output
+                            .get("http_status")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u16::try_from(n).ok())
+                            .filter(|&c| (400..=599).contains(&c));
+
+                        let mut cleaned =
+                            sanitize_safe_output_with_secrets(&res.output, &secret_refs);
+                        let partial_batch = envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
+                        let envelope_failed = envelope == BrokerEnvelopeVerdict::UpstreamFailed;
+                        match res.dispatch_outcome {
+                            DispatchOutcome::NotSent => (
+                                ClaimAttemptOutcome::NotSent,
+                                cleaned,
+                                Some(json!({"code": "not_sent_retryable"})),
                                 None,
                                 true,
-                                park,
-                            )
+                                None,
+                                None,
+                                None,
+                            ),
+                            DispatchOutcome::SentNoResponse => (
+                                ClaimAttemptOutcome::SentNoResponse,
+                                cleaned,
+                                Some(json!({"code": "sent_no_response"})),
+                                None,
+                                true,
+                                Some(RunStatus::ReconciliationRequired),
+                                raw_mutations,
+                                raw_outbound,
+                            ),
+                            DispatchOutcome::Responded if partial_batch => (
+                                ClaimAttemptOutcome::PartialBatch,
+                                cleaned,
+                                Some(json!({"code": "partial_batch_mutation"})),
+                                res.http_status,
+                                true,
+                                Some(RunStatus::ReconciliationRequired),
+                                raw_mutations,
+                                raw_outbound,
+                            ),
+                            DispatchOutcome::Responded if !res.is_error && !envelope_failed => (
+                                ClaimAttemptOutcome::RespondedSuccess,
+                                cleaned,
+                                None,
+                                res.http_status,
+                                false,
+                                None,
+                                raw_mutations,
+                                raw_outbound,
+                            ),
+                            DispatchOutcome::Responded => {
+                                let detected_status = match res.http_status {
+                                    Some(200) | None => embedded_status.or(res.http_status),
+                                    other => other,
+                                };
+                                let err_json = json!({
+                                    "code": "upstream_error",
+                                    "http_status": detected_status,
+                                });
+                                // Scrub any rejected receipt_id inside error outputs too.
+                                let _ = extract_and_scrub_receipts(&mut cleaned);
+                                (
+                                    ClaimAttemptOutcome::RespondedError {
+                                        http_status: detected_status,
+                                    },
+                                    cleaned,
+                                    Some(err_json),
+                                    detected_status,
+                                    true,
+                                    None,
+                                    raw_mutations,
+                                    raw_outbound,
+                                )
+                            }
                         }
-                    };
+                    }
+                    Err(e) => {
+                        let safe = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+                        let outcome = if matches!(
+                            e,
+                            petunia_mcp::McpError::Cancelled
+                                | petunia_mcp::McpError::MissingLockedArgument { .. }
+                                | petunia_mcp::McpError::ToolNotFound(_)
+                                | petunia_mcp::McpError::PackNotFound(_)
+                        ) {
+                            ClaimAttemptOutcome::NotSent
+                        } else {
+                            ClaimAttemptOutcome::SentNoResponse
+                        };
+                        let park = (outcome == ClaimAttemptOutcome::SentNoResponse)
+                            .then_some(RunStatus::ReconciliationRequired);
+                        (
+                            outcome,
+                            json!({"error": safe}),
+                            Some(json!({"code": "mcp_transport_error"})),
+                            None,
+                            true,
+                            park,
+                            None,
+                            None,
+                        )
+                    }
+                };
 
                 let receipts = extract_and_scrub_receipts(&mut safe_out);
-                let actual_mutations = extract_broker_mutation_count(&safe_out);
-                let outbound_count = extract_broker_outbound_count(&safe_out);
 
                 let guard_key_for_finalize = if tool.ownership_mode == OwnershipMode::Engine {
                     tool.guard_key.as_deref()
@@ -1448,7 +1506,17 @@ impl ToolExecutor for CompositeToolExecutor {
     }
 
     async fn redaction_secrets(&self) -> Vec<String> {
-        self.mcp.secret_values().await
+        let mut secrets = self.mcp.secret_values().await;
+        self.db.register_redaction_secrets(secrets.iter().cloned());
+        secrets.extend(self.db.redaction_secrets());
+        secrets
+    }
+
+    fn take_final_reply_broker_meta(&self, claim_id: &str) -> Option<BrokerEnvelopeMeta> {
+        self.final_reply_broker_meta
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(claim_id))
     }
 
     async fn offload_large_output(
@@ -1484,13 +1552,6 @@ fn fail_closed_sandbox(tool: &str, eff: EffectClass) -> ToolCallOutcome {
         duration_ms: 0,
         park_run_status: None,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrokerEnvelopeVerdict {
-    Ok,
-    AmbiguousOrPartial,
-    UpstreamFailed,
 }
 
 /// Parses a non-negative integer JSON count safely without allowing top-level `null` to mask

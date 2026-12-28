@@ -508,7 +508,9 @@ async fn run_single_subagent(
     cancel: CancellationToken,
 ) -> SubagentTaskResult {
     let label = task.label.clone();
-    let locked_secrets = collect_locked_secret_values(&locked_arguments);
+    let mut locked_secrets = collect_locked_secret_values(&locked_arguments);
+    locked_secrets.extend(tools.redaction_secrets().await);
+    locked_secrets.extend(db.redaction_secrets());
     let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
 
     if cancel.is_cancelled() {
@@ -1157,8 +1159,10 @@ async fn run_single_subagent(
                     arguments,
                     ..
                 } => Some((
-                    call_id.clone(),
-                    provider_call_id.clone(),
+                    crate::tools::scrub_call_id(call_id, &secret_refs),
+                    provider_call_id
+                        .as_deref()
+                        .map(|p| crate::tools::scrub_call_id(p, &secret_refs)),
                     name.clone(),
                     arguments.clone(),
                 )),
@@ -1185,8 +1189,10 @@ async fn run_single_subagent(
                     arguments,
                     thought_signature,
                 } => ContentBlock::ToolCall {
-                    call_id: call_id.clone(),
-                    provider_call_id: provider_call_id.clone(),
+                    call_id: crate::tools::scrub_call_id(call_id, &secret_refs),
+                    provider_call_id: provider_call_id
+                        .as_deref()
+                        .map(|p| crate::tools::scrub_call_id(p, &secret_refs)),
                     name: name.clone(),
                     arguments: sanitize_safe_output_with_secrets(arguments, &secret_refs),
                     thought_signature: thought_signature.clone(),
@@ -1730,7 +1736,7 @@ fn parse_subagent_final_output(
                                 a.iter()
                                     .filter_map(Value::as_str)
                                     .take(16)
-                                    .map(ToString::to_string)
+                                    .map(|s| crate::tools::scrub_call_id(s, secret_refs))
                                     .collect()
                             })
                             .unwrap_or_else(|| fallback_tool_ids.iter().take(16).cloned().collect());

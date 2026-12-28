@@ -3,7 +3,7 @@
 use crate::models::{PendingSignal, RunLease, RunRow};
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    canonical_json_sha256, normalize_email, redact_sensitive_text, sanitize_safe_output,
+    canonical_json_sha256, normalize_email,
     AdminScope, Authority, ContentBlock, EffectClass, OwnershipMode, RequestStatus, RunKind,
     RunStatus, SignalType, TranscriptRole, UserScope, UserStatus,
 };
@@ -357,6 +357,14 @@ impl PetuniaDb {
                                             &arguments,
                                             &locked_keys,
                                         );
+                                    let db_secrets = self.redaction_secrets();
+                                    let secret_refs: Vec<&str> =
+                                        db_secrets.iter().map(String::as_str).collect();
+                                    let safe_orphan_args =
+                                        petunia_types::sanitize_safe_output_with_secrets(
+                                            &effective_args,
+                                            &secret_refs,
+                                        );
                                     sqlx::query(
                                         "INSERT INTO tool_calls (
                                             tool_call_id, run_id, turn_index, canonical_tool_id,
@@ -370,7 +378,7 @@ impl PetuniaDb {
                                     .bind(orphan_turn)
                                     .bind(&name)
                                     .bind(&name)
-                                    .bind(sanitize_safe_output(&effective_args))
+                                    .bind(safe_orphan_args)
                                     .bind(canonical_json_sha256(&effective_args))
                                     .bind(EffectClass::Write.as_str())
                                     .bind(&safe_out)
@@ -417,8 +425,13 @@ impl PetuniaDb {
                         .fetch_one(&mut *tx)
                         .await?;
 
-                        let initial_msg: String =
-                            redact_sensitive_text(&req_row.get::<String, _>("initial_user_message"));
+                        let db_secrets = self.redaction_secrets();
+                        let secret_refs: Vec<&str> =
+                            db_secrets.iter().map(String::as_str).collect();
+                        let initial_msg: String = petunia_types::redact_sensitive_text_with_secrets(
+                            &req_row.get::<String, _>("initial_user_message"),
+                            &secret_refs,
+                        );
                         let untrusted: bool = req_row.get("ingested_untrusted_external");
                         let channel: String = req_row.get("channel");
                         let user_blocks = json!([{"type": "text", "text": initial_msg}]);
@@ -1329,7 +1342,10 @@ impl PetuniaDb {
             return Ok(SteerConsumeOutcome::RejectedStale);
         }
 
-        let safe_steer = redact_sensitive_text(&steer_text);
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_steer =
+            petunia_types::redact_sensitive_text_with_secrets(&steer_text, &secret_refs);
         let content = json!([{"type": "text", "text": safe_steer}]);
         let steer_meta = json!({
             "sender_email": sender_email,

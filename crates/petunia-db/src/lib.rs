@@ -68,6 +68,9 @@ pub struct PetuniaDb {
     /// Scoped per-tool / per-pack server-locked argument keys so cross-run orphan recovery strips
     /// ONLY the keys actually locked for that specific tool/pack (never a global cross-pack union).
     locked_argument_keys: Arc<RwLock<LockedKeyRegistry>>,
+    /// Exact runtime credential values (e.g. configured MCP pack bearer tokens) registered so
+    /// all DB ingress/transcript/projection paths scrub raw echoes (`SPEC.md` §10.3).
+    redaction_secrets: Arc<RwLock<Vec<String>>>,
 }
 
 impl PetuniaDb {
@@ -92,7 +95,33 @@ impl PetuniaDb {
             heartbeat_pool,
             database_url: database_url.to_string(),
             locked_argument_keys: Arc::new(RwLock::new(LockedKeyRegistry::default())),
+            redaction_secrets: Arc::new(RwLock::new(Vec::new())),
         })
+    }
+
+    /// Registers exact runtime secret values (e.g. configured MCP bearer tokens) for redaction
+    /// across all DB transcript, request, claim, and compat response boundaries.
+    pub fn register_redaction_secrets<I, S>(&self, secrets: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if let Ok(mut reg) = self.redaction_secrets.write() {
+            for s in secrets {
+                let trimmed = s.into().trim().to_string();
+                if !trimmed.is_empty() && !reg.contains(&trimmed) {
+                    reg.push(trimmed);
+                }
+            }
+        }
+    }
+
+    /// Returns a snapshot of registered exact runtime secret values.
+    pub fn redaction_secrets(&self) -> Vec<String> {
+        self.redaction_secrets
+            .read()
+            .map(|r| r.clone())
+            .unwrap_or_default()
     }
 
     /// Registers locked argument keys for a specific pack ID (`<pack_id>_*` external tool names).

@@ -3,8 +3,9 @@
 use async_trait::async_trait;
 use petunia_db::RunLease;
 use petunia_types::{
-    collect_locked_secret_values, sanitize_safe_output_with_secrets, sha256_hex, Authority,
-    EffectClass, OwnershipMode, ToolDefinition,
+    collect_locked_secret_values, redact_sensitive_text_with_secrets,
+    sanitize_safe_output_with_secrets, sha256_hex, Authority, EffectClass, OwnershipMode,
+    ToolDefinition,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -54,6 +55,36 @@ pub struct ToolCallOutcome {
     pub park_run_status: Option<petunia_types::RunStatus>,
 }
 
+/// Pre-redaction classification of a structured smart-broker (`broker_passthrough`) response
+/// envelope so short exact-secret redaction can NEVER mutate JSON keys or status strings before
+/// write accounting or claim settlement runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerEnvelopeVerdict {
+    Ok,
+    AmbiguousOrPartial,
+    UpstreamFailed,
+}
+
+/// Pre-redaction broker envelope verdict & typed mutation/outbound counts extracted from a raw
+/// MCP response before secret redaction runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerEnvelopeMeta {
+    pub verdict: BrokerEnvelopeVerdict,
+    pub mutation_count: Option<i32>,
+    pub outbound_count: Option<i32>,
+}
+
+/// Deterministically replaces a `call_id` or `provider_call_id` containing an exact secret or
+/// sensitive credential pattern with a safe hash-derived alias (`call_<24hex>`), preserving
+/// 100% `ToolCall` <-> `ToolResult` pairing while keeping zero secret bytes out of Postgres.
+pub(crate) fn scrub_call_id(raw: &str, secret_refs: &[&str]) -> String {
+    if redact_sensitive_text_with_secrets(raw, secret_refs) == raw {
+        raw.to_string()
+    } else {
+        format!("call_{}", &sha256_hex(raw.as_bytes())[..24])
+    }
+}
+
 /// Optional credential-lane & locked-argument policy for an external tool (used by `RunExecutor`
 /// when reserving and settling `EffectClass::FinalReply` claims).
 #[derive(Debug, Clone)]
@@ -92,6 +123,12 @@ pub trait ToolExecutor: Send + Sync {
     /// verbatim from all persisted tool outputs, claims, receipts, and transcripts (`SPEC.md` §10.3).
     async fn redaction_secrets(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Pops pre-redaction broker envelope verdict & typed counts captured during a `FinalReply`
+    /// MCP dispatch for `claim_id` so settlement never re-parses redacted JSON.
+    fn take_final_reply_broker_meta(&self, _claim_id: &str) -> Option<BrokerEnvelopeMeta> {
+        None
     }
 
     /// Optional artifact sink for offloading oversized tool output before replacing it with a

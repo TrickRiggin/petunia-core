@@ -164,6 +164,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let db = PetuniaDb::connect(&database_url, &cfg.database).await?;
             db.verify_schema_current().await?;
 
+            // Register any configured MCP pack bearer tokens on `PetuniaDb` right at startup
+            // (covering split `api` and `worker` roles alike so prompt/session redaction always
+            // knows every configured MCP secret).
+            let startup_mcp_secrets: Vec<String> = cfg
+                .mcp_packs
+                .iter()
+                .filter_map(|p| p.bearer_token_env.as_deref())
+                .filter_map(|env_name| std::env::var(env_name).ok())
+                .filter_map(|raw| McpRegistry::normalize_raw_bearer_token(&raw))
+                .collect();
+            db.register_redaction_secrets(startup_mcp_secrets);
+
             let runs_api = matches!(cfg.server.role, ServerRole::All | ServerRole::Api);
             let runs_worker = matches!(cfg.server.role, ServerRole::All | ServerRole::Worker);
 

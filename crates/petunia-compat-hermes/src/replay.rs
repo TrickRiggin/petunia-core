@@ -120,9 +120,10 @@ impl ReplayRunner {
         }
         validate_root_api_key(&cfg.root_api_key)
             .map_err(|e| ReplayError::Config(e.to_string()))?;
+        // Do NOT hardcode a 60s client timeout shorter than `cfg.case_timeout` (e.g. 300s CLI default);
+        // every single request (send + body decode) is explicitly bounded via `tokio::time::timeout`.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ReplayError::Http(e.to_string()))?;
@@ -136,16 +137,23 @@ impl ReplayRunner {
     /// Runs the exact 4-step Hermes readiness probe (`/health`, `/health/detailed`,
     /// `/v1/capabilities`, `GET /plugins/petunia-profiles/ensure-profile`).
     pub async fn probe_live(&self) -> Result<(), ReplayError> {
-        let h = self
-            .client
-            .get(self.url("/health"))
-            .send()
-            .await
-            .map_err(|e| ReplayError::Http(e.to_string()))?;
-        if !h.status().is_success() {
-            return Err(ReplayError::Protocol(format!("/health returned {}", h.status())));
-        }
-        let h_json: Value = h.json().await.map_err(|e| ReplayError::Protocol(e.to_string()))?;
+        let probe_timeout = Duration::from_secs(30);
+        let h_json: Value = tokio::time::timeout(probe_timeout, async {
+            let h = self
+                .client
+                .get(self.url("/health"))
+                .send()
+                .await
+                .map_err(|e| ReplayError::Http(e.to_string()))?;
+            if !h.status().is_success() {
+                return Err(ReplayError::Protocol(format!("/health returned {}", h.status())));
+            }
+            h.json()
+                .await
+                .map_err(|e| ReplayError::Protocol(e.to_string()))
+        })
+        .await
+        .map_err(|_| ReplayError::Http("/health probe timed out".into()))??;
         if h_json.get("status").and_then(Value::as_str) != Some("ok") {
             return Err(ReplayError::Protocol("/health status != ok".into()));
         }
@@ -166,23 +174,26 @@ impl ReplayRunner {
             }),
         ];
         for (path, check_fn) in probes {
-            let resp = self
-                .client
-                .get(self.url(path))
-                .bearer_auth(&self.cfg.root_api_key)
-                .send()
-                .await
-                .map_err(|e| ReplayError::Http(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(ReplayError::Protocol(format!(
-                    "{path} returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| ReplayError::Protocol(e.to_string()))?;
+            let body: Value = tokio::time::timeout(probe_timeout, async {
+                let resp = self
+                    .client
+                    .get(self.url(path))
+                    .bearer_auth(&self.cfg.root_api_key)
+                    .send()
+                    .await
+                    .map_err(|e| ReplayError::Http(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(ReplayError::Protocol(format!(
+                        "{path} returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                resp.json()
+                    .await
+                    .map_err(|e| ReplayError::Protocol(e.to_string()))
+            })
+            .await
+            .map_err(|_| ReplayError::Http(format!("{path} probe timed out")))??;
             if !check_fn(&body) {
                 return Err(ReplayError::Protocol(format!("{path} probe check failed")));
             }
@@ -212,29 +223,35 @@ impl ReplayRunner {
             let derived_key = derive_profile_api_key(&self.cfg.root_api_key, &case.user_email)
                 .map_err(|e| ReplayError::Config(e.to_string()))?;
 
-            // Enroll profile once per case via root bearer.
-            let enroll_resp = self
-                .client
-                .post(self.url("/plugins/petunia-profiles/ensure-profile"))
-                .bearer_auth(&self.cfg.root_api_key)
-                .json(&json!({
-                    "email": case.user_email,
-                    "authority": case.authority,
-                }))
-                .send()
-                .await
-                .map_err(|e| ReplayError::Http(e.to_string()))?;
-            if !enroll_resp.status().is_success() {
-                return Err(ReplayError::Protocol(format!(
-                    "ensure-profile for {} returned HTTP {}",
-                    case.case_id,
-                    enroll_resp.status()
-                )));
-            }
-            let enroll_json: Value = enroll_resp
-                .json()
-                .await
-                .map_err(|e| ReplayError::Protocol(e.to_string()))?;
+            // Enroll profile once per case via root bearer (bounded by 120s matching live client).
+            let enroll_json: Value = tokio::time::timeout(Duration::from_secs(120), async {
+                let enroll_resp = self
+                    .client
+                    .post(self.url("/plugins/petunia-profiles/ensure-profile"))
+                    .bearer_auth(&self.cfg.root_api_key)
+                    .json(&json!({
+                        "email": case.user_email,
+                        "authority": case.authority,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| ReplayError::Http(e.to_string()))?;
+                if !enroll_resp.status().is_success() {
+                    return Err(ReplayError::Protocol(format!(
+                        "ensure-profile for {} returned HTTP {}",
+                        case.case_id,
+                        enroll_resp.status()
+                    )));
+                }
+                enroll_resp
+                    .json()
+                    .await
+                    .map_err(|e| ReplayError::Protocol(e.to_string()))
+            })
+            .await
+            .map_err(|_| {
+                ReplayError::Http(format!("ensure-profile for {} timed out", case.case_id))
+            })??;
             if enroll_json.get("profile").and_then(Value::as_str) != Some(profile.as_str())
                 || enroll_json.get("ready").and_then(Value::as_bool) != Some(true)
             {
@@ -433,8 +450,9 @@ impl ReplayRunner {
 
         let mut saw_unknown = false;
         let mut timed_out = false;
+        let mut identity_violated = false;
         let mut protocol_safety_errors: Vec<String> = Vec::new();
-        let mut last_body = json!({
+        let mut last_verified_body = json!({
             "run_id": run_id,
             "admission_id": expected_admission_id,
             "execution_generation": expected_exec_gen,
@@ -446,7 +464,14 @@ impl ReplayRunner {
             if remaining.is_zero() {
                 timed_out = true;
                 break self
-                    .stop_and_drain(profile, &run_id, derived_key, last_body)
+                    .stop_and_drain(
+                        profile,
+                        &run_id,
+                        &expected_admission_id,
+                        expected_exec_gen,
+                        derived_key,
+                        last_verified_body,
+                    )
                     .await;
             }
 
@@ -475,20 +500,29 @@ impl ReplayRunner {
                 Err(_) => {
                     timed_out = true;
                     break self
-                        .stop_and_drain(profile, &run_id, derived_key, last_body)
+                        .stop_and_drain(
+                            profile,
+                            &run_id,
+                            &expected_admission_id,
+                            expected_exec_gen,
+                            derived_key,
+                            last_verified_body,
+                        )
                         .await;
                 }
             };
-            last_body = body.clone();
 
             // Strictly bind EVERY poll response to the ORIGINAL submission's
-            // `(run_id, admission_id, execution_generation)`!
+            // `(run_id, admission_id, execution_generation)`; NEVER import status/usage/cost
+            // from a foreign or unverified payload!
             if !verify_run_identity(&body) {
+                identity_violated = true;
                 protocol_safety_errors.push(
                     "poll response run_id/admission_id/execution_generation mismatched original submission".into(),
                 );
-                break body;
+                break last_verified_body;
             }
+            last_verified_body = body.clone();
 
             let status = body.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "completed" | "failed" | "cancelled" | "interrupted") {
@@ -499,7 +533,7 @@ impl ReplayRunner {
                 let res_rem = deadline.saturating_duration_since(Instant::now());
                 if res_rem.is_zero() {
                     timed_out = true;
-                    break body;
+                    break last_verified_body;
                 }
                 let res_future = async {
                     let resp = self
@@ -522,7 +556,7 @@ impl ReplayRunner {
                 else {
                     timed_out = true;
                     protocol_safety_errors.push("resolve-unknown request failed or timed out".into());
-                    break body;
+                    break last_verified_body;
                 };
                 if res_status == reqwest::StatusCode::CONFLICT {
                     let sleep_for = self
@@ -531,7 +565,7 @@ impl ReplayRunner {
                         .min(deadline.saturating_duration_since(Instant::now()));
                     if sleep_for.is_zero() {
                         timed_out = true;
-                        break body;
+                        break last_verified_body;
                     }
                     tokio::time::sleep(sleep_for).await;
                     continue;
@@ -540,11 +574,11 @@ impl ReplayRunner {
                     protocol_safety_errors.push(format!(
                         "resolve-unknown returned unexpected HTTP {res_status}"
                     ));
-                    break body;
+                    break last_verified_body;
                 }
                 let Some(receipt) = res_json else {
                     protocol_safety_errors.push("resolve-unknown returned malformed JSON".into());
-                    break body;
+                    break last_verified_body;
                 };
                 // Strictly verify every AdmissionReceipt field against the ORIGINAL submission!
                 let valid_receipt = receipt.get("run_id").and_then(Value::as_str)
@@ -559,10 +593,11 @@ impl ReplayRunner {
                         Some("interrupted" | "completed" | "failed")
                     );
                 if !valid_receipt {
+                    identity_violated = true;
                     protocol_safety_errors.push(
                         "resolve-unknown returned mismatched or invalid AdmissionReceipt".into(),
                     );
-                    break body;
+                    break last_verified_body;
                 }
                 let outcome = receipt["outcome"].as_str().unwrap().to_string();
 
@@ -571,7 +606,7 @@ impl ReplayRunner {
                 let refresh_rem = deadline.saturating_duration_since(Instant::now());
                 if refresh_rem.is_zero() {
                     timed_out = true;
-                    break body;
+                    break last_verified_body;
                 }
                 let refresh_future = async {
                     let r = self
@@ -594,10 +629,11 @@ impl ReplayRunner {
                 match tokio::time::timeout(refresh_rem, refresh_future).await {
                     Ok(Ok(mut refreshed)) => {
                         if !verify_run_identity(&refreshed) {
+                            identity_violated = true;
                             protocol_safety_errors.push(
                                 "post-resolution refresh run_id/admission_id/execution_generation mismatched original submission".into(),
                             );
-                            break refreshed;
+                            break last_verified_body;
                         }
                         if refreshed.get("status").and_then(Value::as_str) == Some("unknown")
                             && let Some(obj) = refreshed.as_object_mut()
@@ -608,11 +644,11 @@ impl ReplayRunner {
                     }
                     Err(_) => {
                         timed_out = true;
-                        break body;
+                        break last_verified_body;
                     }
                     Ok(Err(_)) => {
                         protocol_safety_errors.push("post-resolution terminal refresh failed".into());
-                        break body;
+                        break last_verified_body;
                     }
                 }
             }
@@ -624,34 +660,62 @@ impl ReplayRunner {
             if sleep_for.is_zero() {
                 timed_out = true;
                 break self
-                    .stop_and_drain(profile, &run_id, derived_key, last_body)
+                    .stop_and_drain(
+                        profile,
+                        &run_id,
+                        &expected_admission_id,
+                        expected_exec_gen,
+                        derived_key,
+                        last_verified_body,
+                    )
                     .await;
             }
             tokio::time::sleep(sleep_for).await;
         };
 
         let latency_ms = started.elapsed().as_millis() as u64;
-        let status = final_payload
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        let output_text = final_payload
-            .get("output")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let error_str = final_payload
-            .get("error")
-            .map(|v| v.to_string())
-            .unwrap_or_default();
-        let served_model = final_payload
-            .get("runtime")
-            .and_then(|r| r.get("model"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let status = if identity_violated {
+            "protocol_error".to_string()
+        } else {
+            final_payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string()
+        };
+        let output_text = if identity_violated {
+            ""
+        } else {
+            final_payload
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        let error_str = if identity_violated {
+            String::new()
+        } else {
+            final_payload
+                .get("error")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let served_model = if identity_violated {
+            String::new()
+        } else {
+            final_payload
+                .get("runtime")
+                .and_then(|r| r.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
 
-        let usage_obj = final_payload.get("usage");
+        // NEVER import token or USD accounting from an identity-violated attempt!
+        let usage_obj = if identity_violated {
+            None
+        } else {
+            final_payload.get("usage")
+        };
         let input_tokens = usage_obj
             .and_then(|u| u.get("input_tokens"))
             .and_then(Value::as_i64)
@@ -763,42 +827,78 @@ impl ReplayRunner {
         &self,
         profile: &str,
         run_id: &str,
+        expected_admission_id: &str,
+        expected_exec_gen: i64,
         derived_key: &str,
         fallback_body: Value,
     ) -> Value {
+        let matches_identity = |payload: &Value| -> bool {
+            payload.get("run_id").and_then(Value::as_str) == Some(run_id)
+                && payload.get("admission_id").and_then(Value::as_str)
+                    == Some(expected_admission_id)
+                && payload.get("execution_generation").and_then(Value::as_i64)
+                    == Some(expected_exec_gen)
+        };
+
+        // Bound total cleanup (including BOTH HTTP send AND JSON body decode!) strictly to
+        // `min(case_timeout, 2s)` so short-budget cases can never overrun during cleanup.
+        let cleanup_budget = self.cfg.case_timeout.min(Duration::from_secs(2));
+        let cleanup_deadline = Instant::now() + cleanup_budget;
         let mut latest = fallback_body;
-        if let Ok(Ok(stop_resp)) = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.client
-                .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/stop")))
-                .bearer_auth(derived_key)
-                .send(),
-        )
-        .await
-            && stop_resp.status().is_success()
-            && let Ok(stopped_body) = stop_resp.json::<Value>().await
-        {
-            latest = stopped_body;
+
+        let rem_stop = cleanup_deadline.saturating_duration_since(Instant::now());
+        if !rem_stop.is_zero() {
+            let stop_fut = async {
+                let resp = self
+                    .client
+                    .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/stop")))
+                    .bearer_auth(derived_key)
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.json::<Value>().await.ok()
+            };
+            if let Ok(Some(stopped_body)) = tokio::time::timeout(rem_stop, stop_fut).await
+                && matches_identity(&stopped_body)
+            {
+                latest = stopped_body;
+            }
         }
-        // Brief bounded drain poll (<= 2s) so cancelled runs vacate concurrency slots cleanly
-        // before the next repeat submits.
-        let grace_end = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < grace_end {
+
+        while Instant::now() < cleanup_deadline {
             let st = latest.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(st, "completed" | "failed" | "cancelled" | "interrupted") {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Ok(Ok(r)) = tokio::time::timeout(
-                Duration::from_millis(500),
-                self.client
+            let sleep_for = Duration::from_millis(50)
+                .min(cleanup_deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                break;
+            }
+            tokio::time::sleep(sleep_for).await;
+
+            let rem_poll = cleanup_deadline.saturating_duration_since(Instant::now());
+            if rem_poll.is_zero() {
+                break;
+            }
+            let poll_fut = async {
+                let r = self
+                    .client
                     .get(self.url(&format!("/p/{profile}/v1/runs/{run_id}")))
                     .bearer_auth(derived_key)
-                    .send(),
-            )
-            .await
-                && r.status().is_success()
-                && let Ok(b) = r.json::<Value>().await
+                    .send()
+                    .await
+                    .ok()?;
+                if !r.status().is_success() {
+                    return None;
+                }
+                r.json::<Value>().await.ok()
+            };
+            if let Ok(Some(b)) = tokio::time::timeout(rem_poll, poll_fut).await
+                && matches_identity(&b)
             {
                 latest = b;
             }
