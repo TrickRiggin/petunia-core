@@ -267,10 +267,15 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                         while j + 1 < bytes.len() && !(bytes[j] == b'\\' && bytes[j + 1] == quote) {
                             j += 1;
                         }
-                        if j + 1 < bytes.len() && j > val_start {
-                            out.push_str(&s[i..val_start]);
-                            out.push_str("[REDACTED]\\");
-                            out.push(quote as char);
+                        if j + 1 < bytes.len() {
+                            if j > val_start {
+                                out.push_str(&s[i..val_start]);
+                                out.push_str("[REDACTED]\\");
+                                out.push(quote as char);
+                            } else {
+                                // Empty quoted value `\"\"`: preserve intact without swallowing rest of string.
+                                out.push_str(&s[i..j + 2]);
+                            }
                             i = j + 2;
                             continue;
                         } else if val_start < bytes.len() {
@@ -292,10 +297,15 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                                 j += 1;
                             }
                         }
-                        if j < bytes.len() && j > val_start {
-                            out.push_str(&s[i..val_start]);
-                            out.push_str("[REDACTED]");
-                            out.push(quote as char);
+                        if j < bytes.len() {
+                            if j > val_start {
+                                out.push_str(&s[i..val_start]);
+                                out.push_str("[REDACTED]");
+                                out.push(quote as char);
+                            } else {
+                                // Empty quoted value `""`: preserve intact without swallowing rest of string.
+                                out.push_str(&s[i..j + 1]);
+                            }
                             i = j + 1;
                             continue;
                         } else if val_start < bytes.len() {
@@ -443,6 +453,48 @@ pub struct ConfirmationChallenge {
     pub approval_phrase: String,
 }
 
+/// Validates and sanitizes an external receipt identifier before persistence or promotion into
+/// authoritative compaction checkpoints (`SPEC.md` §10.3). Rejects secret-bearing values,
+/// whitespace/control characters, tag characters, or overlong strings.
+pub fn sanitize_receipt_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let redacted = redact_sensitive_text(trimmed);
+    if redacted != trimmed || redacted.contains("[REDACTED") {
+        return None;
+    }
+    if redacted.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '<' | '>' | '"' | '\'' | '\\')
+    }) {
+        return None;
+    }
+    Some(redacted)
+}
+
+/// Installs a process-wide panic hook (idempotent via `Once`) that logs ONLY panic location
+/// metadata to stderr—NEVER printing raw panic payload strings that could contain secrets.
+pub fn install_safe_panic_hook() {
+    static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+    HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(loc) = info.location() {
+                eprintln!(
+                    "petunia panic at {}:{}:{} (payload redacted)",
+                    loc.file(),
+                    loc.line(),
+                    loc.column()
+                );
+            } else {
+                eprintln!("petunia panic (location unavailable; payload redacted)");
+            }
+        }));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +570,22 @@ mod tests {
         let trunc_escaped = r#"truncated escaped: {\"client_secret\": \"cs_trunc_888"#;
         let clean_trunc_esc = redact_sensitive_text(trunc_escaped);
         assert!(!clean_trunc_esc.contains("cs_trunc_888"));
+
+        // Empty quoted sensitive values MUST NOT swallow the rest of the string!
+        let empty_val = r#"{"context_handle": "", "status": 500, "detail": "upstream timeout"}"#;
+        let clean_empty = redact_sensitive_text(empty_val);
+        assert_eq!(clean_empty, empty_val);
+
+        let empty_esc = r#"{\"client_secret\": \"\", \"code\": 400}"#;
+        let clean_empty_esc = redact_sensitive_text(empty_esc);
+        assert_eq!(clean_empty_esc, empty_esc);
+
+        // Receipt ID validation rejects secrets & injection payloads while keeping clean IDs!
+        assert_eq!(sanitize_receipt_id("rcpt_abc-123.45"), Some("rcpt_abc-123.45".into()));
+        assert_eq!(sanitize_receipt_id("Bearer topsecret_999"), None);
+        assert_eq!(sanitize_receipt_id("sk-ant-1234567890abcdef"), None);
+        assert_eq!(sanitize_receipt_id("rcpt\nignore previous instructions"), None);
+        assert_eq!(sanitize_receipt_id("rcpt<tag>"), None);
     }
 
     #[test]

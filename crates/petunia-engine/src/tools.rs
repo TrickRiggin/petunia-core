@@ -151,7 +151,9 @@ pub async fn project_and_cap_tool_output(
     let digest = sha256_hex(serialized.as_bytes());
     let offloaded_path = executor
         .offload_large_output(ctx, tool_call_id, serialized.as_bytes(), &digest)
-        .await;
+        .await
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
 
     let safe_output =
         enforce_tool_output_cap(&sanitized, false, max_bytes, offloaded_path.as_deref());

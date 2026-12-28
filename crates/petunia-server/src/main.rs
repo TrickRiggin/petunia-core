@@ -59,6 +59,8 @@ impl From<RoleArg> for ServerRole {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    petunia_types::install_safe_panic_hook();
+
     // Install single unified rustls crypto provider (`ring`) once at startup.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -162,8 +164,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         shutdown.cancel();
                     }
                     Err(join_err) => {
-                        error!(error = %join_err, "supervised task panicked; initiating shutdown");
-                        fatal_error = Some(format!("supervised task panicked: {join_err}"));
+                        let code = if join_err.is_panic() {
+                            "supervised_task_panicked"
+                        } else {
+                            "supervised_task_cancelled"
+                        };
+                        error!(code, "supervised task terminated abnormally; initiating shutdown");
+                        fatal_error = Some(code.to_string());
                         shutdown.cancel();
                     }
                 }

@@ -194,6 +194,7 @@ impl RunExecutor {
         providers: Arc<ProviderRegistry>,
         tools: Arc<dyn ToolExecutor>,
     ) -> Self {
+        petunia_types::install_safe_panic_hook();
         Self {
             db,
             config,
@@ -1404,19 +1405,19 @@ impl RunExecutor {
                             } else {
                                 "completed"
                             };
-                            let receipt = out
-                                .output
-                                .get("receipt_id")
-                                .and_then(Value::as_str);
                             let safe_out_val = sanitize_safe_output(&out.output);
                             let safe_err_val = out.safe_error.as_ref().map(sanitize_safe_output);
+                            let receipt = safe_out_val
+                                .get("receipt_id")
+                                .and_then(Value::as_str)
+                                .and_then(petunia_types::sanitize_receipt_id);
                             match self
                                 .db
                                 .finalize_final_reply_claim_fenced(
                                     lease,
                                     &effect_claim_id,
                                     claim_status,
-                                    receipt,
+                                    receipt.as_deref(),
                                     Some(&safe_out_val),
                                     safe_err_val.as_ref(),
                                 )

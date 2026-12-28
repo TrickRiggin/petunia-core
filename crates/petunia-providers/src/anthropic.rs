@@ -309,8 +309,21 @@ impl ModelProvider for AnthropicMessagesProvider {
                 };
 
                 for frame in frames {
-                    let Ok(val) = serde_json::from_str::<Value>(&frame.data) else {
+                    if frame.data.trim().is_empty() {
                         continue;
+                    }
+                    let val = match serde_json::from_str::<Value>(&frame.data) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(ProviderError::Stream {
+                                    message: format!("malformed JSON in Anthropic SSE frame: {e}"),
+                                    provider_request_id,
+                                    partial_usage: latest_usage.map(Box::new),
+                                }))
+                                .await;
+                            return;
+                        }
                     };
                     let ev_type = val
                         .get("type")
@@ -472,17 +485,19 @@ impl ModelProvider for AnthropicMessagesProvider {
                                         name,
                                         initial_input,
                                         json_buf,
-                                        saw_json_delta,
+                                        saw_json_delta: _,
                                         malformed_delta,
                                     } => {
-                                        // Require an explicit JSON object: if ANY `input_json_delta`
-                                        // arrived, `json_buf` MUST parse cleanly to a JSON object
-                                        // (never falling back to `initial_input` on malformed/empty
-                                        // deltas); only when zero deltas arrived may `initial_input`
-                                        // provide the object.
+                                        // Require an explicit JSON object:
+                                        // - Reject any malformed delta (missing/non-string partial_json).
+                                        // - If non-empty delta bytes arrived (including whitespace `" "`),
+                                        //   `json_buf` MUST parse directly to a JSON object (no fallback!).
+                                        // - If `json_buf` is literally empty (`""`, which live Anthropic SSE
+                                        //   emits for zero-parameter tools alongside `input: {}`), accept
+                                        //   `initial_input` only if it is a JSON object.
                                         let parsed_obj = if malformed_delta {
                                             None
-                                        } else if saw_json_delta {
+                                        } else if !json_buf.is_empty() {
                                             serde_json::from_str::<Value>(&json_buf)
                                                 .ok()
                                                 .filter(|v| v.is_object())

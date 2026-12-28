@@ -35,6 +35,7 @@ impl WorkerPool {
         tools: Arc<dyn ToolExecutor>,
         worker_prefix: impl Into<String>,
     ) -> Self {
+        petunia_types::install_safe_panic_hook();
         Self {
             db,
             config,
@@ -238,8 +239,13 @@ impl WorkerPool {
                             }
                         }
                         Some(Err(join_err)) => {
-                            error!(error = %join_err, "worker task panicked; initiating shutdown");
-                            fatal_worker_err = Some(format!("worker task panicked: {join_err}"));
+                            let code = if join_err.is_panic() {
+                                "worker_task_panicked"
+                            } else {
+                                "worker_task_cancelled"
+                            };
+                            error!(code, "worker task terminated abnormally; initiating shutdown");
+                            fatal_worker_err = Some(code.to_string());
                             shutdown.cancel();
                             break;
                         }
@@ -254,9 +260,14 @@ impl WorkerPool {
         let _ = tokio::time::timeout(drain_limit, async {
             while let Some(res) = worker_set.join_next().await {
                 if let Err(join_err) = res {
-                    error!(error = %join_err, "worker task panicked during drain");
+                    let code = if join_err.is_panic() {
+                        "worker_task_panicked_during_drain"
+                    } else {
+                        "worker_task_cancelled_during_drain"
+                    };
+                    error!(code, "worker task terminated abnormally during drain");
                     if fatal_worker_err.is_none() {
-                        fatal_worker_err = Some(format!("worker panicked during drain: {join_err}"));
+                        fatal_worker_err = Some(code.to_string());
                     }
                 }
             }

@@ -342,9 +342,12 @@ impl ModelProvider for GoogleGeminiProvider {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_string();
+                                    // Gemini ProtoJSON omits optional empty `args` struct on zero-arg
+                                    // function calls; reject explicit non-object values (null/array/etc).
                                     let args = match fc.get("args") {
                                         Some(v) if v.is_object() => v.clone(),
-                                        _ => continue, // Strictly require an explicit JSON object for args!
+                                        None => json!({}),
+                                        Some(_) => continue,
                                     };
                                     call_seq += 1;
                                     let native_id = fc

@@ -961,8 +961,8 @@ async fn gemini_empty_text_signature_carrier_replays_on_gemini_and_drops_on_anth
 #[tokio::test]
 async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
     // Anthropic: missing input with no deltas -> rejected; non-object JSON delta -> rejected;
-    // malformed delta (missing partial_json) or empty delta on `input: {}` -> rejected (no fallback!);
-    // explicit `input: {}` on content_block_start with ZERO deltas -> accepted!
+    // malformed delta (non-string partial_json) or whitespace-only delta on `input: {}` -> rejected;
+    // live zero-parameter tool (`input: {}` + single `partial_json: ""` OR zero deltas) -> accepted!
     let ant_sse = vec![
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_arg\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n".to_string(),
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_missing\",\"name\":\"write_item\"}}\n\n".to_string(),
@@ -973,11 +973,14 @@ async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_malformed_delta\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":123}}\n\n".to_string(),
         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n".to_string(),
-        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_empty_delta\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
-        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_ws_delta\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"   \"}}\n\n".to_string(),
         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n".to_string(),
-        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_valid_empty\",\"name\":\"read_status\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_zero_arg_live\",\"name\":\"m365_get_context\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":4,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n".to_string(),
         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":4}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":5,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_valid_empty\",\"name\":\"read_status\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":5}\n\n".to_string(),
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
     ];
@@ -1021,11 +1024,58 @@ async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
             _ => None,
         })
         .collect();
-    assert_eq!(calls, vec!["tu_valid_empty"]);
+    assert_eq!(calls, vec!["tu_zero_arg_live", "tu_valid_empty"]);
 
-    // Gemini: absent `args` AND non-object `args` array rejected; explicit object `args` accepted!
+    // Anthropic malformed JSON inside an SSE frame mid-tool-use MUST fail stream (never skip to `{}`)!
+    let ant_bad_sse = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_bad\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_corrupt\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {CORRUPT_JSON_FRAME\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ];
+    let (u_ant_bad, _, _) = spawn_mock_sse_server("/v1/messages", ant_bad_sse, None).await;
+    let ant_bad = AnthropicMessagesProvider::with_base_url("anthropic", u_ant_bad, test_http_client(), "k");
+    let ant_bad_out = collect_turn_stream(
+        ant_bad
+            .stream_turn(
+                TurnRequest {
+                    model: ModelSpec {
+                        provider: "anthropic".into(),
+                        api_protocol: ApiProtocol::AnthropicMessages,
+                        model: "claude-opus-4-6".into(),
+                        reasoning_effort: None,
+                        context_window: 200_000,
+                        max_output_tokens: 1024,
+                    },
+                    prompt_cache_key: "k".into(),
+                    system_blocks: vec![],
+                    tools: vec![],
+                    messages: vec![CanonicalMessage {
+                        role: CanonicalRole::User,
+                        blocks: vec![ContentBlock::text("go")],
+                        origin: None,
+                    }],
+                    allow_parallel_tool_calls: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+        "claude-opus-4-6",
+        |_| {},
+    )
+    .await;
+    assert!(
+        matches!(ant_bad_out.error, Some(ProviderError::Stream { .. })),
+        "corrupted Anthropic SSE JSON frame must fail closed with ProviderError::Stream"
+    );
+
+    // Gemini: ProtoJSON absent `args` (zero-arg tool) -> accepted as `{}`;
+    // explicit non-object `args` (array / null) -> rejected; object `args` -> accepted!
     let gem_sse = vec![
-        "data: {\"responseId\":\"g_args\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_absent\",\"name\":\"write_item\"}},{\"functionCall\":{\"id\":\"fc_bad\",\"name\":\"write_item\",\"args\":[\"not_obj\"]}},{\"functionCall\":{\"id\":\"fc_ok\",\"name\":\"read_status\",\"args\":{\"k\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n".to_string(),
+        "data: {\"responseId\":\"g_args\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_zero_arg\",\"name\":\"m365_get_context\"}},{\"functionCall\":{\"id\":\"fc_null\",\"name\":\"write_item\",\"args\":null}},{\"functionCall\":{\"id\":\"fc_bad\",\"name\":\"write_item\",\"args\":[\"not_obj\"]}},{\"functionCall\":{\"id\":\"fc_ok\",\"name\":\"read_status\",\"args\":{\"k\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n".to_string(),
     ];
     let (u_gem, _, _) =
         spawn_mock_sse_server("/v1beta/models/gemini-2.5-pro:streamGenerateContent", gem_sse, None)
@@ -1068,7 +1118,7 @@ async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
             _ => None,
         })
         .collect();
-    assert_eq!(gem_calls, vec!["fc_ok"]);
+    assert_eq!(gem_calls, vec!["fc_zero_arg", "fc_ok"]);
 }
 
 #[tokio::test]

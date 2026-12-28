@@ -2924,6 +2924,109 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
         "duplicate send_final_reply across turns with different args MUST deduplicate to 1 send"
     );
 
+    // Verify FinalReply secret-bearing receipt_id is rejected before persistence & compaction!
+    let (u_sec_rcpt, _) = spawn_scripted_openai(vec![
+        sse_openai_tool_calls(
+            "r_sr1",
+            "gpt-6.2-sol",
+            &[("c_sr", "send_final_reply", json!({"body": "secret receipt test"}))],
+            100,
+            0,
+            20,
+        ),
+        sse_openai_text("r_sr2", "gpt-6.2-sol", "Done.", 150, 0, 0, 10),
+    ])
+    .await;
+    let mut reg_sr = ProviderRegistry::new();
+    reg_sr.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        u_sec_rcpt,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let enq_sr = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-sec-rcpt".into(),
+            channel: "http".into(),
+            source_message_id: "msg-sec-rcpt".into(),
+            external_conversation_key: "conv-sec-rcpt".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "check receipt redaction".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_sr = db.claim_next_primary_run("w-sr", 60).await.unwrap().unwrap();
+    struct SecretReceiptFinalReplyTool;
+    #[async_trait]
+    impl ToolExecutor for SecretReceiptFinalReplyTool {
+        async fn list_tools(&self, _: Authority) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "send_final_reply".into(),
+                description: "Send final reply".into(),
+                input_schema: json!({"type":"object"}),
+            }]
+        }
+        async fn classify_tool(&self, n: &str) -> (String, EffectClass) {
+            (n.to_string(), EffectClass::FinalReply)
+        }
+        async fn execute_tool(
+            &self,
+            ctx: &ToolExecutionContext,
+            _: &ToolCallRequest,
+            _: CancellationToken,
+        ) -> ToolCallOutcome {
+            ToolCallOutcome {
+                mcp_server: Some("mock".into()),
+                canonical_tool_id: "send_final_reply".into(),
+                effect_class: EffectClass::FinalReply,
+                status: "succeeded".into(),
+                is_error: false,
+                output: json!({"receipt_id": "Bearer SECRET_RECEIPT_TOKEN_999"}),
+                safe_error: None,
+                effect_claim_id: ctx.reserved_effect_claim_id.clone(),
+                duration_ms: 1,
+                park_run_status: None,
+            }
+        }
+    }
+    let exec_sr = RunExecutor::new(
+        db.clone(),
+        Arc::new(base_test_config(200_000, 16_000)),
+        Arc::new(reg_sr),
+        Arc::new(SecretReceiptFinalReplyTool),
+    );
+    assert_eq!(
+        exec_sr
+            .execute_claimed_run(lease_sr, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::Completed
+    );
+    let stored_rcpt: Option<String> = sqlx::query_scalar(
+        "SELECT external_receipt_id FROM effect_claims WHERE request_id = 'req-sec-rcpt'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        stored_rcpt.is_none(),
+        "secret-bearing FinalReply receipt_id must be rejected before persistence, got {stored_rcpt:?}"
+    );
+    let pinned_sr = db
+        .extract_pinned_state(
+            &UserScope::new("alice@example.com", Authority::Employee),
+            enq_sr.conversation_id,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&pinned_sr).unwrap().contains("SECRET_RECEIPT_TOKEN_999"));
+
     // 3. Ambiguous FinalReply parks into ReconciliationRequired WITH safe_error persisted cleanly
     // through fn_effect_claims_guard, AND reserve_final_reply_claim_fenced refuses auto-replay!
     let (u_amb, _) = spawn_scripted_openai(vec![sse_openai_tool_calls(

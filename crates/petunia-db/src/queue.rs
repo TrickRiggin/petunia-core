@@ -760,6 +760,22 @@ impl PetuniaDb {
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, lease).await?;
 
+        if target_status == RunStatus::ReconciliationRequired {
+            sqlx::query(
+                "UPDATE effect_claims
+                 SET status = 'reconciliation_required',
+                     last_worker_id = $2,
+                     last_lease_epoch = $3,
+                     updated_at = clock_timestamp()
+                 WHERE run_id = $1 AND status = 'dispatching'",
+            )
+            .bind(lease.run_id)
+            .bind(&lease.lease_owner)
+            .bind(lease.lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         sqlx::query(
             "UPDATE runs
              SET status = $2,
@@ -1394,7 +1410,7 @@ impl PetuniaDb {
         // Lock ALL existing `is_final_reply = true` claims on this request so a completed,
         // ambiguous, pending, or mismatched claim can NEVER be bypassed across turns or edits!
         let existing_rows = sqlx::query(
-            "SELECT effect_claim_id, status, canonical_tool_id, arguments_sha256
+            "SELECT effect_claim_id, run_id, status, canonical_tool_id, arguments_sha256
              FROM effect_claims
              WHERE request_id = $1 AND is_final_reply = true
              ORDER BY created_at ASC
@@ -1407,6 +1423,7 @@ impl PetuniaDb {
         let mut matching_reclaim: Option<String> = None;
         for ex in &existing_rows {
             let cid: String = ex.get("effect_claim_id");
+            let ex_run_id: Uuid = ex.get("run_id");
             let st: String = ex.get("status");
             let ex_tool: String = ex.get("canonical_tool_id");
             let ex_sha: String = ex.get("arguments_sha256");
@@ -1420,20 +1437,33 @@ impl PetuniaDb {
                 }
                 "dispatching" => {
                     // Advance orphaned/ambiguous `dispatching` claim to `reconciliation_required`
-                    // under the active run lock so parking the run never strands a `dispatching` row!
-                    sqlx::query(
-                        "UPDATE effect_claims
-                         SET status = 'reconciliation_required',
-                             last_worker_id = $2,
-                             last_lease_epoch = $3,
-                             updated_at = clock_timestamp()
-                         WHERE effect_claim_id = $1 AND status = 'dispatching'",
-                    )
-                    .bind(&cid)
-                    .bind(&lease.lease_owner)
-                    .bind(lease.lease_epoch)
-                    .execute(&mut *tx)
-                    .await?;
+                    // so parking never strands a `dispatching` row (respecting trigger lease rules
+                    // whether the existing claim belongs to this run or an earlier run).
+                    if ex_run_id == lease.run_id {
+                        sqlx::query(
+                            "UPDATE effect_claims
+                             SET status = 'reconciliation_required',
+                                 last_worker_id = $2,
+                                 last_lease_epoch = $3,
+                                 updated_at = clock_timestamp()
+                             WHERE effect_claim_id = $1 AND status = 'dispatching'",
+                        )
+                        .bind(&cid)
+                        .bind(&lease.lease_owner)
+                        .bind(lease.lease_epoch)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE effect_claims
+                             SET status = 'reconciliation_required',
+                                 updated_at = clock_timestamp()
+                             WHERE effect_claim_id = $1 AND status = 'dispatching'",
+                        )
+                        .bind(&cid)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     tx.commit().await?;
                     return Ok(FinalReplyReservation::AmbiguousExisting {
                         effect_claim_id: cid,
@@ -1458,7 +1488,10 @@ impl PetuniaDb {
                     });
                 }
                 "claimed" | "retryable" => {
-                    if ex_tool == canonical_tool_id && ex_sha == arguments_sha256 {
+                    if ex_run_id == lease.run_id
+                        && ex_tool == canonical_tool_id
+                        && ex_sha == arguments_sha256
+                    {
                         if matching_reclaim.is_none() {
                             matching_reclaim = Some(cid);
                         }
@@ -1470,10 +1503,10 @@ impl PetuniaDb {
                     }
                 }
                 "failed" => {
-                    // Only reclaim a failed row if its canonical tool + arguments hash match
-                    // identically; a corrected retry with new args gets a fresh claim row so the
-                    // ledger preserves exact historical action identity.
-                    if ex_tool == canonical_tool_id
+                    // Only reclaim a failed row on this run if its canonical tool + arguments hash
+                    // match identically; a corrected retry gets a fresh immutable claim row.
+                    if ex_run_id == lease.run_id
+                        && ex_tool == canonical_tool_id
                         && ex_sha == arguments_sha256
                         && matching_reclaim.is_none()
                     {

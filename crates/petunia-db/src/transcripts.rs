@@ -482,7 +482,9 @@ impl PetuniaDb {
 
         for r in claim_rows {
             let status: String = r.get("status");
-            let receipt: Option<String> = r.get("external_receipt_id");
+            let receipt: Option<String> = r
+                .get::<Option<String>, _>("external_receipt_id")
+                .and_then(|raw| petunia_types::sanitize_receipt_id(&raw));
             let claim = PinnedClaim {
                 effect_claim_id: r.get("effect_claim_id"),
                 canonical_tool_id: r.get("canonical_tool_id"),
