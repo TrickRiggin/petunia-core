@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use async_trait::async_trait;
+use petunia_types::{sha256_hex, Authority, EffectClass, ToolDefinition};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct ToolExecutionContext {
+    pub run_id: Uuid,
+    pub request_id: String,
+    pub conversation_id: Uuid,
+    pub user_email: String,
+    pub authority: Authority,
+    pub turn_index: i32,
+    pub lease_owner: String,
+    pub lease_epoch: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCallRequest {
+    pub tool_call_id: String,
+    pub external_name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCallOutcome {
+    pub mcp_server: Option<String>,
+    pub canonical_tool_id: String,
+    pub effect_class: EffectClass,
+    /// `succeeded`, `failed`, `waiting_confirmation`, `reconciliation_required`, `denied`
+    pub status: String,
+    pub is_error: bool,
+    pub output: Value,
+    pub safe_error: Option<Value>,
+    pub effect_claim_id: Option<String>,
+    pub duration_ms: i32,
+    /// Set true if this call parked the run (e.g. `waiting_confirmation` or `reconciliation_required`).
+    pub park_run_status: Option<petunia_types::RunStatus>,
+}
+
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    /// Returns role-authorized tool definitions (will be sorted deterministically by engine).
+    async fn list_tools(&self, authority: Authority) -> Vec<ToolDefinition>;
+
+    /// Classifies an external tool name for concurrency and safety gating.
+    async fn classify_tool(&self, external_name: &str) -> (String, EffectClass);
+
+    /// Executes a single tool call.
+    async fn execute_tool(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        cancel: CancellationToken,
+    ) -> ToolCallOutcome;
+}
+
+/// Empty no-op executor useful for text-only conversations and Phase 1 tests.
+#[derive(Debug, Default)]
+pub struct NoopToolExecutor;
+
+#[async_trait]
+impl ToolExecutor for NoopToolExecutor {
+    async fn list_tools(&self, _authority: Authority) -> Vec<ToolDefinition> {
+        Vec::new()
+    }
+
+    async fn classify_tool(&self, external_name: &str) -> (String, EffectClass) {
+        (external_name.to_string(), EffectClass::Write)
+    }
+
+    async fn execute_tool(
+        &self,
+        _ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        _cancel: CancellationToken,
+    ) -> ToolCallOutcome {
+        ToolCallOutcome {
+            mcp_server: None,
+            canonical_tool_id: call.external_name.clone(),
+            effect_class: EffectClass::Write,
+            status: "denied".to_string(),
+            is_error: true,
+            output: json!({"error": "no tool executor registered for tool", "tool": call.external_name}),
+            safe_error: Some(json!({"code": "unknown_tool"})),
+            effect_claim_id: None,
+            duration_ms: 0,
+            park_run_status: None,
+        }
+    }
+}
+
+/// Enforces `max_tool_result_bytes` (`SPEC.md` §6.1):
+/// - Small outputs and errors are kept verbatim (errors are capped only at an extreme safety ceiling).
+/// - Oversized outputs become a deterministic immutable stub carrying SHA-256, byte count,
+///   optional offloaded path, and bounded head + tail previews.
+pub fn enforce_tool_output_cap(
+    output: &Value,
+    is_error: bool,
+    max_bytes: usize,
+    offload_path: Option<&str>,
+) -> Value {
+    let serialized = match output {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let byte_len = serialized.len();
+
+    // Preserve errors verbatim up to 2x cap so diagnostics aren't silently lost.
+    let effective_limit = if is_error {
+        max_bytes.saturating_mul(2)
+    } else {
+        max_bytes
+    };
+
+    if byte_len <= effective_limit {
+        return output.clone();
+    }
+
+    let digest = sha256_hex(serialized.as_bytes());
+    let preview_half = (max_bytes / 4).clamp(256, 2048);
+    let head: String = serialized.chars().take(preview_half).collect();
+    let tail_chars: Vec<char> = serialized.chars().rev().take(preview_half).collect();
+    let tail: String = tail_chars.into_iter().rev().collect();
+
+    json!({
+        "truncated": true,
+        "original_bytes": byte_len,
+        "sha256": digest,
+        "offloaded_path": offload_path,
+        "preview_head": head,
+        "preview_tail": tail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_tool_output_becomes_immutable_hash_stub() {
+        let big = Value::String("A".repeat(4000) + &"Z".repeat(4000));
+        let capped = enforce_tool_output_cap(&big, false, 1024, Some("/workspaces/u/outputs/a.txt"));
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["original_bytes"], 8000);
+        assert_eq!(capped["offloaded_path"], "/workspaces/u/outputs/a.txt");
+        assert!(capped["sha256"].as_str().unwrap().len() == 64);
+        assert!(capped["preview_head"].as_str().unwrap().starts_with("AAAA"));
+        assert!(capped["preview_tail"].as_str().unwrap().ends_with("ZZZZ"));
+    }
+}

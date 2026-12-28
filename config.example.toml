@@ -1,0 +1,87 @@
+# petunia-core configuration example
+# Secrets are supplied exclusively via environment variables (never committed).
+
+[server]
+role = "all" # "all" | "api" | "worker"
+bind_addr = "0.0.0.0:8080"
+graceful_drain_seconds = 25
+embedded_ui_enabled = true
+
+[database]
+# Supplied via PETUNIA_DATABASE_URL
+max_connections = 16
+min_connections = 2
+acquire_timeout_seconds = 10
+
+[worker]
+concurrency = 8
+lease_seconds = 60
+heartbeat_seconds = 20
+poll_fallback_seconds = 5
+max_turns = 96
+run_timeout_seconds = 2700
+
+[compaction]
+enabled = true
+threshold = 0.75
+reserve_tokens = 8192
+keep_recent_tokens = 16000
+max_tool_result_bytes_shell = 32768
+max_tool_result_bytes_mcp = 49152
+
+[subagents]
+enabled = true
+max_children_per_call = 5
+max_children_per_run = 15
+max_turns = 12
+max_wall_seconds = 180
+
+[review]
+enabled = true
+min_tool_calls = 1
+
+[roles.executive]
+provider = "openai"
+api_protocol = "openai_responses"
+model = "gpt-5.2"
+reasoning_effort = "high"
+
+[roles.employee]
+provider = "openai"
+api_protocol = "openai_responses"
+model = "gpt-5.2"
+reasoning_effort = "medium"
+
+[auxiliary.compaction]
+provider = "openai"
+api_protocol = "openai_responses"
+model = "gpt-5-mini"
+
+[auxiliary.review]
+provider = "openai"
+api_protocol = "openai_responses"
+model = "gpt-5-mini"
+
+[sandbox]
+backend = "ssh_chroot" # "ssh_chroot" | "disabled"
+host = "petunia-sandbox.internal"
+port = 22
+# Host key supplied via PETUNIA_SANDBOX_HOST_KEY (ssh-ed25519 AAAA...)
+# Control key supplied via PETUNIA_SANDBOX_CONTROL_KEY (OpenSSH Ed25519 PEM)
+keepalive_interval_seconds = 20
+keepalive_max = 3
+control_timeout_seconds = 300
+
+[compat.hermes_runs]
+enabled = false
+# Root key supplied via API_SERVER_KEY
+
+# Example Streamable HTTP MCP pack
+# [[mcp_servers]]
+# id = "m365"
+# url = "http://petunia-mcp-m365.internal:8765/mcp"
+# token_env = "PETUNIA_MCP_M365_TOKEN"
+# receipt_mode = "engine" # "engine" | "broker_passthrough"
+# min_authority = "employee"
+# connect_timeout_seconds = 60
+# tool_timeout_seconds = 300

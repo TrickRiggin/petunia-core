@@ -1,0 +1,31 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local private notes, company context, and secrets (NEVER commit)
+/local-notes/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.sqlite
+*.sqlite3
+*.db
+
+# Frontend / UI build artifacts
+/ui/node_modules/
+/ui/dist/
+
+# Editor / OS / scratch
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.claude/settings.local.json
+.scratch/
+*.log

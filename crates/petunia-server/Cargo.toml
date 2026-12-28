@@ -1,0 +1,28 @@
+[package]
+name = "petunia-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "petunia-core"
+path = "src/main.rs"
+
+[dependencies]
+petunia-types.workspace = true
+petunia-db.workspace = true
+petunia-providers.workspace = true
+petunia-engine.workspace = true
+axum.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

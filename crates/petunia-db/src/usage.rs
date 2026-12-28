@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::models::AdminEventRow;
+use crate::{DbError, PetuniaDb};
+use petunia_types::{
+    ApiProtocol, CallKind, CallOutcomeStatus, CostCompleteness, NormalizedUsage,
+};
+use rust_decimal::Decimal;
+use serde_json::Value;
+use sqlx::Row;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct RecordUsageInput<'a> {
+    pub run_id: Option<Uuid>,
+    pub parent_run_id: Option<Uuid>,
+    pub request_id: Option<&'a str>,
+    pub user_email: Option<&'a str>,
+    pub call_kind: CallKind,
+    pub turn_index: Option<i32>,
+    pub provider: &'a str,
+    pub api_protocol: ApiProtocol,
+    pub requested_model: &'a str,
+    pub served_model: &'a str,
+    pub provider_request_id: Option<&'a str>,
+    pub status: CallOutcomeStatus,
+    pub usage: &'a NormalizedUsage,
+    pub cost_usd: Option<Decimal>,
+    pub cost_completeness: CostCompleteness,
+    pub latency_ms: Option<i32>,
+    pub metadata: &'a Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageSummary {
+    pub call_count: i64,
+    pub uncached_input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_cost_usd: Decimal,
+}
+
+impl PetuniaDb {
+    pub async fn record_ai_usage(&self, input: RecordUsageInput<'_>) -> Result<Uuid, DbError> {
+        let usage_id = Uuid::now_v7();
+        let ttl_split = input
+            .usage
+            .cache_write_ttl_split
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DbError::InvalidData(e.to_string()))?;
+
+        sqlx::query(
+            "INSERT INTO ai_usage (
+                usage_id, run_id, parent_run_id, request_id, user_email, call_kind,
+                turn_index, provider, api_protocol, requested_model, served_model,
+                provider_request_id, status, usage_status,
+                uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                output_tokens, reasoning_tokens, tool_use_prompt_tokens, total_tokens,
+                cache_write_ttl_split, raw_usage, provider_cost_usd, cost_usd,
+                cost_completeness, latency_ms, metadata
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11,
+                $12, $13, $14,
+                $15, $16, $17,
+                $18, $19, $20, $21,
+                $22, $23, $24, $25,
+                $26, $27, $28
+             )",
+        )
+        .bind(usage_id)
+        .bind(input.run_id)
+        .bind(input.parent_run_id)
+        .bind(input.request_id)
+        .bind(input.user_email)
+        .bind(input.call_kind.as_str())
+        .bind(input.turn_index)
+        .bind(input.provider)
+        .bind(input.api_protocol.as_str())
+        .bind(input.requested_model)
+        .bind(input.served_model)
+        .bind(input.provider_request_id)
+        .bind(input.status.as_str())
+        .bind(input.usage.usage_status.as_str())
+        .bind(input.usage.uncached_input_tokens)
+        .bind(input.usage.cache_read_tokens)
+        .bind(input.usage.cache_write_tokens)
+        .bind(input.usage.output_tokens)
+        .bind(input.usage.reasoning_tokens)
+        .bind(input.usage.tool_use_prompt_tokens)
+        .bind(input.usage.total_tokens)
+        .bind(ttl_split)
+        .bind(&input.usage.raw_usage)
+        .bind(input.usage.provider_cost_usd)
+        .bind(input.cost_usd)
+        .bind(input.cost_completeness.as_str())
+        .bind(input.latency_ms)
+        .bind(input.metadata)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(usage_id)
+    }
+
+    pub async fn summarize_usage_for_run(&self, run_id: Uuid) -> Result<UsageSummary, DbError> {
+        let row = sqlx::query(
+            "SELECT
+                COUNT(*)::bigint AS call_count,
+                COALESCE(SUM(uncached_input_tokens), 0)::bigint AS uncached_input_tokens,
+                COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                COALESCE(SUM(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                COALESCE(SUM(reasoning_tokens), 0)::bigint AS reasoning_tokens,
+                COALESCE(SUM(cost_usd), 0) AS total_cost_usd
+             FROM ai_usage
+             WHERE run_id = $1 OR parent_run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(UsageSummary {
+            call_count: row.get("call_count"),
+            uncached_input_tokens: row.get("uncached_input_tokens"),
+            cache_read_tokens: row.get("cache_read_tokens"),
+            cache_write_tokens: row.get("cache_write_tokens"),
+            output_tokens: row.get("output_tokens"),
+            reasoning_tokens: row.get("reasoning_tokens"),
+            total_cost_usd: row.get("total_cost_usd"),
+        })
+    }
+
+    pub async fn append_admin_event(
+        &self,
+        run_id: Option<Uuid>,
+        request_id: Option<&str>,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<i64, DbError> {
+        let event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_events (run_id, request_id, event_type, payload)
+             VALUES ($1, $2, $3, $4)
+             RETURNING event_id",
+        )
+        .bind(run_id)
+        .bind(request_id)
+        .bind(event_type)
+        .bind(payload)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(event_id)
+    }
+
+    pub async fn list_admin_events_after(
+        &self,
+        after_event_id: i64,
+        limit: i64,
+    ) -> Result<Vec<AdminEventRow>, DbError> {
+        let rows = sqlx::query(
+            "SELECT event_id, run_id, request_id, event_type, payload, created_at
+             FROM admin_events
+             WHERE event_id > $1
+             ORDER BY event_id ASC
+             LIMIT $2",
+        )
+        .bind(after_event_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| AdminEventRow {
+                event_id: r.get("event_id"),
+                run_id: r.get("run_id"),
+                request_id: r.get("request_id"),
+                event_type: r.get("event_type"),
+                payload: r.get("payload"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+}

@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::models::{ConversationRow, MemoryRow, SkillSummaryRow, UserRow};
+use crate::{DbError, PetuniaDb};
+use petunia_types::{
+    normalize_email, sandbox_profile_for_email, Authority, UserScope, UserStatus,
+};
+use serde_json::Value;
+use sqlx::Row;
+use uuid::Uuid;
+
+impl PetuniaDb {
+    pub async fn upsert_user(
+        &self,
+        email: &str,
+        display_name: Option<&str>,
+        authority: Authority,
+        status: UserStatus,
+        soul_markdown: Option<&str>,
+    ) -> Result<UserRow, DbError> {
+        let email = normalize_email(email);
+        let profile = sandbox_profile_for_email(&email);
+
+        let row = sqlx::query(
+            "INSERT INTO users (email, display_name, authority, authority_rank, status, sandbox_profile, soul_markdown)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (email) DO UPDATE SET
+                 display_name = COALESCE(EXCLUDED.display_name, users.display_name),
+                 authority = EXCLUDED.authority,
+                 authority_rank = EXCLUDED.authority_rank,
+                 status = EXCLUDED.status,
+                 soul_markdown = COALESCE(EXCLUDED.soul_markdown, users.soul_markdown),
+                 updated_at = now()
+             RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
+        )
+        .bind(&email)
+        .bind(display_name)
+        .bind(authority.as_str())
+        .bind(authority.rank())
+        .bind(status.as_str())
+        .bind(&profile)
+        .bind(soul_markdown)
+        .fetch_one(&self.pool)
+        .await?;
+
+        parse_user_row(&row)
+    }
+
+    pub async fn get_user(&self, email: &str) -> Result<Option<UserRow>, DbError> {
+        let email = normalize_email(email);
+        let row = sqlx::query(
+            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences
+             FROM users WHERE email = $1",
+        )
+        .bind(&email)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(parse_user_row).transpose()
+    }
+
+    pub async fn set_user_status(&self, email: &str, status: UserStatus) -> Result<(), DbError> {
+        let email = normalize_email(email);
+        let res = sqlx::query(
+            "UPDATE users SET status = $2, updated_at = now() WHERE email = $1",
+        )
+        .bind(&email)
+        .bind(status.as_str())
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("user {email}")));
+        }
+        Ok(())
+    }
+
+    pub async fn set_user_authority(
+        &self,
+        email: &str,
+        authority: Authority,
+    ) -> Result<(), DbError> {
+        let email = normalize_email(email);
+        let res = sqlx::query(
+            "UPDATE users
+             SET authority = $2, authority_rank = $3, updated_at = now()
+             WHERE email = $1",
+        )
+        .bind(&email)
+        .bind(authority.as_str())
+        .bind(authority.rank())
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("user {email}")));
+        }
+        Ok(())
+    }
+
+    pub async fn get_or_create_conversation(
+        &self,
+        scope: &UserScope,
+        channel: &str,
+        external_key: &str,
+    ) -> Result<ConversationRow, DbError> {
+        let new_id = Uuid::now_v7();
+        let row = sqlx::query(
+            "INSERT INTO conversations (conversation_id, channel, external_key, user_email)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (channel, external_key, user_email)
+             DO UPDATE SET updated_at = now()
+             RETURNING conversation_id, channel, external_key, user_email, prompt_epoch,
+                       frozen_system_hash, frozen_request_shape, frozen_tool_contract_hash,
+                       frozen_memory_snapshot, frozen_skills_index, last_prompt_tokens,
+                       last_usage_epoch, last_usage_at",
+        )
+        .bind(new_id)
+        .bind(channel)
+        .bind(external_key)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(parse_conversation_row(&row))
+    }
+
+    pub async fn get_conversation_scoped(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+    ) -> Result<ConversationRow, DbError> {
+        let row = sqlx::query(
+            "SELECT conversation_id, channel, external_key, user_email, prompt_epoch,
+                    frozen_system_hash, frozen_request_shape, frozen_tool_contract_hash,
+                    frozen_memory_snapshot, frozen_skills_index, last_prompt_tokens,
+                    last_usage_epoch, last_usage_at
+             FROM conversations
+             WHERE conversation_id = $1 AND user_email = $2",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("conversation {conversation_id}")))?;
+
+        Ok(parse_conversation_row(&row))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn freeze_conversation_prefix(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+        expected_epoch: i64,
+        system_hash: &str,
+        request_shape: &Value,
+        tool_contract_hash: &str,
+        memory_snapshot: &str,
+        skills_index: &Value,
+    ) -> Result<(), DbError> {
+        let res = sqlx::query(
+            "UPDATE conversations
+             SET frozen_system_hash = $3,
+                 frozen_request_shape = $4,
+                 frozen_tool_contract_hash = $5,
+                 frozen_memory_snapshot = $6,
+                 frozen_skills_index = $7,
+                 updated_at = now()
+             WHERE conversation_id = $1 AND user_email = $2 AND prompt_epoch = $8",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .bind(system_hash)
+        .bind(request_shape)
+        .bind(tool_contract_hash)
+        .bind(memory_snapshot)
+        .bind(skills_index)
+        .bind(expected_epoch)
+        .execute(&self.pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(DbError::Conflict(format!(
+                "conversation {conversation_id} epoch mismatch ({expected_epoch})"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn bump_prompt_epoch(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+    ) -> Result<i64, DbError> {
+        let new_epoch: i64 = sqlx::query_scalar(
+            "UPDATE conversations
+             SET prompt_epoch = prompt_epoch + 1,
+                 frozen_system_hash = NULL,
+                 frozen_request_shape = NULL,
+                 frozen_tool_contract_hash = NULL,
+                 frozen_memory_snapshot = NULL,
+                 frozen_skills_index = NULL,
+                 updated_at = now()
+             WHERE conversation_id = $1 AND user_email = $2
+             RETURNING prompt_epoch",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(new_epoch)
+    }
+
+    pub async fn update_conversation_usage(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+        prompt_tokens: i64,
+        prompt_epoch: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE conversations
+             SET last_prompt_tokens = $3,
+                 last_usage_epoch = $4,
+                 last_usage_at = now(),
+                 updated_at = now()
+             WHERE conversation_id = $1 AND user_email = $2",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .bind(prompt_tokens)
+        .bind(prompt_epoch)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_active_user_memory(&self, scope: &UserScope) -> Result<Vec<MemoryRow>, DbError> {
+        let rows = sqlx::query(
+            "SELECT memory_id, subject_key, content, trust, status, created_at
+             FROM user_memory
+             WHERE user_email = $1 AND status = 'active'
+             ORDER BY created_at ASC, memory_id ASC",
+        )
+        .bind(scope.email())
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| MemoryRow {
+                memory_id: r.get("memory_id"),
+                subject_key: r.get("subject_key"),
+                content: r.get("content"),
+                trust: r.get("trust"),
+                status: r.get("status"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    /// Loads company skills filtered strictly by numeric `authority_rank` plus private user skills.
+    pub async fn list_skills_index_for_user(
+        &self,
+        scope: &UserScope,
+    ) -> Result<Vec<SkillSummaryRow>, DbError> {
+        let company_rows = sqlx::query(
+            "SELECT DISTINCT ON (slug) slug, description, version
+             FROM company_skills
+             WHERE active = true AND min_authority_rank <= $1
+             ORDER BY slug ASC, version DESC",
+        )
+        .bind(scope.authority().rank())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let user_rows = sqlx::query(
+            "SELECT DISTINCT ON (slug) slug, description, version
+             FROM user_skills
+             WHERE user_email = $1 AND active = true
+             ORDER BY slug ASC, version DESC",
+        )
+        .bind(scope.email())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(company_rows.len() + user_rows.len());
+        for r in company_rows {
+            out.push(SkillSummaryRow {
+                slug: r.get("slug"),
+                description: r.get("description"),
+                version: r.get("version"),
+                scope: "company".to_string(),
+            });
+        }
+        for r in user_rows {
+            out.push(SkillSummaryRow {
+                slug: r.get("slug"),
+                description: r.get("description"),
+                version: r.get("version"),
+                scope: "user".to_string(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn parse_user_row(row: &sqlx::postgres::PgRow) -> Result<UserRow, DbError> {
+    let rank: i16 = row.get("authority_rank");
+    let authority = Authority::from_rank(rank)
+        .map_err(|e| DbError::InvalidData(e.to_string()))?;
+    let status_s: String = row.get("status");
+    let status = UserStatus::parse(&status_s)
+        .ok_or_else(|| DbError::InvalidData(format!("invalid user status {status_s}")))?;
+    Ok(UserRow {
+        email: row.get("email"),
+        display_name: row.get("display_name"),
+        authority,
+        status,
+        sandbox_profile: row.get("sandbox_profile"),
+        soul_markdown: row.get("soul_markdown"),
+        preferences: row.get("preferences"),
+    })
+}
+
+fn parse_conversation_row(row: &sqlx::postgres::PgRow) -> ConversationRow {
+    ConversationRow {
+        conversation_id: row.get("conversation_id"),
+        channel: row.get("channel"),
+        external_key: row.get("external_key"),
+        user_email: row.get("user_email"),
+        prompt_epoch: row.get("prompt_epoch"),
+        frozen_system_hash: row.get("frozen_system_hash"),
+        frozen_request_shape: row.get("frozen_request_shape"),
+        frozen_tool_contract_hash: row.get("frozen_tool_contract_hash"),
+        frozen_memory_snapshot: row.get("frozen_memory_snapshot"),
+        frozen_skills_index: row.get("frozen_skills_index"),
+        last_prompt_tokens: row.get("last_prompt_tokens"),
+        last_usage_epoch: row.get("last_usage_epoch"),
+        last_usage_at: row.get("last_usage_at"),
+    }
+}
