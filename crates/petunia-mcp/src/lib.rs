@@ -139,9 +139,6 @@ struct ConnectedPack {
     http_client: PetuniaHttpMcpClient,
     service: RunningService<RoleClient, ()>,
     catalog_pin_hash: String,
-    /// Normalized raw bearer credential (never logged or included in Debug output)
-    /// exposed solely to the engine's secret redaction pipeline (`SPEC.md` §10.3).
-    raw_bearer_token: Option<String>,
 }
 
 /// Multi-MCP client registry (`SPEC.md` §7.2):
@@ -152,12 +149,18 @@ struct ConnectedPack {
 ///   strips locked server arguments from schemas, and coalesces/caches declared read tools.
 pub type SecretSink = Arc<dyn Fn(String) + Send + Sync>;
 
+#[derive(Default)]
+struct SecretRegistry {
+    known: Vec<String>,
+    sinks: Vec<SecretSink>,
+}
+
 pub struct McpRegistry {
     packs: RwLock<HashMap<String, Arc<ConnectedPack>>>,
     tools_by_external: RwLock<HashMap<String, RegisteredMcpTool>>,
     read_cache: ReadCache,
     base_reqwest: reqwest::Client,
-    secret_sinks: std::sync::Mutex<Vec<SecretSink>>,
+    secret_registry: std::sync::Mutex<SecretRegistry>,
 }
 
 impl McpRegistry {
@@ -167,34 +170,45 @@ impl McpRegistry {
             tools_by_external: RwLock::new(HashMap::new()),
             read_cache: ReadCache::new(),
             base_reqwest,
-            secret_sinks: std::sync::Mutex::new(Vec::new()),
+            secret_registry: std::sync::Mutex::new(SecretRegistry::default()),
         }
     }
 
-    /// Registers a synchronous callback invoked immediately for every currently connected pack
-    /// bearer token AND every future `connect_pack` token so `PetuniaDb` always knows all MCP
-    /// bearer secrets even when packs connect after executor/worker construction.
+    /// Registers a synchronous callback under ONE unified `SecretRegistry` lock (atomically
+    /// inserting the sink AND snapshotting all previously recorded tokens) so concurrent
+    /// `register_secret_sink` and `connect_pack` calls are strictly linearizable with ZERO
+    /// missed tokens!
     pub fn register_secret_sink(&self, sink: SecretSink) {
-        let existing = self.try_snapshot_secret_values();
+        let existing = {
+            let mut reg = self
+                .secret_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.sinks.push(sink.clone());
+            reg.known.clone()
+        };
         for tok in existing {
             sink(tok);
         }
-        if let Ok(mut sinks) = self.secret_sinks.lock() {
-            sinks.push(sink);
-        }
     }
 
-    fn notify_secret_sinks(&self, token: &str) {
-        if token.is_empty() {
+    fn record_and_notify_secret(&self, token: &str) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
             return;
         }
-        let sinks: Vec<SecretSink> = self
-            .secret_sinks
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let sinks = {
+            let mut reg = self
+                .secret_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !reg.known.iter().any(|k| k == trimmed) {
+                reg.known.push(trimmed.to_string());
+            }
+            reg.sinks.clone()
+        };
         for sink in sinks {
-            sink(token.to_string());
+            sink(trimmed.to_string());
         }
     }
 
@@ -224,9 +238,8 @@ impl McpRegistry {
         let auth_token = raw_bearer_token
             .as_deref()
             .and_then(Self::normalize_raw_bearer_token);
-        let stored_bearer_token = auth_token.clone();
-        if let Some(ref tok) = stored_bearer_token {
-            self.notify_secret_sinks(tok);
+        if let Some(ref tok) = auth_token {
+            self.record_and_notify_secret(tok);
         }
 
         let http_client = PetuniaHttpMcpClient::new(self.base_reqwest.clone());
@@ -310,7 +323,6 @@ impl McpRegistry {
                     http_client,
                     service,
                     catalog_pin_hash: pin_hash.clone(),
-                    raw_bearer_token: stored_bearer_token,
                 }),
             );
             map.retain(|_, t| t.pack_id != pack_id);
@@ -326,25 +338,17 @@ impl McpRegistry {
     /// Returns all non-empty configured MCP pack bearer tokens so the engine's redaction
     /// pipeline scrubs raw credential echoes from claims, tool calls, receipts, and transcripts.
     pub async fn secret_values(&self) -> Vec<String> {
-        let packs = self.packs.read().await;
-        packs
-            .values()
-            .filter_map(|p| p.raw_bearer_token.clone())
-            .filter(|t| !t.is_empty())
-            .collect()
+        self.try_snapshot_secret_values()
     }
 
-    /// Best-effort non-blocking snapshot of configured MCP pack bearer tokens for synchronous
-    /// registration on `PetuniaDb` at startup.
+    /// Synchronous snapshot of all configured MCP pack bearer tokens recorded in `SecretRegistry`
+    /// (never contends on `packs.write()`).
     pub fn try_snapshot_secret_values(&self) -> Vec<String> {
-        let Ok(packs) = self.packs.try_read() else {
-            return Vec::new();
-        };
-        packs
-            .values()
-            .filter_map(|p| p.raw_bearer_token.clone())
-            .filter(|t| !t.is_empty())
-            .collect()
+        self.secret_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known
+            .clone()
     }
 
     /// Checks catalog pin drift across all currently connected packs (used by periodic server sweep).
@@ -867,5 +871,43 @@ mod tests {
             Some("tok_789")
         );
         assert_eq!(McpRegistry::normalize_raw_bearer_token("   "), None);
+    }
+
+    #[test]
+    fn secret_sink_and_concurrent_secret_recording_never_drop_tokens() {
+        let reg = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let reg_a = reg.clone();
+        let bar_a = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            bar_a.wait();
+            for i in 0..200 {
+                reg_a.record_and_notify_secret(&format!("tok_{i}"));
+            }
+        });
+
+        let reg_b = reg.clone();
+        let seen_b = seen.clone();
+        let bar_b = barrier.clone();
+        let registrar = std::thread::spawn(move || {
+            bar_b.wait();
+            let s = seen_b.clone();
+            reg_b.register_secret_sink(Arc::new(move |tok| {
+                s.lock().unwrap().insert(tok);
+            }));
+        });
+
+        writer.join().unwrap();
+        registrar.join().unwrap();
+
+        let observed = seen.lock().unwrap();
+        for i in 0..200 {
+            assert!(
+                observed.contains(&format!("tok_{i}")),
+                "missed concurrently registered secret tok_{i}"
+            );
+        }
     }
 }

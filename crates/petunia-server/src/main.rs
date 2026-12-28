@@ -167,13 +167,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Register any configured MCP pack bearer tokens on `PetuniaDb` right at startup
             // (covering split `api` and `worker` roles alike so prompt/session redaction always
             // knows every configured MCP secret).
-            let startup_mcp_secrets: Vec<String> = cfg
+            let mut startup_mcp_secrets: Vec<String> = cfg
                 .mcp_packs
                 .iter()
                 .filter_map(|p| p.bearer_token_env.as_deref())
                 .filter_map(|env_name| std::env::var(env_name).ok())
                 .filter_map(|raw| McpRegistry::normalize_raw_bearer_token(&raw))
                 .collect();
+            if cfg.compat.hermes_runs.enabled
+                && let Ok(root_k) = std::env::var(&cfg.compat.hermes_runs.api_key_env)
+                && !root_k.trim().is_empty()
+            {
+                startup_mcp_secrets.push(root_k);
+            }
             db.register_redaction_secrets(startup_mcp_secrets);
 
             let runs_api = matches!(cfg.server.role, ServerRole::All | ServerRole::Api);

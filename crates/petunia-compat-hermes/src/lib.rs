@@ -182,6 +182,10 @@ impl CompatHermesState {
                 "invalid profile bearer token",
             ));
         }
+        // Register the verified derived profile bearer key on `db` immediately so no caller
+        // echoing their own bare profile credential in `input`, errors, or session messages can
+        // ever persist or return it unredacted (`SPEC.md` §10.3)!
+        self.db.register_redaction_secrets([expected]);
         if user.status != UserStatus::Active {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
@@ -538,6 +542,9 @@ async fn ensure_profile_enroll(
         }
     };
 
+    if let Ok(derived) = derive_profile_api_key(&state.root_api_key, &user.email) {
+        state.db.register_redaction_secrets([derived]);
+    }
     info!(
         profile = %user.sandbox_profile,
         authority = %user.authority.as_str(),

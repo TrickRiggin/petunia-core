@@ -4485,13 +4485,14 @@ async fn test_p3_11_round5_final_reply_409_under_status_bearer_and_all_short_tok
         let bad_text = bad_resp.text().await.unwrap();
         assert!(!bad_text.contains(late_secret), "HTTP 400 leaked secret: {bad_text}");
 
-        // Submit run carrying BOTH `Authorization: Bearer raw7tok` and `late7tk`!
+        // Submit run carrying `Authorization: Bearer raw7tok`, `late7tk`, AND the caller's bare
+        // derived profile bearer key (`key`)! None of them may reach Postgres or HTTP outputs.
         let sub: Value = http
             .post(format!("{base_url}/p/{prof}/v1/runs"))
             .bearer_auth(&key)
             .header("Idempotency-Key", "r5-sec-1")
             .json(&json!({
-                "input": "Check Authorization: Bearer raw7tok and late7tk",
+                "input": format!("Check Authorization: Bearer raw7tok and late7tk and {key}"),
                 "session_id": "sess-r5-sec"
             }))
             .send()
@@ -4530,6 +4531,7 @@ async fn test_p3_11_round5_final_reply_409_under_status_bearer_and_all_short_tok
         let view_str = final_view.to_string();
         assert!(!view_str.contains(late_secret), "GET run leaked late7tk: {view_str}");
         assert!(!view_str.contains(unreg_auth_secret), "GET run leaked raw7tok: {view_str}");
+        assert!(!view_str.contains(&key), "GET run leaked derived profile key: {view_str}");
 
         let msgs_str = http
             .get(format!("{base_url}/p/{prof}/api/sessions/sess-r5-sec/messages"))
@@ -4542,6 +4544,16 @@ async fn test_p3_11_round5_final_reply_409_under_status_bearer_and_all_short_tok
             .unwrap();
         assert!(!msgs_str.contains(late_secret), "messages leaked late7tk: {msgs_str}");
         assert!(!msgs_str.contains(unreg_auth_secret), "messages leaked raw7tok: {msgs_str}");
+        assert!(!msgs_str.contains(&key), "messages leaked derived profile key: {msgs_str}");
+
+        let all_requests: Vec<String> =
+            sqlx::query_scalar("SELECT initial_user_message || ' ' || source_capture::text FROM requests")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        for r in &all_requests {
+            assert!(!r.contains(&key), "requests leaked derived profile key: {r}");
+        }
 
         let all_transcripts: Vec<String> =
             sqlx::query_scalar("SELECT content::text FROM transcripts")
@@ -4551,6 +4563,7 @@ async fn test_p3_11_round5_final_reply_409_under_status_bearer_and_all_short_tok
         for t in &all_transcripts {
             assert!(!t.contains(late_secret), "transcript leaked late7tk: {t}");
             assert!(!t.contains(unreg_auth_secret), "transcript leaked raw7tok: {t}");
+            assert!(!t.contains(&key), "transcript leaked derived profile key: {t}");
         }
         // Legitimate opaque encrypted_content MUST remain intact!
         assert!(
