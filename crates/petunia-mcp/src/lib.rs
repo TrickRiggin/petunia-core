@@ -604,9 +604,11 @@ impl McpRegistry {
             }
         }
 
-        // Per-attempt `trace_id` is ALWAYS unique (1:1 per invocation) so pre-send cancel/timeout
-        // tombstones NEVER collide with or poison retries sharing the stable `idempotency_key`!
+        // Per-attempt `trace_id` is ALWAYS unique (1:1 per invocation) and pinned via RAII
+        // `ActiveTraceGuard` so NEITHER pre-send abort tombstones NOR post-send dispatch evidence
+        // can ever expire before this invocation settles!
         let trace_id = format!("tr_{}", uuid::Uuid::now_v7().simple());
+        let mut active_trace_guard = pack.http_client.register_active_call(&trace_id);
         let idem_key = req
             .idempotency_key
             .clone()
@@ -633,6 +635,7 @@ impl McpRegistry {
                 // Atomically check trace OR plant per-attempt `AbortedBeforeSend` tombstone so a
                 // queued `rmcp` worker task cannot fire an upstream POST after `NotSent`!
                 let trace = pack.http_client.abort_or_take_trace(&trace_id);
+                active_trace_guard.mark_settled();
                 let dispatch_outcome = match trace {
                     None | Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
                         DispatchOutcome::NotSent
@@ -654,6 +657,7 @@ impl McpRegistry {
                 match timed {
                     Ok(Ok(res)) => {
                         let _ = pack.http_client.take_trace(&trace_id);
+                        active_trace_guard.mark_settled();
                         let (is_error, output) = normalize_call_tool_result(res);
                         McpCallOutcome {
                             pack_id: tool.pack_id.clone(),
@@ -668,6 +672,7 @@ impl McpRegistry {
                     }
                     Ok(Err(service_err)) => {
                         let trace = pack.http_client.take_trace(&trace_id);
+                        active_trace_guard.mark_settled();
                         let err_str = service_err.to_string();
                         let (dispatch_outcome, http_status) = match &service_err {
                             // ONLY a real JSON-RPC `McpError` returned by the server proves the
@@ -711,6 +716,7 @@ impl McpRegistry {
                     Err(_) => {
                         // Atomically plant per-attempt `AbortedBeforeSend` tombstone if worker has not entered send!
                         let trace = pack.http_client.abort_or_take_trace(&trace_id);
+                        active_trace_guard.mark_settled();
                         let dispatch_outcome = match trace {
                             None | Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
                                 DispatchOutcome::NotSent

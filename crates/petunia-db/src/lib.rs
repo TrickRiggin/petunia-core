@@ -126,9 +126,21 @@ impl PetuniaDb {
     }
 
     /// Returns the scoped locked argument keys for a specific external tool name.
-    /// Matches exact external name first, then longest matching `<pack_id>_` prefix; returns
-    /// empty for unknown/unregistered tools so one pack's keys NEVER strip another pack's arguments.
+    /// Built-in harness tools NEVER inherit MCP pack prefixes. For MCP tools, matches exact
+    /// external name first, then longest matching `<pack_id>_` prefix; returns empty for unknown
+    /// tools so one pack's keys NEVER strip another pack's or built-in tool's arguments.
     pub fn locked_argument_keys_for_tool(&self, external_tool_name: &str) -> Vec<String> {
+        if matches!(
+            external_tool_name,
+            "shell_exec"
+                | "file_read"
+                | "file_list"
+                | "file_write"
+                | "read_skill"
+                | "delegate_read"
+        ) {
+            return Vec::new();
+        }
         let Ok(reg) = self.locked_argument_keys.read() else {
             return Vec::new();
         };

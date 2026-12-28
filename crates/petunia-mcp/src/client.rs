@@ -9,7 +9,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use sse_stream::{Error as SseError, Sse};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,31 +62,80 @@ impl TraceEntry {
     }
 }
 
+#[derive(Default)]
+struct TraceBook {
+    traces: HashMap<String, (Instant, TraceEntry)>,
+    /// Trace IDs owned by currently live `McpRegistry::call_tool` invocations.
+    /// While a `trace_id` is in `active_callers`, NONE of its trace evidence (even `Responded`
+    /// or `HttpStatus`) may EVER be evicted by TTL before the caller settles!
+    active_callers: HashSet<String>,
+}
+
+/// RAII guard pinning a `trace_id` in `TraceBook::active_callers` until `McpRegistry::call_tool`
+/// finishes settling (and planting `AbortedPendingWorker` automatically if dropped while un-settled!).
+pub struct ActiveTraceGuard {
+    book: Arc<Mutex<TraceBook>>,
+    trace_id: String,
+    settled: bool,
+}
+
+impl ActiveTraceGuard {
+    pub fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for ActiveTraceGuard {
+    fn drop(&mut self) {
+        let mut book = self.book.lock().unwrap();
+        book.active_callers.remove(&self.trace_id);
+        if !self.settled && !book.traces.contains_key(&self.trace_id) {
+            // Outer future was cancelled/dropped without explicitly calling `abort_or_take_trace`:
+            // plant `AbortedPendingWorker` so `rmcp`'s worker still aborts locally before wire!
+            book.traces.insert(
+                self.trace_id.clone(),
+                (Instant::now(), TraceEntry::AbortedPendingWorker),
+            );
+        }
+        PetuniaHttpMcpClient::prune_expired_terminal(&mut book);
+    }
+}
+
 /// Thin `StreamableHttpClient` wrapper around `reqwest::Client` (`SPEC.md` §7.2):
 /// 1. Extracts per-call `Idempotency-Key` from `_meta`, strips it from the JSON-RPC body,
 ///    and attaches it as an HTTP `Idempotency-Key` header.
 /// 2. Records exact pre-connect (`NotSent`) vs. HTTP status vs. post-send ambiguity
-///    (`SentNoResponse`) per unique `trace_id`, plus an un-evictable `AbortedPendingWorker`
-///    tombstone preventing queued `rmcp` background sends after caller cancel/timeout regardless
-///    of pack timeout duration or queue depth.
+///    (`SentNoResponse`) per unique `trace_id`, pinned via `ActiveTraceGuard` so dispatch evidence
+///    and unconsumed `AbortedPendingWorker` tombstones are NEVER evicted before the caller settles!
 #[derive(Clone)]
 pub struct PetuniaHttpMcpClient {
     inner: reqwest::Client,
-    traces: Arc<Mutex<HashMap<String, (Instant, TraceEntry)>>>,
+    book: Arc<Mutex<TraceBook>>,
 }
 
 impl PetuniaHttpMcpClient {
     pub fn new(inner: reqwest::Client) -> Self {
         Self {
             inner,
-            traces: Arc::new(Mutex::new(HashMap::new())),
+            book: Arc::new(Mutex::new(TraceBook::default())),
+        }
+    }
+
+    /// Pins `trace_id` as an active live caller so NO trace entry (including `Responded` or
+    /// `HttpStatus` on a mismatched JSON-RPC response) can expire before the caller settles!
+    pub fn register_active_call(&self, trace_id: &str) -> ActiveTraceGuard {
+        let mut book = self.book.lock().unwrap();
+        book.active_callers.insert(trace_id.to_string());
+        ActiveTraceGuard {
+            book: self.book.clone(),
+            trace_id: trace_id.to_string(),
+            settled: false,
         }
     }
 
     pub fn take_trace(&self, trace_id: &str) -> Option<HttpBoundaryTrace> {
-        self.traces
-            .lock()
-            .unwrap()
+        let mut book = self.book.lock().unwrap();
+        book.traces
             .remove(trace_id)
             .map(|(_, t)| t.to_boundary_trace())
     }
@@ -97,12 +146,12 @@ impl PetuniaHttpMcpClient {
     /// worker dequeues and discards the request (or the pack transport is dropped).
     /// Keyed strictly by unique per-attempt `trace_id` (NEVER the reusable `Idempotency-Key`).
     pub fn abort_or_take_trace(&self, trace_id: &str) -> Option<HttpBoundaryTrace> {
-        let mut map = self.traces.lock().unwrap();
-        Self::prune_expired_terminal(&mut map);
-        if let Some((_, existing)) = map.remove(trace_id) {
+        let mut book = self.book.lock().unwrap();
+        Self::prune_expired_terminal(&mut book);
+        if let Some((_, existing)) = book.traces.remove(trace_id) {
             Some(existing.to_boundary_trace())
         } else {
-            map.insert(
+            book.traces.insert(
                 trace_id.to_string(),
                 (Instant::now(), TraceEntry::AbortedPendingWorker),
             );
@@ -115,41 +164,48 @@ impl PetuniaHttpMcpClient {
     /// which case transitions it to `AbortedConsumed`—now eligible for TTL cleanup—and returns
     /// `false` so the worker aborts locally BEFORE touching the wire).
     fn begin_send_or_abort(&self, trace_id: &str) -> bool {
-        let mut map = self.traces.lock().unwrap();
-        Self::prune_expired_terminal(&mut map);
+        let mut book = self.book.lock().unwrap();
+        Self::prune_expired_terminal(&mut book);
         if matches!(
-            map.get(trace_id),
+            book.traces.get(trace_id),
             Some((_, TraceEntry::AbortedPendingWorker | TraceEntry::AbortedConsumed))
         ) {
-            map.insert(
+            book.traces.insert(
                 trace_id.to_string(),
                 (Instant::now(), TraceEntry::AbortedConsumed),
             );
             return false;
         }
-        map.insert(trace_id.to_string(), (Instant::now(), TraceEntry::InFlight));
+        book.traces
+            .insert(trace_id.to_string(), (Instant::now(), TraceEntry::InFlight));
         true
     }
 
     fn set_trace(&self, trace_id: &str, trace: HttpBoundaryTrace) {
-        let mut map = self.traces.lock().unwrap();
-        Self::prune_expired_terminal(&mut map);
+        let mut book = self.book.lock().unwrap();
+        Self::prune_expired_terminal(&mut book);
         let entry = match trace {
             HttpBoundaryTrace::InFlight => TraceEntry::InFlight,
             HttpBoundaryTrace::AbortedBeforeSend => TraceEntry::AbortedConsumed,
             other => TraceEntry::Terminal(other),
         };
-        map.insert(trace_id.to_string(), (Instant::now(), entry));
+        book.traces
+            .insert(trace_id.to_string(), (Instant::now(), entry));
     }
 
-    fn prune_expired_terminal(map: &mut HashMap<String, (Instant, TraceEntry)>) {
-        if map.len() <= 64 {
+    fn prune_expired_terminal(book: &mut TraceBook) {
+        if book.traces.len() <= 64 {
             return;
         }
         let now = Instant::now();
-        // NEVER evict active `InFlight` OR unconsumed `AbortedPendingWorker` entries!
-        map.retain(|_, (ts, tr)| {
-            matches!(tr, TraceEntry::InFlight | TraceEntry::AbortedPendingWorker)
+        let active = &book.active_callers;
+        // NEVER evict:
+        // - ANY trace belonging to an active live caller (until the caller settles!),
+        // - ANY active `InFlight` request, OR
+        // - ANY unconsumed `AbortedPendingWorker` tombstone!
+        book.traces.retain(|k, (ts, tr)| {
+            active.contains(k)
+                || matches!(tr, TraceEntry::InFlight | TraceEntry::AbortedPendingWorker)
                 || now.saturating_duration_since(*ts) < TERMINAL_TRACE_TTL
         });
     }
@@ -457,14 +513,14 @@ mod tests {
             assert_eq!(client.abort_or_take_trace(&format!("aged_{i}")), None);
         }
         {
-            let mut map = client.traces.lock().unwrap();
+            let mut book = client.book.lock().unwrap();
             let old = Instant::now() - Duration::from_secs(3600);
-            for (ts, _) in map.values_mut() {
+            for (ts, _) in book.traces.values_mut() {
                 *ts = old;
             }
-            PetuniaHttpMcpClient::prune_expired_terminal(&mut map);
+            PetuniaHttpMcpClient::prune_expired_terminal(&mut book);
             assert_eq!(
-                map.len(),
+                book.traces.len(),
                 1024,
                 "AbortedPendingWorker tombstones MUST NEVER be evicted by TTL"
             );
@@ -477,17 +533,47 @@ mod tests {
         }
         // Once consumed by the worker, aged `AbortedConsumed` entries ARE pruned cleanly!
         {
-            let mut map = client.traces.lock().unwrap();
+            let mut book = client.book.lock().unwrap();
             let old = Instant::now() - Duration::from_secs(3600);
-            for (ts, _) in map.values_mut() {
+            for (ts, _) in book.traces.values_mut() {
                 *ts = old;
             }
-            PetuniaHttpMcpClient::prune_expired_terminal(&mut map);
+            PetuniaHttpMcpClient::prune_expired_terminal(&mut book);
             assert_eq!(
-                map.len(),
+                book.traces.len(),
                 0,
                 "consumed AbortedConsumed tombstones must be reclaimed after TTL"
             );
         }
+
+        // Active caller whose POST already received `Responded` (e.g., mismatched JSON-RPC ID
+        // leaving caller waiting past 600s) MUST NEVER have its dispatch evidence evicted before
+        // the caller settles!
+        let mut live_guard = client.register_active_call("tr_live_mismatched");
+        assert!(client.begin_send_or_abort("tr_live_mismatched"));
+        client.set_trace("tr_live_mismatched", HttpBoundaryTrace::Responded);
+        for i in 0..70usize {
+            client.set_trace(&format!("pad_{i}"), HttpBoundaryTrace::Responded);
+        }
+        {
+            let mut book = client.book.lock().unwrap();
+            let old = Instant::now() - Duration::from_secs(3600);
+            for (ts, _) in book.traces.values_mut() {
+                *ts = old;
+            }
+            PetuniaHttpMcpClient::prune_expired_terminal(&mut book);
+            assert!(
+                book.traces.contains_key("tr_live_mismatched"),
+                "dispatch evidence for an active live caller MUST NEVER expire before caller settles"
+            );
+        }
+        // When the waiting caller finally cancels, it MUST observe `Responded` (-> SentNoResponse),
+        // NEVER `None` (-> NotSent)!
+        assert_eq!(
+            client.abort_or_take_trace("tr_live_mismatched"),
+            Some(HttpBoundaryTrace::Responded)
+        );
+        live_guard.mark_settled();
+        drop(live_guard);
     }
 }

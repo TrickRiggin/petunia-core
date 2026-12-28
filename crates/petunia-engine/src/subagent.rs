@@ -1029,7 +1029,11 @@ async fn run_single_subagent(
         let completed_or_billed = call_status == CallOutcomeStatus::Completed
             || call_toks > 0
             || collected.usage.output_tokens.unwrap_or(0) > 0
-            || collected.usage.uncached_input_tokens.unwrap_or(0) > 0;
+            || collected.usage.uncached_input_tokens.unwrap_or(0) > 0
+            || collected.usage.cache_read_tokens.unwrap_or(0) > 0
+            || collected.usage.cache_write_tokens.unwrap_or(0) > 0
+            || collected.usage.reasoning_tokens.unwrap_or(0) > 0
+            || collected.usage.tool_use_prompt_tokens.unwrap_or(0) > 0;
         reservation.settle(call_toks, cost_usd, completed_or_billed);
         if let Some(c) = cost_usd {
             local_cost += c;

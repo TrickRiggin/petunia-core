@@ -3876,4 +3876,153 @@ async fn test_p2_7_round5_signoff_regressions() {
     );
     assert_eq!(orph_args["value"], "keep_me");
     assert_eq!(orph_sha, petunia_types::canonical_json_sha256(&beta_args));
+
+    // 5. Round 6 closures:
+    // 5a. Lowered daily limit persists even while lane is `suspended` (before breaker early return)!
+    sqlx::query(
+        "INSERT INTO credential_lane_guards (guard_key, breaker_state, suspended_reason, budget_day, consumed_units, reserved_units, daily_limit_units)
+         VALUES ('shared:lane_r6', 'suspended', '409 threshold', CURRENT_DATE, 1, 0, 3)
+         ON CONFLICT (guard_key) DO UPDATE SET breaker_state = 'suspended', consumed_units = 1, daily_limit_units = 3",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let susp_write = db
+        .prepare_write_claim_fenced(
+            &_lease_b2,
+            petunia_db::PrepareWriteClaimInput {
+                effect_key: "op:shared::w:1",
+                canonical_tool_id: "shared::w",
+                arguments_sha256: "sha1",
+                effect_class: EffectClass::Write,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: Some("shared:lane_r6"),
+                daily_limit_units: Some(1),
+                mutation_units: 1,
+                confirmation_ttl_seconds: 900,
+                confirmed_tokens: &HashSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(susp_write, petunia_db::WriteClaimDecision::GuardSuspended { .. }));
+    assert_eq!(
+        db.get_credential_lane_guard("shared:lane_r6")
+            .await
+            .unwrap()
+            .unwrap()
+            .daily_limit_units,
+        Some(1),
+        "lowered daily_limit_units=1 MUST persist even when denied by suspended breaker!"
+    );
+
+    // 5b. Pack named `file` locking `path` MUST NOT strip built-in `file_read` arguments!
+    db.register_pack_locked_argument_keys("file", vec!["path".to_string()]);
+    assert!(
+        db.locked_argument_keys_for_tool("file_read").is_empty(),
+        "built-in `file_read` must NEVER inherit locked keys from an MCP pack named `file`"
+    );
+    assert_eq!(
+        db.locked_argument_keys_for_tool("file_upload"),
+        vec!["path".to_string()]
+    );
+
+    // 5c. Failed unpriced subagent response carrying ONLY `cache_read_tokens = 4096` MUST block
+    //     the next in-memory sibling under an active USD cap (`subagent_cost_accounting_unavailable`)!
+    let cache_only_fail_sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type": "response.created", "response": {"id": "r_cf", "model": "gpt-6.2-sol-unpriced-cache"}}),
+        json!({
+            "type": "response.failed",
+            "response": {
+                "id": "r_cf",
+                "model": "gpt-6.2-sol-unpriced-cache",
+                "status": "failed",
+                "error": {"message": "upstream abort"},
+                "usage": {
+                    "input_tokens": 4096,
+                    "input_tokens_details": {"cached_tokens": 4096},
+                    "output_tokens": 0,
+                    "total_tokens": 0
+                }
+            }
+        })
+    );
+    let (oai_cf_url, captured_cf_reqs) = spawn_scripted_openai(vec![
+        cache_only_fail_sse,
+        sse_openai_text("r_cf2", "should never be called", 10),
+    ])
+    .await;
+    let mut prov_cf = ProviderRegistry::new();
+    prov_cf.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_cf_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let mut cf_cfg = base_p2_config();
+    cf_cfg.subagents.max_concurrency = 1;
+    cf_cfg.subagents.max_run_subagent_cost_usd = Some(rust_decimal::Decimal::new(5, 1)); // $0.50
+    let cf_cfg = Arc::new(cf_cfg);
+    let cf_runner = SubagentRunner::new(db.clone(), cf_cfg.clone(), Arc::new(prov_cf));
+    let cf_ctx = ToolExecutionContext {
+        run_id: _lease_b2.run_id,
+        request_id: _lease_b2.request_id.clone(),
+        conversation_id: _lease_b2.conversation_id,
+        user_email: _lease_b2.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: _lease_b2.lease_owner.clone(),
+        lease_epoch: _lease_b2.lease_epoch,
+        lease: Some(_lease_b2.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::new(),
+        reserved_effect_claim_id: None,
+    };
+    let cf_tools = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cf_cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap())),
+        None,
+    ));
+    let cf_out = cf_runner
+        .run_fanout(
+            &cf_ctx,
+            &_lease_b2,
+            cf_tools,
+            petunia_engine::DelegateReadInput {
+                tasks: vec![
+                    petunia_engine::DelegateReadTaskInput {
+                        label: "sib1".into(),
+                        prompt: "first".into(),
+                        max_turns: Some(1),
+                    },
+                    petunia_engine::DelegateReadTaskInput {
+                        label: "sib2".into(),
+                        prompt: "second".into(),
+                        max_turns: Some(1),
+                    },
+                ],
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        captured_cf_reqs.lock().unwrap().len(),
+        1,
+        "failed unpriced cache-only response MUST block 2nd in-memory sibling from hitting provider"
+    );
+    let cf_errs: Vec<&str> = cf_out["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["error"].as_str())
+        .collect();
+    assert!(
+        cf_errs.contains(&"subagent_cost_accounting_unavailable"),
+        "2nd sibling must fail closed with subagent_cost_accounting_unavailable (got {cf_errs:?})"
+    );
 }
