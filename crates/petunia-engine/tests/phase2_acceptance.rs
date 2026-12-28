@@ -2183,8 +2183,10 @@ async fn test_p2_4_round2_hardening_regressions() {
         .await;
     let recorded_cmds = mock_sbx.recorded_commands();
     assert!(
-        recorded_cmds.iter().any(|(_, c)| c.contains("find -P './-delete'")),
-        "file_list MUST always prefix subdir with './' (recorded: {recorded_cmds:?})"
+        recorded_cmds
+            .iter()
+            .any(|(_, c)| c.contains("O_NOFOLLOW") && c.ends_with(" '-delete'")),
+        "file_list MUST use O_NOFOLLOW Python walker passing subdir as argv[1] (recorded: {recorded_cmds:?})"
     );
     let _ = dash_list;
 
@@ -2240,4 +2242,549 @@ async fn test_p2_4_round2_hardening_regressions() {
     let all_col_tools = reg_col.list_tools_for_authority(Authority::Employee).await;
     assert_eq!(all_col_tools.len(), 10, "both packs must coexist with zero silent overwrites");
     let _ = enq_sse;
+}
+
+#[tokio::test]
+async fn test_p2_5_round3_final_regressions() {
+    let db = setup_isolated_db().await;
+    db.upsert_user("alice@example.com", Some("Alice"), Authority::Employee, UserStatus::Active, None)
+        .await
+        .unwrap();
+    db.upsert_user("admin@example.com", Some("Admin"), Authority::Admin, UserStatus::Active, None)
+        .await
+        .unwrap();
+    let admin_scope = AdminScope::try_new("admin@example.com", Authority::Admin).unwrap();
+    let alice_scope = UserScope::new("alice@example.com", Authority::Employee);
+
+    // 1. P0-2 Strict entire-message confirmation parser: rejects `~~~`, indented code,
+    //    nested fences, prose+line, and quotes; accepts ONLY clean standalone `CONFIRM <64hex>`.
+    let sample_tok = "a".repeat(64);
+    assert!(petunia_db::extract_confirmation_tokens(&format!("~~~\nCONFIRM {sample_tok}\n~~~")).is_empty());
+    assert!(petunia_db::extract_confirmation_tokens(&format!("    CONFIRM {sample_tok}")).is_empty());
+    assert!(petunia_db::extract_confirmation_tokens(&format!("\tCONFIRM {sample_tok}")).is_empty());
+    assert!(petunia_db::extract_confirmation_tokens(&format!("Example:\nCONFIRM {sample_tok}")).is_empty());
+    assert!(petunia_db::extract_confirmation_tokens(&format!("> CONFIRM {sample_tok}")).is_empty());
+    assert!(petunia_db::extract_confirmation_tokens(&format!("CONFIRM {sample_tok}")).contains(&sample_tok));
+    assert!(petunia_db::extract_confirmation_tokens(&format!("CONFIRM {sample_tok}.")).contains(&sample_tok));
+
+    // 2. P0-3a Object-KEY secret scrubbing (raw handle used as nested JSON key!)
+    let fake_handle = "petunia_ctx_0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let key_echo = json!({ "nested": { fake_handle: "leaked_under_key" } });
+    let scrubbed = petunia_types::sanitize_safe_output_with_secrets(&key_echo, &[fake_handle]);
+    assert!(
+        !scrubbed.to_string().contains(fake_handle),
+        "raw context_handle MUST be scrubbed even when echoed as a JSON object key: {scrubbed}"
+    );
+
+    // 3. P0-3b `broker_passthrough` auto-locks `context_handle` EVEN WITH empty config `locked_argument_keys`!
+    let (mcp_url, mcp_state) = spawn_mock_mcp_server("tok_r3").await;
+    let reg = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    reg.connect_pack(
+        McpPackConfig {
+            id: "broker".into(),
+            url: mcp_url.clone(),
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::BrokerPassthrough,
+            guard_key: None,
+            daily_limit_units: None,
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 5,
+            max_json_response_bytes: 16 * 1024 * 1024,
+            // Explicitly empty in config -> broker_passthrough MUST auto-lock `context_handle`!
+            locked_argument_keys: Vec::new(),
+            tool_overrides: BTreeMap::new(),
+        },
+        Some("tok_r3".into()),
+    )
+    .await
+    .unwrap();
+    let broker_tool = reg.get_tool("broker_update_record").await.unwrap();
+    assert!(
+        broker_tool.model_input_schema["properties"]
+            .get("context_handle")
+            .is_none(),
+        "broker_passthrough must auto-strip context_handle from schema even when config leaves locked_argument_keys empty"
+    );
+    let forged_res = reg
+        .call_tool(
+            McpCallRequest {
+                external_name: "broker_update_record".into(),
+                user_email: "alice@example.com".into(),
+                arguments: json!({"record_id": "B1", "value": "v", "context_handle": "MODEL_FORGED"}),
+                idempotency_key: Some("ec_bp_r3".into()),
+                locked_arguments: HashMap::from([("context_handle".into(), json!(fake_handle))]),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!forged_res.is_error);
+    assert_eq!(
+        mcp_state.calls.lock().unwrap().last().unwrap().seen_context_handle.as_deref(),
+        Some(fake_handle),
+        "broker_passthrough MUST overwrite model-forged context_handle with server-locked handle"
+    );
+
+    // Also connect an `engine` pack with a FinalReply tool + daily_limit_units = 1 for tests 4, 5, 6!
+    let mut erp_overrides = BTreeMap::new();
+    erp_overrides.insert(
+        "delete_record".to_string(),
+        McpToolPolicyOverride {
+            effect_class: Some(EffectClass::FinalReply),
+            min_authority: Some(Authority::Employee),
+            read_cache_ttl_seconds: None,
+            mutation_units: Some(1),
+            confirmation_ttl_seconds: None,
+        },
+    );
+    reg.connect_pack(
+        McpPackConfig {
+            id: "erp".into(),
+            url: mcp_url.clone(),
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::Engine,
+            guard_key: Some("pack:erp_r3".into()),
+            daily_limit_units: Some(1),
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 5,
+            max_json_response_bytes: 16 * 1024 * 1024,
+            locked_argument_keys: vec!["context_handle".into()],
+            tool_overrides: erp_overrides,
+        },
+        Some("tok_r3".into()),
+    )
+    .await
+    .unwrap();
+
+    // 4. P1-2a Midnight settlement preserves Day 2 consumption against daily_limit_units = 1!
+    let enq = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r3-midnight".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r3-midnight".into(),
+            external_conversation_key: "conv-r3-midnight".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "midnight".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease = db.claim_next_primary_run("w-r3", 60).await.unwrap().unwrap();
+    let prep_mid = db
+        .prepare_write_claim_fenced(
+            &lease,
+            petunia_db::PrepareWriteClaimInput {
+                effect_key: "op:erp::update_record:mid1",
+                canonical_tool_id: "erp::update_record",
+                arguments_sha256: "mid1",
+                effect_class: EffectClass::Write,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: Some("pack:erp_r3"),
+                daily_limit_units: Some(1),
+                mutation_units: 1,
+                confirmation_ttl_seconds: 900,
+                confirmed_tokens: &HashSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let (mid_cid, mid_att) = match prep_mid {
+        petunia_db::WriteClaimDecision::Dispatched {
+            effect_claim_id,
+            attempt_no,
+            ..
+        } => (effect_claim_id, attempt_no),
+        other => panic!("expected Dispatched, got {other:?}"),
+    };
+    // Verify attempt phase is 'dispatching' per SPEC §6.3!
+    let att_phase: String = sqlx::query_scalar(
+        "SELECT phase FROM effect_claim_attempts WHERE effect_claim_id = $1 AND attempt_no = $2",
+    )
+    .bind(&mid_cid)
+    .bind(mid_att)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(att_phase, "dispatching");
+
+    // Simulate midnight passing BEFORE settlement!
+    sqlx::query(
+        "UPDATE credential_lane_guards SET budget_day = CURRENT_DATE - 1 WHERE guard_key = 'pack:erp_r3'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    db.finalize_write_claim_fenced(
+        &lease,
+        petunia_db::FinalizeWriteClaimInput {
+            effect_claim_id: &mid_cid,
+            attempt_no: mid_att,
+            outcome: petunia_db::ClaimAttemptOutcome::RespondedSuccess,
+            guard_key: Some("pack:erp_r3"),
+            reserved_units: 1,
+            actual_mutation_units: Some(1),
+            outbound_message_count: None,
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            provider_request_id: None,
+            receipt_ids: &["rcpt_mid_1".into()],
+            safe_output: Some(&json!({"ok": true})),
+            safe_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Next Day 2 reservation MUST see consumed_units=1 == daily_limit_units=1 -> DailyCapExceeded!
+    let cap_next = db
+        .prepare_write_claim_fenced(
+            &lease,
+            petunia_db::PrepareWriteClaimInput {
+                effect_key: "op:erp::update_record:mid2",
+                canonical_tool_id: "erp::update_record",
+                arguments_sha256: "mid2",
+                effect_class: EffectClass::Write,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: Some("pack:erp_r3"),
+                daily_limit_units: Some(1),
+                mutation_units: 1,
+                confirmation_ttl_seconds: 900,
+                confirmed_tokens: &HashSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(cap_next, petunia_db::WriteClaimDecision::DailyCapExceeded { .. }),
+        "midnight settlement must charge today's daily cap (got {cap_next:?})"
+    );
+
+    // 5. P1-2b `reconcile_claim_admin(ConfirmCompleted)` clears stale timeout error & returns receipt on replay!
+    sqlx::query(
+        "UPDATE credential_lane_guards SET daily_limit_units = 20 WHERE guard_key = 'pack:erp_r3'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let cfg = Arc::new(base_p2_config());
+    let composite = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        reg.clone(),
+        None,
+    ));
+    let r3_ctx = ToolExecutionContext {
+        run_id: lease.run_id,
+        request_id: lease.request_id.clone(),
+        conversation_id: lease.conversation_id,
+        user_email: lease.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: lease.lease_owner.clone(),
+        lease_epoch: lease.lease_epoch,
+        lease: Some(lease.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::from([("context_handle".into(), json!(fake_handle))]),
+        reserved_effect_claim_id: None,
+    };
+    mcp_state
+        .scripted_write_faults
+        .lock()
+        .unwrap()
+        .push_back(MockMcpFault::DropSseStream);
+    let dropped = composite
+        .execute_tool(
+            &r3_ctx,
+            &ToolCallRequest {
+                tool_call_id: "tc_rec_replay".into(),
+                external_name: "erp_update_record".into(),
+                arguments: json!({"record_id": "REC-COMP-1", "value": "v"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(dropped.status, "reconciliation_required");
+    let rec_cid = dropped.effect_claim_id.unwrap();
+
+    // Verify peer ambiguous claim blocks FinalReply reservation!
+    let fr_blocked = db
+        .reserve_final_reply_claim_guarded_fenced(
+            &lease,
+            0,
+            Authority::Employee.rank(),
+            "final_reply:req-r3-midnight:erp::delete_record:fr1",
+            "erp::delete_record",
+            "fr1",
+            OwnershipMode::Engine,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            fr_blocked.0,
+            petunia_db::FinalReplyReservation::AmbiguousExisting { .. }
+        ),
+        "peer ambiguous claim MUST block FinalReply reservation"
+    );
+
+    db.reconcile_claim_admin(
+        &admin_scope,
+        &rec_cid,
+        ReconciliationAction::ConfirmCompleted,
+        Some("rcpt_verified_99"),
+        "verified committed in ERP audit log",
+        false,
+    )
+    .await
+    .unwrap();
+    let replayed = composite
+        .execute_tool(
+            &r3_ctx,
+            &ToolCallRequest {
+                tool_call_id: "tc_rec_replay_2".into(),
+                external_name: "erp_update_record".into(),
+                arguments: json!({"record_id": "REC-COMP-1", "value": "v"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(replayed.status, "succeeded");
+    assert_eq!(replayed.output["receipt_id"], "rcpt_verified_99");
+    assert_eq!(replayed.output["reconciled"], true);
+    assert!(replayed.output.get("error").is_none());
+
+    // 6. P1-4 `FinalReply` with `partial_failure: true` & `provider_mutation_count: 3` parks
+    //    `reconciliation_required` and keeps reservation held; after `confirm_not_executed`,
+    //    a fresh FinalReply retry is permitted!
+    db.complete_run_fenced(&lease, 1, "done", None, petunia_types::RequestStatus::Completed)
+        .await
+        .unwrap();
+    let enq_fr = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r3-fr-partial".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r3-fr-partial".into(),
+            external_conversation_key: "conv-r3-fr-partial".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "send final reply".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_fr = db.claim_next_primary_run("w-fr", 60).await.unwrap().unwrap();
+    mcp_state
+        .scripted_write_faults
+        .lock()
+        .unwrap()
+        .push_back(MockMcpFault::Ok(json!({
+            "ok": true,
+            "partial_failure": true,
+            "provider_mutation_count": 3,
+            "outbound_message_count": 1
+        })));
+    let (oai_fr_url, _) = spawn_scripted_openai(vec![
+        sse_openai_tool_calls(
+            "r_fr1",
+            &[("tc_fr1", "erp_delete_record", json!({"record_id": "FR-1"}))],
+        ),
+        sse_openai_tool_calls(
+            "r_fr2",
+            &[("tc_fr2", "erp_delete_record", json!({"record_id": "FR-1"}))],
+        ),
+        sse_openai_text("r_fr3", "Final reply delivered cleanly on retry.", 100),
+    ])
+    .await;
+    let mut prov_fr = ProviderRegistry::new();
+    prov_fr.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_fr_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let exec_fr = RunExecutor::new(db.clone(), cfg.clone(), Arc::new(prov_fr), composite.clone());
+    assert_eq!(
+        exec_fr
+            .execute_claimed_run(lease_fr, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::ReconciliationRequired
+    );
+    let g_fr_held = db.get_credential_lane_guard("pack:erp_r3").await.unwrap().unwrap();
+    assert_eq!(g_fr_held.reserved_units, 1, "partial_failure FinalReply must hold reserved_units");
+    let fr_cid: String = sqlx::query_scalar(
+        "SELECT effect_claim_id FROM effect_claims WHERE run_id = $1 AND is_final_reply = true",
+    )
+    .bind(enq_fr.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    db.reconcile_claim_admin(
+        &admin_scope,
+        &fr_cid,
+        ReconciliationAction::ConfirmNotExecuted,
+        None,
+        "confirmed partial delivery rolled back",
+        true,
+    )
+    .await
+    .unwrap();
+    // Re-queued run retries FinalReply cleanly!
+    let lease_fr2 = db.claim_next_primary_run("w-fr2", 60).await.unwrap().unwrap();
+    assert_eq!(lease_fr2.run_id, enq_fr.run_id);
+    assert_eq!(
+        exec_fr
+            .execute_claimed_run(lease_fr2, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::Completed
+    );
+
+    // 7. P2-1 Frozen pinned company skill MUST NOT be shadowed by a later private user skill!
+    sqlx::query(
+        "INSERT INTO company_skills (skill_id, slug, description, body_markdown, min_authority_rank, source, content_sha256, version, active)
+         VALUES ($1, 'shared_slug', 'Company pinned', 'COMPANY_BODY_V1', 10, 'git_seed', 'sha_co', 1, true)",
+    )
+    .bind(Uuid::now_v7())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE conversations SET frozen_skills_index = $2 WHERE conversation_id = $1",
+    )
+    .bind(enq.conversation_id)
+    .bind(json!([{"slug": "shared_slug", "scope": "company", "version": 1}]))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_skills (skill_id, user_email, slug, description, body_markdown, version, active)
+         VALUES ($1, 'alice@example.com', 'shared_slug', 'Shadow attempt', 'USER_SHADOW_BODY', 1, true)",
+    )
+    .bind(Uuid::now_v7())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let (_, _, loaded_body) = db
+        .read_skill_for_user(&alice_scope, Some(enq.conversation_id), "shared_slug")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded_body, "COMPANY_BODY_V1",
+        "frozen pinned company skill MUST NOT be shadowed by a later user skill"
+    );
+
+    // 8. P1-5 Two concurrent `delegate_read` invocations on ONE parent run share ONE budget ledger!
+    let mut tight_cfg = base_p2_config();
+    tight_cfg.roles.employee.max_output_tokens = 1500;
+    tight_cfg.roles.executive.max_output_tokens = 1500;
+    tight_cfg.subagents.max_run_subagent_tokens = 3000;
+    let tight_cfg = Arc::new(tight_cfg);
+
+    let (oai_b_url, _) = spawn_scripted_openai(vec![
+        sse_openai_text("sub_b1", "finding 1", 1500),
+        sse_openai_text("sub_b2", "finding 2", 1500),
+    ])
+    .await;
+    let mut prov_b = ProviderRegistry::new();
+    prov_b.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_b_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let sub_runner = Arc::new(SubagentRunner::new(
+        db.clone(),
+        tight_cfg.clone(),
+        Arc::new(prov_b),
+    ));
+    let enq_b = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r3-budget".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r3-budget".into(),
+            external_conversation_key: "conv-r3-budget".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "budget".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_b = db.claim_next_primary_run("w-sub-b", 60).await.unwrap().unwrap();
+    let sub_ctx = ToolExecutionContext {
+        run_id: lease_b.run_id,
+        request_id: lease_b.request_id.clone(),
+        conversation_id: lease_b.conversation_id,
+        user_email: lease_b.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: lease_b.lease_owner.clone(),
+        lease_epoch: lease_b.lease_epoch,
+        lease: Some(lease_b.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::new(),
+        reserved_effect_claim_id: None,
+    };
+    let child_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        tight_cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        reg.clone(),
+        None,
+    ));
+    let (r_a, r_b) = tokio::join!(
+        sub_runner.run_fanout(
+            &sub_ctx,
+            &lease_b,
+            child_tools.clone(),
+            petunia_engine::DelegateReadInput {
+                tasks: vec![petunia_engine::DelegateReadTaskInput {
+                    label: "fan1".into(),
+                    prompt: "check 1".into(),
+                    max_turns: Some(1),
+                }],
+            },
+            CancellationToken::new(),
+        ),
+        sub_runner.run_fanout(
+            &sub_ctx,
+            &lease_b,
+            child_tools,
+            petunia_engine::DelegateReadInput {
+                tasks: vec![petunia_engine::DelegateReadTaskInput {
+                    label: "fan2".into(),
+                    prompt: "check 2".into(),
+                    max_turns: Some(1),
+                }],
+            },
+            CancellationToken::new(),
+        )
+    );
+    let statuses = [
+        r_a.unwrap()["results"][0]["status"].as_str().unwrap().to_string(),
+        r_b.unwrap()["results"][0]["status"].as_str().unwrap().to_string(),
+    ];
+    let (tot_toks, _) = db.subagent_usage_totals_for_parent(enq_b.run_id).await.unwrap();
+    assert!(
+        tot_toks <= 3000,
+        "concurrent delegate_read fanouts must NEVER exceed shared parent budget 3000 (got {tot_toks}, statuses={statuses:?})"
+    );
+    assert!(
+        statuses.iter().any(|s| s == "budget_exceeded"),
+        "one of the two concurrent fanouts must hit shared budget reservation cap (statuses={statuses:?})"
+    );
 }

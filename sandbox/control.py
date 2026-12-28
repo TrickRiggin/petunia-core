@@ -45,31 +45,48 @@ MAX_CHUNK_LINE_BYTES = 2 * 1024 * 1024
 PROFILE_RE = re.compile(r"employee-[0-9a-f]{20}\Z")
 
 
-def _dir_usage_bytes_nofollow(dir_fd: int, max_depth: int = 12) -> int:
+def _dir_usage_bytes_nofollow(root_fd: int) -> int:
+    """Iterative O_NOFOLLOW disk-usage walk with zero shallow depth cutoff (covers any valid
+    1024-byte relative path up to 512 nested directories without hitting Python recursion limits)."""
     total = 0
-    if max_depth <= 0:
-        return 0
-    try:
-        names = os.listdir(dir_fd)
-    except OSError:
-        return 0
-    for name in names:
+    stack: list[tuple[int, bool]] = [(root_fd, False)]
+    while stack:
+        dir_fd, should_close = stack.pop()
         try:
-            st = os.lstat(name, dir_fd=dir_fd)
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            total += st.st_size
-        elif stat.S_ISDIR(st.st_mode):
             try:
-                child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                names = os.listdir(dir_fd)
             except OSError:
                 continue
-            try:
-                total += _dir_usage_bytes_nofollow(child_fd, max_depth - 1)
-            finally:
-                os.close(child_fd)
+            for name in names:
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+                elif stat.S_ISDIR(st.st_mode):
+                    try:
+                        child_fd = os.open(
+                            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+                        )
+                        stack.append((child_fd, True))
+                    except OSError:
+                        continue
+        finally:
+            if should_close:
+                os.close(dir_fd)
     return total
+
+
+def _acquire_profile_quota_lock(profile: str):
+    """Acquires an exclusive per-profile lock file under `.identities/` (owned by root, unreachable
+    from employee chroots) so concurrent uploads cannot race past `PROFILE_QUOTA_BYTES`."""
+    identities = ROOT / ".identities"
+    identities.mkdir(mode=0o700, exist_ok=True)
+    lock_path = identities / f".quota-{profile}.lock"
+    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    return lock_fd
 
 
 def profile_name(value: object) -> str:
@@ -251,6 +268,7 @@ def legacy_artifact(request: dict, profile: str) -> dict:
             raise ValueError("Invalid base64 content.") from exc
         if len(data) > MAX_BYTES:
             raise ValueError("Artifact exceeds the 128 MiB limit.")
+    quota_lock_fd = _acquire_profile_quota_lock(profile) if putting else None
     workspace_root_fd, uid, gid = _workspace_fd(profile)
     directory = None
     try:
@@ -321,6 +339,8 @@ def legacy_artifact(request: dict, profile: str) -> dict:
         if directory is not None:
             os.close(directory)
         os.close(workspace_root_fd)
+        if quota_lock_fd is not None:
+            os.close(quota_lock_fd)
 
 
 def chunked_put(request: dict, profile: str) -> dict:
@@ -330,6 +350,7 @@ def chunked_put(request: dict, profile: str) -> dict:
         if type(declared_size) is not int or declared_size < 0 or declared_size > MAX_BYTES:
             raise ValueError("Invalid declared artifact size.")
 
+    quota_lock_fd = _acquire_profile_quota_lock(profile)
     workspace_root_fd, uid, gid = _workspace_fd(profile)
     directory = None
     try:
@@ -428,6 +449,7 @@ def chunked_put(request: dict, profile: str) -> dict:
         if directory is not None:
             os.close(directory)
         os.close(workspace_root_fd)
+        os.close(quota_lock_fd)
 
 
 def chunked_get(request: dict, profile: str) -> None:

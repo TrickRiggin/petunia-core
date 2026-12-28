@@ -4,7 +4,7 @@ pub mod crypto;
 pub mod mock;
 pub mod ssh;
 
-pub use crypto::{decrypt_profile_private_key, encrypt_profile_private_key};
+pub use crypto::{decrypt_profile_private_key, encrypt_profile_private_key, random_hex_bytes};
 pub use mock::MockSandboxBackend;
 pub use ssh::{
     parse_ed25519_private_key, Ed25519Keypair, ProfileKeyProvider, SshPrivateKey,

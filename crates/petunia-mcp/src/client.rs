@@ -8,15 +8,23 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpResponseLimits,
 };
 use sse_stream::{Error as SseError, Sse};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Internal `_meta` key used strictly inside this process to pass per-call `Idempotency-Key`
 /// across `rmcp`'s background `WorkerTransport` channel; stripped before sending over HTTP!
 pub const INTERNAL_META_IDEMPOTENCY_KEY: &str = "_petunia_idempotency_key";
 
+/// Terminal trace entries older than this TTL are pruned incrementally (never pruning `InFlight`!).
+const TERMINAL_TRACE_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpBoundaryTrace {
+    /// Caller cancelled/timed out BEFORE `post_message_with_response_limits` began sending;
+    /// background worker MUST abort locally before touching the wire!
+    AbortedBeforeSend,
     InFlight,
     NotSent,
     HttpStatus(u16),
@@ -28,11 +36,12 @@ pub enum HttpBoundaryTrace {
 /// 1. Extracts per-call `Idempotency-Key` from `_meta`, strips it from the JSON-RPC body,
 ///    and attaches it as an HTTP `Idempotency-Key` header.
 /// 2. Records exact pre-connect (`NotSent`) vs. HTTP status vs. post-send ambiguity
-///    (`SentNoResponse`) per `Idempotency-Key` so the claim engine can classify failures accurately.
+///    (`SentNoResponse`) per `Idempotency-Key`, plus an atomic `AbortedBeforeSend` tombstone
+///    preventing queued `rmcp` background sends after caller cancel/timeout.
 #[derive(Clone)]
 pub struct PetuniaHttpMcpClient {
     inner: reqwest::Client,
-    traces: Arc<Mutex<HashMap<String, HttpBoundaryTrace>>>,
+    traces: Arc<Mutex<HashMap<String, (Instant, HttpBoundaryTrace)>>>,
 }
 
 impl PetuniaHttpMcpClient {
@@ -44,15 +53,61 @@ impl PetuniaHttpMcpClient {
     }
 
     pub fn take_trace(&self, idempotency_key: &str) -> Option<HttpBoundaryTrace> {
-        self.traces.lock().unwrap().remove(idempotency_key)
+        self.traces
+            .lock()
+            .unwrap()
+            .remove(idempotency_key)
+            .map(|(_, t)| t)
+    }
+
+    /// Atomically either removes and returns an existing trace (`InFlight`, `HttpStatus`, etc.)
+    /// OR—if `post_message_with_response_limits` has not yet entered for `idempotency_key`—plants
+    /// an `AbortedBeforeSend` tombstone so `rmcp`'s background worker aborts locally BEFORE
+    /// sending bytes on the wire!
+    pub fn abort_or_take_trace(&self, idempotency_key: &str) -> Option<HttpBoundaryTrace> {
+        let mut map = self.traces.lock().unwrap();
+        Self::prune_expired_terminal(&mut map);
+        if let Some((_, existing)) = map.remove(idempotency_key) {
+            Some(existing)
+        } else {
+            map.insert(
+                idempotency_key.to_string(),
+                (Instant::now(), HttpBoundaryTrace::AbortedBeforeSend),
+            );
+            None
+        }
+    }
+
+    /// Atomically transitions a key into `InFlight` unless an `AbortedBeforeSend` tombstone was
+    /// already planted by a cancelled/timed-out caller (in which case returns `false` so caller
+    /// aborts BEFORE crossing the wire!).
+    fn begin_send_or_abort(&self, key: &str) -> bool {
+        let mut map = self.traces.lock().unwrap();
+        Self::prune_expired_terminal(&mut map);
+        if matches!(map.get(key), Some((_, HttpBoundaryTrace::AbortedBeforeSend))) {
+            map.remove(key);
+            return false;
+        }
+        map.insert(key.to_string(), (Instant::now(), HttpBoundaryTrace::InFlight));
+        true
     }
 
     fn set_trace(&self, key: &str, trace: HttpBoundaryTrace) {
         let mut map = self.traces.lock().unwrap();
-        if map.len() > 4096 {
-            map.clear();
+        Self::prune_expired_terminal(&mut map);
+        map.insert(key.to_string(), (Instant::now(), trace));
+    }
+
+    fn prune_expired_terminal(map: &mut HashMap<String, (Instant, HttpBoundaryTrace)>) {
+        if map.len() <= 512 {
+            return;
         }
-        map.insert(key.to_string(), trace);
+        let now = Instant::now();
+        // NEVER evict active `InFlight` entries!
+        map.retain(|_, (ts, tr)| {
+            *tr == HttpBoundaryTrace::InFlight
+                || now.saturating_duration_since(*ts) < TERMINAL_TRACE_TTL
+        });
     }
 
     fn extract_and_strip_idempotency_key(message: &mut ClientJsonRpcMessage) -> Option<String> {
@@ -171,10 +226,14 @@ impl StreamableHttpClient for PetuniaHttpMcpClient {
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let idem_key = Self::extract_and_strip_idempotency_key(&mut message);
         if let Some(ref key) = idem_key {
+            if !self.begin_send_or_abort(key) {
+                return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
+                    "request aborted before HTTP dispatch",
+                )));
+            }
             if let Ok(hv) = HeaderValue::from_str(key) {
                 custom_headers.insert(HeaderName::from_static("idempotency-key"), hv);
             }
-            self.set_trace(key, HttpBoundaryTrace::InFlight);
         }
 
         let res = self

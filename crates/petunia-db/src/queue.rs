@@ -1512,6 +1512,7 @@ impl PetuniaDb {
         .await?;
 
         let mut matching_reclaim: Option<String> = None;
+        let mut not_executed_count: usize = 0;
         for ex in &existing_rows {
             let cid: String = ex.get("effect_claim_id");
             let ex_run_id: Uuid = ex.get("run_id");
@@ -1576,14 +1577,9 @@ impl PetuniaDb {
                     ));
                 }
                 "not_executed" => {
-                    tx.commit().await?;
-                    return Ok((
-                        FinalReplyReservation::AlreadyNotExecuted {
-                            effect_claim_id: cid,
-                        },
-                        0,
-                        0,
-                    ));
+                    // Explicit operator `confirm_not_executed` proved absence; permit a fresh
+                    // policy-gated retry claim with a suffixed effect_key (`SPEC.md` §6.3)!
+                    not_executed_count += 1;
                 }
                 "pending_confirmation" => {
                     tx.commit().await?;
@@ -1635,6 +1631,36 @@ impl PetuniaDb {
                 }
             }
         }
+
+        // Block if ANY peer non-final-reply claim on this run is currently `dispatching` or
+        // `reconciliation_required` (`SPEC.md` §6.3)!
+        let peer_ambiguous: Option<String> = sqlx::query_scalar(
+            "SELECT effect_claim_id
+             FROM effect_claims
+             WHERE run_id = $1
+               AND is_final_reply = false
+               AND status IN ('dispatching', 'reconciliation_required')
+             LIMIT 1",
+        )
+        .bind(lease.run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(peer_cid) = peer_ambiguous {
+            tx.commit().await?;
+            return Ok((
+                FinalReplyReservation::AmbiguousExisting {
+                    effect_claim_id: peer_cid,
+                },
+                0,
+                0,
+            ));
+        }
+
+        let effective_key = if matching_reclaim.is_none() && not_executed_count > 0 {
+            format!("{effect_key}:retry:{not_executed_count}")
+        } else {
+            effect_key.to_string()
+        };
 
         // Check credential_lane_guards and reserve worst-case units (when in `engine` mode).
         let mut reserved_units = 0i32;
@@ -1770,7 +1796,7 @@ impl PetuniaDb {
             .bind(&cid)
             .bind(lease.run_id)
             .bind(&lease.request_id)
-            .bind(effect_key)
+            .bind(&effective_key)
             .bind(canonical_tool_id)
             .bind(arguments_sha256)
             .bind(ownership_mode.as_str())
@@ -1796,7 +1822,7 @@ impl PetuniaDb {
             "INSERT INTO effect_claim_attempts (
                 effect_claim_id, attempt_no, worker_id, lease_epoch,
                 idempotency_key, phase, boundary_crossed_at
-             ) VALUES ($1, $2, $3, $4, $1, 'claimed', NULL)",
+             ) VALUES ($1, $2, $3, $4, $1, 'dispatching', NULL)",
         )
         .bind(&claim_id)
         .bind(next_attempt_no)

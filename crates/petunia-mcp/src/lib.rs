@@ -248,10 +248,12 @@ impl McpRegistry {
 
         let pack_id = config.id.clone();
 
-        // Fail closed BEFORE mutating state if any external tool name collides with a tool
-        // already registered by another MCP pack!
+        // Acquire write locks in fixed order (`packs` -> `tools_by_external`) so collision checks
+        // and tool registration execute atomically with ZERO concurrent TOCTOU overwrite race!
         {
-            let map = self.tools_by_external.read().await;
+            let mut packs = self.packs.write().await;
+            let mut map = self.tools_by_external.write().await;
+
             for tool in &registered {
                 if let Some(existing) = map.get(&tool.external_name)
                     && existing.pack_id != pack_id
@@ -263,11 +265,8 @@ impl McpRegistry {
                     });
                 }
             }
-        }
 
-        self.read_cache.clear_for_pack(&pack_id);
-        {
-            let mut packs = self.packs.write().await;
+            self.read_cache.clear_for_pack(&pack_id);
             packs.insert(
                 pack_id.clone(),
                 Arc::new(ConnectedPack {
@@ -277,9 +276,6 @@ impl McpRegistry {
                     catalog_pin_hash: pin_hash.clone(),
                 }),
             );
-        }
-        {
-            let mut map = self.tools_by_external.write().await;
             map.retain(|_, t| t.pack_id != pack_id);
             for tool in registered {
                 map.insert(tool.external_name.clone(), tool);
@@ -338,6 +334,15 @@ impl McpRegistry {
         let mut pin_entries = Vec::with_capacity(raw_tools.len());
         let mut seen_external: HashMap<String, String> = HashMap::with_capacity(raw_tools.len());
 
+        // In `broker_passthrough` mode, `context_handle` is ALWAYS server-locked (never model-authored!)
+        // per `SPEC.md` §6.3, even if omitted from `config.locked_argument_keys`.
+        let mut effective_locked_keys = config.locked_argument_keys.clone();
+        if config.ownership_mode == OwnershipMode::BrokerPassthrough
+            && !effective_locked_keys.iter().any(|k| k == "context_handle")
+        {
+            effective_locked_keys.push("context_handle".to_string());
+        }
+
         for t in raw_tools {
             let upstream_name = t.name.to_string();
             let canonical_tool_id = format!("{}::{}", config.id, upstream_name);
@@ -354,9 +359,9 @@ impl McpRegistry {
             let description = t.description.map(|d| d.to_string()).unwrap_or_default();
             let raw_schema = Value::Object(t.input_schema.as_ref().clone());
             let required_locked_argument_keys =
-                detect_required_locked_keys(&raw_schema, &config.locked_argument_keys);
+                detect_required_locked_keys(&raw_schema, &effective_locked_keys);
             let model_input_schema =
-                strip_locked_arguments_from_schema(&raw_schema, &config.locked_argument_keys);
+                strip_locked_arguments_from_schema(&raw_schema, &effective_locked_keys);
             let schema_hash = canonical_json_sha256(&model_input_schema);
 
             // Policy classification: config override > MCP annotations > default `Write` (fail-safe!).
@@ -420,7 +425,7 @@ impl McpRegistry {
                 mutation_units,
                 read_cache_ttl_seconds,
                 confirmation_ttl_seconds,
-                locked_argument_keys: config.locked_argument_keys.clone(),
+                locked_argument_keys: effective_locked_keys.clone(),
                 required_locked_argument_keys,
             });
         }
@@ -586,9 +591,13 @@ impl McpRegistry {
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let trace = pack.http_client.take_trace(&trace_key);
+                // Atomically check trace OR plant `AbortedBeforeSend` tombstone so a queued
+                // `rmcp` worker task cannot fire an upstream POST after we classify `NotSent`!
+                let trace = pack.http_client.abort_or_take_trace(&trace_key);
                 let dispatch_outcome = match trace {
-                    None | Some(HttpBoundaryTrace::NotSent) => DispatchOutcome::NotSent,
+                    None | Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
+                        DispatchOutcome::NotSent
+                    }
                     _ => DispatchOutcome::SentNoResponse,
                 };
                 McpCallOutcome {
@@ -603,9 +612,9 @@ impl McpRegistry {
                 }
             }
             timed = tokio::time::timeout(timeout, call_fut) => {
-                let trace = pack.http_client.take_trace(&trace_key);
                 match timed {
                     Ok(Ok(res)) => {
+                        let _ = pack.http_client.take_trace(&trace_key);
                         let (is_error, output) = normalize_call_tool_result(res);
                         McpCallOutcome {
                             pack_id: tool.pack_id.clone(),
@@ -619,6 +628,7 @@ impl McpRegistry {
                         }
                     }
                     Ok(Err(service_err)) => {
+                        let trace = pack.http_client.take_trace(&trace_key);
                         let err_str = service_err.to_string();
                         let (dispatch_outcome, http_status) = match &service_err {
                             // ONLY a real JSON-RPC `McpError` returned by the server proves the
@@ -632,7 +642,9 @@ impl McpRegistry {
                                 (DispatchOutcome::Responded, st)
                             }
                             _ => match trace {
-                                Some(HttpBoundaryTrace::NotSent) => (DispatchOutcome::NotSent, None),
+                                Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
+                                    (DispatchOutcome::NotSent, None)
+                                }
                                 Some(HttpBoundaryTrace::HttpStatus(st)) => {
                                     (DispatchOutcome::Responded, Some(st))
                                 }
@@ -658,8 +670,12 @@ impl McpRegistry {
                         }
                     }
                     Err(_) => {
+                        // Atomically plant `AbortedBeforeSend` tombstone if worker has not entered send!
+                        let trace = pack.http_client.abort_or_take_trace(&trace_key);
                         let dispatch_outcome = match trace {
-                            None | Some(HttpBoundaryTrace::NotSent) => DispatchOutcome::NotSent,
+                            None | Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
+                                DispatchOutcome::NotSent
+                            }
                             _ => DispatchOutcome::SentNoResponse,
                         };
                         let msg = format!("MCP call timed out after {}s", timeout.as_secs());

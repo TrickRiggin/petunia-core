@@ -82,31 +82,43 @@ pub fn compute_confirmation_token(
     )
 }
 
-/// Extracts `CONFIRM <64-hex-sha256>` tokens strictly from standalone, unquoted lines in
-/// trusted owner text (never call on `ingested_untrusted_external = true` requests, admin steers,
-/// or tool outputs!). Rejects quoted lines (`>`), fenced code blocks (```` ``` ````), and inline prose.
+/// Extracts `CONFIRM <64-hex-sha256>` tokens strictly when the ENTIRE trusted owner message
+/// consists exclusively of one or more unquoted, unindented `CONFIRM <64-hex-sha256>` lines
+/// (zero surrounding prose, zero Markdown code fences of any style ```` ``` ```` / `~~~`,
+/// zero indented code blocks, zero email quotes `>`).
 pub fn extract_confirmation_tokens(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    let mut in_code_fence = false;
+    let mut saw_any_line = false;
     for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
+        let stripped_end = raw_line.trim_end();
+        if stripped_end.is_empty() {
             continue;
         }
-        if in_code_fence || trimmed.is_empty() || trimmed.starts_with('>') {
-            continue;
+        // Reject ANY leading indentation (tabs or spaces, blocking indented Markdown code blocks
+        // and nested fences/quotes!).
+        if stripped_end.starts_with(|c: char| c.is_whitespace()) {
+            return HashSet::new();
         }
-        let cleaned_line = trimmed.strip_suffix('.').unwrap_or(trimmed).trim();
+        let cleaned_line = stripped_end.strip_suffix('.').unwrap_or(stripped_end);
         let parts: Vec<&str> = cleaned_line.split_whitespace().collect();
-        if parts.len() == 2 && parts[0].eq_ignore_ascii_case("CONFIRM") {
-            let candidate = parts[1];
-            if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
-                out.insert(candidate.to_ascii_lowercase());
-            }
+        if parts.len() == 2
+            && parts[0].eq_ignore_ascii_case("CONFIRM")
+            && parts[1].len() == 64
+            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            saw_any_line = true;
+            out.insert(parts[1].to_ascii_lowercase());
+        } else {
+            // Any non-CONFIRM line (prose, `~~~`, ```, `> ...`, instructions, examples)
+            // invalidates the whole message as a confirmation command!
+            return HashSet::new();
         }
     }
-    out
+    if saw_any_line {
+        out
+    } else {
+        HashSet::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -250,13 +262,13 @@ impl PetuniaDb {
             "SELECT effect_claim_id, effect_key, status, canonical_tool_id, arguments_sha256,
                     external_receipt_id, safe_output, confirmation_challenge
              FROM effect_claims
-             WHERE run_id = $1 AND (effect_key = $2 OR effect_key LIKE $3)
+             WHERE run_id = $1 AND (effect_key = $2 OR starts_with(effect_key, $3))
              ORDER BY created_at DESC
              FOR UPDATE",
         )
         .bind(lease.run_id)
         .bind(input.effect_key)
-        .bind(format!("{base_prefix}%"))
+        .bind(&base_prefix)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -675,13 +687,13 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        // `boundary_crossed_at` stays NULL until transport dispatch actually crosses the wire
-        // (leaving `not_sent` attempts with `boundary_crossed_at IS NULL`!).
+        // Insert `effect_claim_attempts` with `phase = 'dispatching'` (`SPEC.md` §6.3) while
+        // keeping `boundary_crossed_at = NULL` until settled as non-`not_sent`!
         sqlx::query(
             "INSERT INTO effect_claim_attempts (
                 effect_claim_id, attempt_no, worker_id, lease_epoch,
                 idempotency_key, phase, boundary_crossed_at
-             ) VALUES ($1, $2, $3, $4, $1, 'claimed', NULL)",
+             ) VALUES ($1, $2, $3, $4, $1, 'dispatching', NULL)",
         )
         .bind(&effect_claim_id)
         .bind(next_attempt_no)
@@ -820,7 +832,8 @@ impl PetuniaDb {
                     .await?;
             let maybe_guard = sqlx::query(
                 "SELECT breaker_state, conflict_timestamps, refusal_timestamps,
-                        reserved_units, consumed_units
+                        reserved_units, consumed_units,
+                        (budget_day IS DISTINCT FROM CURRENT_DATE) AS new_day
                  FROM credential_lane_guards
                  WHERE guard_key = $1
                  FOR UPDATE",
@@ -831,7 +844,11 @@ impl PetuniaDb {
 
             if let Some(g) = maybe_guard {
                 let mut reserved: i32 = g.get("reserved_units");
-                let mut consumed: i32 = g.get("consumed_units");
+                let new_day: bool = g.get("new_day");
+                // If settlement lands on a new calendar day, reset yesterday's `consumed_units`
+                // BEFORE adding today's completed mutation AND advance `budget_day = CURRENT_DATE`
+                // so today's charge is never erased by the next reservation!
+                let mut consumed: i32 = if new_day { 0 } else { g.get("consumed_units") };
                 let mut breaker_state: String = g.get("breaker_state");
                 let mut suspended_reason: Option<String> = None;
                 let mut set_cooldown_secs: Option<i64> = None;
@@ -900,6 +917,7 @@ impl PetuniaDb {
                          suspended_reason = COALESCE($3, suspended_reason),
                          conflict_timestamps = $4,
                          refusal_timestamps = $5,
+                         budget_day = CURRENT_DATE,
                          reserved_units = $6,
                          consumed_units = $7,
                          cooldown_until = CASE
@@ -1022,10 +1040,25 @@ impl PetuniaDb {
             .execute(&mut *tx)
             .await?;
         } else {
+            // On `confirm_completed`, replace stale timeout/error `safe_output` with a clean
+            // reconciled output carrying the verified receipt & operator evidence so idempotent
+            // replay returns clean success + receipt instead of the old timeout error!
+            let reconciled_safe_output = (action == ReconciliationAction::ConfirmCompleted).then(|| {
+                json!({
+                    "reconciled": true,
+                    "status": "completed",
+                    "effect_claim_id": effect_claim_id,
+                    "receipt_id": clean_receipt,
+                    "operator": admin.email(),
+                    "evidence": clean_evidence,
+                })
+            });
             sqlx::query(
                 "UPDATE effect_claims
                  SET status = $2,
                      external_receipt_id = COALESCE($3, external_receipt_id),
+                     safe_output = COALESCE($5, safe_output),
+                     safe_error = CASE WHEN $2 = 'completed' THEN NULL ELSE safe_error END,
                      resolution = $4,
                      reconciled_at = clock_timestamp(),
                      completed_at = clock_timestamp(),
@@ -1036,6 +1069,7 @@ impl PetuniaDb {
             .bind(target_status)
             .bind(clean_receipt.as_deref())
             .bind(&resolution)
+            .bind(reconciled_safe_output.as_ref())
             .execute(&mut *tx)
             .await?;
 
@@ -1048,7 +1082,11 @@ impl PetuniaDb {
                         sqlx::query(
                             "UPDATE credential_lane_guards
                              SET reserved_units = GREATEST(0, reserved_units - $2),
-                                 consumed_units = consumed_units + $2,
+                                 consumed_units = CASE
+                                     WHEN budget_day IS DISTINCT FROM CURRENT_DATE THEN $2
+                                     ELSE consumed_units + $2
+                                 END,
+                                 budget_day = CURRENT_DATE,
                                  updated_at = clock_timestamp()
                              WHERE guard_key = $1",
                         )
@@ -1404,9 +1442,10 @@ impl PetuniaDb {
             }
         }
 
-        // Check private user skill first, then company skill gated by min_authority_rank.
-        if let Some(ver) = pinned_user_ver {
-            if let Some(row) = sqlx::query(
+        // Honor exact frozen pin FIRST (so a newly created private user skill with the same
+        // slug can NEVER shadow a frozen pinned company skill mid-epoch!).
+        if let Some(ver) = pinned_user_ver
+            && let Some(row) = sqlx::query(
                 "SELECT slug, description, body_markdown
                  FROM user_skills
                  WHERE user_email = $1 AND slug = $2 AND version = $3 AND active = true
@@ -1417,14 +1456,42 @@ impl PetuniaDb {
             .bind(ver)
             .fetch_optional(&self.pool)
             .await?
-            {
-                return Ok(Some((
-                    row.get("slug"),
-                    row.get("description"),
-                    row.get("body_markdown"),
-                )));
-            }
-        } else if let Some(row) = sqlx::query(
+        {
+            return Ok(Some((
+                row.get("slug"),
+                row.get("description"),
+                row.get("body_markdown"),
+            )));
+        }
+        if let Some(ver) = pinned_company_ver
+            && let Some(row) = sqlx::query(
+                "SELECT slug, description, body_markdown
+                 FROM company_skills
+                 WHERE slug = $1 AND version = $2 AND active = true AND min_authority_rank <= $3
+                 LIMIT 1",
+            )
+            .bind(slug)
+            .bind(ver)
+            .bind(scope.authority().rank())
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some((
+                row.get("slug"),
+                row.get("description"),
+                row.get("body_markdown"),
+            )));
+        }
+
+        // If `slug` was pinned to a specific version that is no longer active/authorized, do not
+        // silently resolve a different unpinned scope.
+        if pinned_user_ver.is_some() || pinned_company_ver.is_some() {
+            return Ok(None);
+        }
+
+        // Fallback when no frozen pin exists for `slug`: latest active private user skill, then
+        // latest active authority-gated company skill.
+        if let Some(row) = sqlx::query(
             "SELECT slug, description, body_markdown
              FROM user_skills
              WHERE user_email = $1 AND slug = $2 AND active = true
@@ -1443,26 +1510,7 @@ impl PetuniaDb {
             )));
         }
 
-        if let Some(ver) = pinned_company_ver {
-            if let Some(row) = sqlx::query(
-                "SELECT slug, description, body_markdown
-                 FROM company_skills
-                 WHERE slug = $1 AND version = $2 AND active = true AND min_authority_rank <= $3
-                 LIMIT 1",
-            )
-            .bind(slug)
-            .bind(ver)
-            .bind(scope.authority().rank())
-            .fetch_optional(&self.pool)
-            .await?
-            {
-                return Ok(Some((
-                    row.get("slug"),
-                    row.get("description"),
-                    row.get("body_markdown"),
-                )));
-            }
-        } else if let Some(row) = sqlx::query(
+        if let Some(row) = sqlx::query(
             "SELECT slug, description, body_markdown
              FROM company_skills
              WHERE slug = $1 AND active = true AND min_authority_rank <= $2

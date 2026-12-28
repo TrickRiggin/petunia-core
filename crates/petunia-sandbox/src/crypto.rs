@@ -7,6 +7,15 @@ use sha2::{Digest, Sha256};
 
 const VERSION_TAG_V1: u8 = 1;
 
+/// Generates `byte_len` bytes of CSPRNG randomness via `ring::rand::SystemRandom` as lowercase hex.
+pub fn random_hex_bytes(byte_len: usize) -> Result<String, SandboxError> {
+    let rng = SystemRandom::new();
+    let mut buf = vec![0u8; byte_len];
+    rng.fill(&mut buf)
+        .map_err(|_| SandboxError::Unavailable("CSPRNG failure generating random bytes".into()))?;
+    Ok(hex::encode(buf))
+}
+
 fn derive_aes256_key(master_secret: &str) -> Result<LessSafeKey, SandboxError> {
     let trimmed = master_secret.trim();
     if trimmed.len() < 16 {

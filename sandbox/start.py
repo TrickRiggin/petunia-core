@@ -60,17 +60,29 @@ def probe_kernel_isolation() -> dict:
 
 
 def configure_egress_policy() -> dict:
-    """Enforces explicit egress policy for employee UIDs (>= 20000) when requested.
+    """Enforces explicit egress policy for ALL employee UIDs (`>= 20000`, matching
+    `control.py`'s `20000 + ... % 1000000000` UID allocation!).
 
     Supported `PETUNIA_SANDBOX_EGRESS_MODE` values:
     - `none` (default): blocks outbound non-loopback traffic from employee UIDs when `iptables`
-      and `CAP_NET_ADMIN` are available; fails closed if `PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT=1`.
+      and `CAP_NET_ADMIN` are available; fails closed by default in production (unless
+      `PETUNIA_SANDBOX_ALLOW_EPHEMERAL=1` and `PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT` is not `"1"`).
     - `allowlist`: allows only comma-separated CIDRs/IPs in `PETUNIA_SANDBOX_EGRESS_ALLOWLIST`
       for employee UIDs and drops all other outbound traffic.
     - `unrestricted`: explicitly opts out of firewall rules (for isolated test networks).
     """
     mode = os.environ.get("PETUNIA_SANDBOX_EGRESS_MODE", "none").strip().lower()
-    require = os.environ.get("PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT", "").strip() == "1"
+    allow_ephemeral = os.environ.get("PETUNIA_SANDBOX_ALLOW_EPHEMERAL", "").strip() == "1"
+    req_env = os.environ.get("PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT", "").strip()
+    if req_env == "1":
+        require = True
+    elif req_env == "0":
+        require = False
+    else:
+        # Fail closed in non-ephemeral production deployments whenever mode is `none` or `allowlist`!
+        require = (not allow_ephemeral) and (mode in {"none", "allowlist"})
+
+    uid_range = "20000-2147483647"
     enforced = False
     reason = "not_attempted"
 
@@ -82,23 +94,24 @@ def configure_egress_policy() -> dict:
             reason = "iptables_missing"
         else:
             try:
-                # Apply rules strictly to employee UID range (20000-60000); keep root/sshd control traffic working.
+                # Apply rules strictly across the full employee UID range (20000..2147483647),
+                # leaving root/sshd control traffic unaffected.
                 subprocess.run(
-                    [iptables, "-w", "-C", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-o", "lo", "-j", "ACCEPT"],
+                    [iptables, "-w", "-C", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-o", "lo", "-j", "ACCEPT"],
                     check=False, capture_output=True,
                 )
                 cmds = [
-                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-o", "lo", "-j", "ACCEPT"],
-                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-o", "lo", "-j", "ACCEPT"],
+                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
                 ]
                 if mode == "allowlist":
                     raw_allow = os.environ.get("PETUNIA_SANDBOX_EGRESS_ALLOWLIST", "")
                     for cidr in [c.strip() for c in raw_allow.split(",") if c.strip()]:
                         cmds.append(
-                            [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-d", cidr, "-j", "ACCEPT"]
+                            [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-d", cidr, "-j", "ACCEPT"]
                         )
                 cmds.append(
-                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-j", "REJECT"]
+                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-j", "REJECT"]
                 )
                 for cmd in cmds:
                     subprocess.run(cmd, check=True, capture_output=True)
@@ -110,7 +123,8 @@ def configure_egress_policy() -> dict:
 
         if require and not enforced:
             raise RuntimeError(
-                f"PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT=1 set, but egress mode '{mode}' could not be enforced ({reason})."
+                f"Egress enforcement required for mode '{mode}', but firewall rules could not be applied ({reason}). "
+                "Grant CAP_NET_ADMIN or set PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT=0 when using external network-namespace isolation."
             )
     else:
         raise RuntimeError(f"Unsupported PETUNIA_SANDBOX_EGRESS_MODE: {mode}")
@@ -118,6 +132,7 @@ def configure_egress_policy() -> dict:
     info = {
         "event": "sandbox_egress_policy",
         "mode": mode,
+        "uid_range": uid_range,
         "enforced_in_container": enforced,
         "detail": reason,
     }

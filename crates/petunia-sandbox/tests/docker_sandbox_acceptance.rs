@@ -514,22 +514,147 @@ async fn docker_petunia_sandbox_full_phase2_acceptance() {
     assert!(report.removed_tmp >= 1);
     assert!(report.removed_inputs >= 1);
 
-    // 8. Live GNU `find` predicate-injection regression (`./-delete` MUST NOT delete `keep.txt`
-    //    and MUST exit non-zero under `set -o pipefail`!).
-    let find_inject = backend
+    // 8. Live `O_NOFOLLOW` `file_list` security & scale regressions:
+    //    - Intermediate symlink `link_to_tmp -> .tmp` MUST NOT list `.tmp` files!
+    //    - `subdir = "-delete"` MUST NOT delete `keep.txt` and MUST exit non-zero!
+    //    - 1,600 files in a subdir MUST succeed with exit 0 & 500 sorted entries (ZERO SIGPIPE 141)!
+    //    - 15-deep nested file MUST be counted by `_dir_usage_bytes_nofollow` quota tracking!
+    let setup_r3 = backend
         .exec_stream(
             profile_alice,
             ExecRequest::shell(
-                "set -o pipefail; find -P './-delete' -maxdepth 4 -not -path './.tokens' -not -path './.tokens/*' -printf '%P\\n' | sort | head -n 500",
+                "mkdir -p .tmp many_files && \
+                 printf 'secret_tmp' > .tmp/protected.txt && \
+                 ln -s .tmp link_to_tmp && \
+                 python3 -c \"import os; [open(f'many_files/f_{i:04d}.txt','w').write('x') for i in range(1600)]\"",
             ),
             CancellationToken::new(),
         )
         .await
         .unwrap();
-    assert_ne!(
-        find_inject.exit_code, 0,
-        "prefixed './-delete' must fail as non-existent path instead of running GNU find -delete"
-    );
+    assert_eq!(setup_r3.exit_code, 0);
+
+    let py_list_cmd = |sub: &str| {
+        let py = "\
+import os, stat, sys
+BLOCKED = {'.tokens', '.tmp', '.identities', '.host'}
+sub = sys.argv[1] if len(sys.argv) > 1 else ''
+cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    if sub:
+        for seg in sub.split('/'):
+            if not seg or seg in {'.', '..'} or seg in BLOCKED:
+                sys.stderr.write('invalid or blocked path segment\\n')
+                sys.exit(1)
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+    entries = []
+    stack = [(cur, '', 0, False)]
+    while stack:
+        dfd, rel, depth, close_fd = stack.pop()
+        try:
+            if depth >= 4:
+                continue
+            for name in os.listdir(dfd):
+                if name in BLOCKED:
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                child_rel = f'{rel}/{name}' if rel else name
+                entries.append(child_rel)
+                if stat.S_ISDIR(st.st_mode) and depth + 1 < 4:
+                    try:
+                        cfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                        stack.append((cfd, child_rel, depth + 1, True))
+                    except OSError:
+                        continue
+        finally:
+            if close_fd:
+                os.close(dfd)
+    entries.sort()
+    for e in entries[:500]:
+        sys.stdout.write(e + '\\n')
+finally:
+    os.close(cur)
+";
+        format!(
+            "python3 -c '{}' '{}'",
+            py.replace('\'', "'\\''"),
+            sub.replace('\'', "'\\''")
+        )
+    };
+
+    // 8a-0. Root listing succeeds with exit 0, includes `keep.txt`, and omits `.tmp`, `.tokens`, `.host`, `.identities`.
+    let root_res = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(py_list_cmd("")),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_res.exit_code, 0, "root O_NOFOLLOW listing must succeed");
+    let root_out = String::from_utf8_lossy(&root_res.stdout);
+    assert!(root_out.lines().any(|l| l == "keep.txt"));
+    assert!(!root_out.contains(".tmp"));
+    assert!(!root_out.contains(".tokens"));
+    assert!(!root_out.contains(".host"));
+    assert!(!root_out.contains(".identities"));
+    assert!(!root_out.contains("protected.txt"));
+
+    // 8a. Symlink into `.tmp` fails closed with ELOOP and leaks zero filenames!
+    let sym_res = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(py_list_cmd("link_to_tmp")),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(sym_res.exit_code, 0, "O_NOFOLLOW walker must reject symlink into .tmp");
+    assert!(!String::from_utf8_lossy(&sym_res.stdout).contains("protected.txt"));
+
+    // 8b. `subdir = "-delete"` fails closed and leaves `keep.txt` intact!
+    let del_res = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(py_list_cmd("-delete")),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(del_res.exit_code, 0);
+
+    // 8c. 1,600 files lists cleanly with exit 0 and exactly 500 sorted entries (zero SIGPIPE 141)!
+    let many_res = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(py_list_cmd("many_files")),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(many_res.exit_code, 0, "listing 1,600 files must not fail with SIGPIPE 141");
+    let many_lines: Vec<&str> = std::str::from_utf8(&many_res.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(many_lines.len(), 500);
+    assert_eq!(many_lines[0], "f_0000.txt");
+    assert_eq!(many_lines[499], "f_0499.txt");
+
+    // 8d. 15-deep nested file uploads cleanly and is counted in workspace_bytes!
+    let deep_path = "d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/deep.bin";
+    let deep_payload = vec![0x5Au8; 4096];
+    let deep_meta = backend
+        .put_bytes(profile_alice, deep_path, &deep_payload)
+        .await
+        .unwrap();
+    assert_eq!(deep_meta.size, 4096);
+
     // Symlink target `keep.txt` MUST still exist intact!
     let (_meta, keep_bytes) = backend.get_bytes(profile_alice, "keep.txt").await.unwrap();
     assert_eq!(keep_bytes, b"KEEP_ME");

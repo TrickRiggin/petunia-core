@@ -339,13 +339,11 @@ impl RunExecutor {
         let mut turn_index = lease.turn_count;
         let mut overflow_retried = false;
 
-        // Mint an opaque 256-bit `context_handle` bound strictly to this run's DB record
-        // (`runs.opaque_context_handle_sha256`); never visible to the LLM or persisted raw!
-        let run_context_handle = format!(
-            "petunia_ctx_{}{}",
-            uuid::Uuid::now_v7().simple(),
-            uuid::Uuid::now_v7().simple()
-        );
+        // Mint a true 256-bit CSPRNG opaque `context_handle` (`ring::rand::SystemRandom`,
+        // zero timestamp bits!) bound strictly to `runs.opaque_context_handle_sha256`.
+        let rand_hex = petunia_sandbox::random_hex_bytes(32)
+            .map_err(|e| EngineError::Invariant(format!("CSPRNG context handle failure: {e}")))?;
+        let run_context_handle = format!("petunia_ctx_{rand_hex}");
         let ctx_handle_sha = sha256_hex(run_context_handle.as_bytes());
         match self
             .db
@@ -1564,17 +1562,34 @@ impl RunExecutor {
                                     Err(e) => return Err(e.into()),
                                 }
                             } else {
-                                let not_sent = safe_err_val
+                                let dispatch_tag = safe_err_val
                                     .as_ref()
                                     .and_then(|e| e.get("dispatch_outcome"))
-                                    .and_then(Value::as_str)
-                                    == Some("not_sent");
+                                    .and_then(Value::as_str);
+                                let not_sent = dispatch_tag == Some("not_sent");
+                                let partial_batch = dispatch_tag == Some("partial_batch")
+                                    || safe_out_val
+                                        .get("partial_failure")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false)
+                                    || safe_out_val
+                                        .get("work_outcome")
+                                        .and_then(|w| w.get("status"))
+                                        .and_then(Value::as_str)
+                                        == Some("partial");
+                                if partial_batch && out.park_run_status.is_none() {
+                                    out.park_run_status = Some(RunStatus::ReconciliationRequired);
+                                    out.status = "reconciliation_required".to_string();
+                                    out.is_error = true;
+                                }
                                 let detected_http = safe_err_val
                                     .as_ref()
                                     .and_then(|e| e.get("http_status"))
                                     .and_then(Value::as_u64)
                                     .and_then(|n| u16::try_from(n).ok());
-                                let attempt_outcome = if out.park_run_status
+                                let attempt_outcome = if partial_batch {
+                                    ClaimAttemptOutcome::PartialBatch
+                                } else if out.park_run_status
                                     == Some(RunStatus::ReconciliationRequired)
                                 {
                                     ClaimAttemptOutcome::SentNoResponse
@@ -1588,9 +1603,18 @@ impl RunExecutor {
                                     ClaimAttemptOutcome::RespondedSuccess
                                 };
                                 let receipts_vec: Vec<String> = receipt.into_iter().collect();
-                                let outbound_cnt = (!out.is_error
-                                    && out.park_run_status.is_none())
-                                .then_some(1);
+                                let succeeded_cleanly =
+                                    !out.is_error && out.park_run_status.is_none();
+                                let actual_mutations = safe_out_val
+                                    .get("provider_mutation_count")
+                                    .and_then(Value::as_i64)
+                                    .map(|n| n as i32)
+                                    .or_else(|| succeeded_cleanly.then_some(1));
+                                let outbound_cnt = safe_out_val
+                                    .get("outbound_message_count")
+                                    .and_then(Value::as_i64)
+                                    .map(|n| n as i32)
+                                    .or_else(|| succeeded_cleanly.then_some(1));
                                 let gk = if ownership_mode == OwnershipMode::Engine {
                                     guard_info.as_ref().and_then(|g| g.guard_key.as_deref())
                                 } else {
@@ -1606,7 +1630,7 @@ impl RunExecutor {
                                             outcome: attempt_outcome,
                                             guard_key: gk,
                                             reserved_units,
-                                            actual_mutation_units: outbound_cnt,
+                                            actual_mutation_units: actual_mutations,
                                             outbound_message_count: outbound_cnt,
                                             conflict_suspend_threshold: guard_info
                                                 .as_ref()
@@ -1735,7 +1759,12 @@ impl RunExecutor {
                     )
                 });
 
-                let args_sha = canonical_json_sha256(&args);
+                let guard_meta = self.tools.tool_guard_info(&name).await;
+                let effective_args = match guard_meta.as_ref() {
+                    Some(g) => strip_locked_arguments_from_value(&args, &g.locked_argument_keys),
+                    None => args.clone(),
+                };
+                let args_sha = canonical_json_sha256(&effective_args);
                 let unique_tc_id = format!("{}_{}_{}", lease.run_id.simple(), turn_index, call_id);
                 let result_byte_cap = if name == BUILTIN_SHELL_EXEC {
                     self.config.compaction.max_tool_result_bytes_shell

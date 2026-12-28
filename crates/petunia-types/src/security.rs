@@ -181,10 +181,13 @@ pub fn sanitize_safe_output_with_secrets(
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                if is_sensitive_key(k) {
-                    out.insert(k.clone(), serde_json::Value::String("[REDACTED]".to_string()));
+                // Scrub sensitive tokens/exact secrets from BOTH object keys AND values so an
+                // upstream tool echoing a secret as a JSON key can never persist it raw!
+                let clean_k = redact_sensitive_text_with_secrets(k, exact_secrets);
+                if is_sensitive_key(k) || is_sensitive_key(&clean_k) {
+                    out.insert(clean_k, serde_json::Value::String("[REDACTED]".to_string()));
                 } else {
-                    out.insert(k.clone(), sanitize_safe_output_with_secrets(v, exact_secrets));
+                    out.insert(clean_k, sanitize_safe_output_with_secrets(v, exact_secrets));
                 }
             }
             serde_json::Value::Object(out)

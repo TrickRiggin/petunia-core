@@ -338,23 +338,67 @@ impl CompositeToolExecutor {
                 park_run_status: None,
             };
         }
-        // ALWAYS prefix non-empty `subdir` with `./` so GNU `find` can NEVER interpret
-        // leading-`-`, `!`, or `(` tokens (e.g. `subdir = "-delete"`) as expression predicates!
-        let target_arg = match subdir {
-            Some(sub) => {
-                let prefixed = format!("./{sub}");
-                format!("'{}'", prefixed.replace('\'', "'\\''"))
-            }
-            None => ".".to_string(),
+        // Walk strictly with `O_NOFOLLOW` on every path segment & directory using Python 3 inside
+        // the chroot (passing `subdir` directly as `sys.argv[1]` right after `-c <script>`;
+        // Python stops parsing interpreter flags at `-c`, so option-shaped paths like `-delete`
+        // are passed verbatim as `sys.argv[1]`):
+        // - Zero GNU `find` option/predicate injection (`-delete`, `!`, `(`)
+        // - Zero intermediate symlink traversal into `.tmp` / `.tokens` / outside `$HOME`
+        // - Excludes `.tokens`, `.tmp`, `.identities`, `.host` at ALL depths
+        // - Zero `SIGPIPE 141` on large workspaces (sorts & slices `[:500]` in-process)
+        let sub_arg = match subdir {
+            Some(sub) => format!("'{}'", sub.replace('\'', "'\\''")),
+            None => "''".to_string(),
         };
-        // Propagate `find`'s real exit code via `pipefail` so errors (missing dir, etc.) fail closed!
+        let py_walker = "\
+import os, stat, sys
+BLOCKED = {'.tokens', '.tmp', '.identities', '.host'}
+sub = sys.argv[1] if len(sys.argv) > 1 else ''
+cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    if sub:
+        for seg in sub.split('/'):
+            if not seg or seg in {'.', '..'} or seg in BLOCKED:
+                sys.stderr.write('invalid or blocked path segment\\n')
+                sys.exit(1)
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+    entries = []
+    stack = [(cur, '', 0, False)]
+    while stack:
+        dfd, rel, depth, close_fd = stack.pop()
+        try:
+            if depth >= 4:
+                continue
+            for name in os.listdir(dfd):
+                if name in BLOCKED:
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                child_rel = f'{rel}/{name}' if rel else name
+                entries.append(child_rel)
+                if stat.S_ISDIR(st.st_mode) and depth + 1 < 4:
+                    try:
+                        cfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                        stack.append((cfd, child_rel, depth + 1, True))
+                    except OSError:
+                        continue
+        finally:
+            if close_fd:
+                os.close(dfd)
+    entries.sort()
+    for e in entries[:500]:
+        sys.stdout.write(e + '\\n')
+finally:
+    os.close(cur)
+";
         let cmd = format!(
-            "set -o pipefail; find -P {target_arg} -maxdepth 4 \
-             -not -path './.tokens' -not -path './.tokens/*' \
-             -not -path '*/.tokens' -not -path '*/.tokens/*' \
-             -not -path './.tmp' -not -path './.tmp/*' \
-             -not -path '*/.tmp' -not -path '*/.tmp/*' \
-             -printf '%P\\n' | sort | head -n 500"
+            "python3 -c '{}' {}",
+            py_walker.replace('\'', "'\\''"),
+            sub_arg
         );
         let profile = sandbox_profile_for_email(&ctx.user_email);
         let mut req = ExecRequest::shell(cmd);
@@ -766,8 +810,23 @@ impl CompositeToolExecutor {
                         obj.entry("receipt_id".to_string())
                             .or_insert_with(|| Value::String(first_rcpt.clone()));
                     }
-                    let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse;
+                    let partial_batch = safe_out
+                        .get("partial_failure")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || safe_out
+                            .get("work_outcome")
+                            .and_then(|w| w.get("status"))
+                            .and_then(Value::as_str)
+                            == Some("partial");
+                    let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse
+                        || (res.dispatch_outcome == DispatchOutcome::Responded && partial_batch);
                     let not_sent = res.dispatch_outcome == DispatchOutcome::NotSent;
+                    let dispatch_tag = if partial_batch && res.dispatch_outcome == DispatchOutcome::Responded {
+                        json!("partial_batch")
+                    } else {
+                        json!(res.dispatch_outcome)
+                    };
                     ToolCallOutcome {
                         mcp_server: Some(res.pack_id),
                         canonical_tool_id: res.canonical_tool_id,
@@ -784,7 +843,7 @@ impl CompositeToolExecutor {
                         output: safe_out,
                         safe_error: (res.is_error || ambiguous || not_sent).then(|| {
                             json!({
-                                "dispatch_outcome": res.dispatch_outcome,
+                                "dispatch_outcome": dispatch_tag,
                                 "http_status": res.http_status,
                             })
                         }),
@@ -886,24 +945,33 @@ impl CompositeToolExecutor {
                 effect_claim_id,
                 safe_output,
                 external_receipt_id,
-            } => ToolCallOutcome {
-                mcp_server: Some(tool.pack_id),
-                canonical_tool_id: tool.canonical_tool_id,
-                effect_class: tool.effect_class,
-                status: "succeeded".into(),
-                is_error: false,
-                output: safe_output.unwrap_or_else(|| {
+            } => {
+                let mut out = safe_output.unwrap_or_else(|| {
                     json!({
                         "deduplicated": true,
                         "effect_claim_id": effect_claim_id,
                         "receipt_id": external_receipt_id,
                     })
-                }),
-                safe_error: None,
-                effect_claim_id: Some(effect_claim_id),
-                duration_ms: started.elapsed().as_millis() as i32,
-                park_run_status: None,
-            },
+                });
+                if let Some(ref rcpt) = external_receipt_id
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.entry("receipt_id".to_string())
+                        .or_insert_with(|| Value::String(rcpt.clone()));
+                }
+                ToolCallOutcome {
+                    mcp_server: Some(tool.pack_id),
+                    canonical_tool_id: tool.canonical_tool_id,
+                    effect_class: tool.effect_class,
+                    status: "succeeded".into(),
+                    is_error: false,
+                    output: out,
+                    safe_error: None,
+                    effect_claim_id: Some(effect_claim_id),
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
             WriteClaimDecision::NeedsConfirmation {
                 effect_claim_id,
                 challenge,
