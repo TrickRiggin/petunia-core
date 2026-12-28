@@ -9,6 +9,25 @@ use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Outcome of atomically resolving or staging a profile's Ed25519 SSH keypair under a
+/// per-profile transaction advisory lock so concurrent enrollments and workers NEVER generate
+/// two diverging keypairs for the same `sandbox_profile`.
+#[derive(Debug, Clone)]
+pub enum ProfileKeyResolution {
+    /// Keypair is already durably committed on `users` for this profile.
+    UserCommitted {
+        encrypted_private_key: Vec<u8>,
+        public_key: String,
+    },
+    /// Keypair is durably staged in `compat_pending_profile_keys` (zero rows modified in `users`).
+    PendingStaged {
+        encrypted_private_key: Vec<u8>,
+        public_key: String,
+    },
+}
+
+const PROFILE_SSH_KEY_LOCK_PREFIX: &str = "petunia_profile_ssh_key:";
+
 impl PetuniaDb {
     pub async fn upsert_user(
         &self,
@@ -103,9 +122,17 @@ impl PetuniaDb {
         let enc_priv_opt: Option<&[u8]> = pending_ssh_key.map(|(enc, _)| enc.as_slice());
         let pub_key_opt: Option<&str> = pending_ssh_key.map(|(_, pk)| pk.as_str());
         let mut tx = self.pool.begin().await?;
+        // Serialize ALL SSH keypair staging/promotion/enrollment operations for this profile across
+        // concurrent API replicas AND workers so Docker and Postgres ALWAYS converge on one keypair!
+        let ssh_lock_key = format!("{PROFILE_SSH_KEY_LOCK_PREFIX}{profile}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&ssh_lock_key)
+            .execute(&mut *tx)
+            .await?;
 
         let existing = sqlx::query(
-            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences
+            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences,
+                    sandbox_ssh_public_key
              FROM users
              WHERE email = $1
              FOR UPDATE",
@@ -120,7 +147,18 @@ impl PetuniaDb {
                 tx.commit().await?;
                 return Err(DbError::Conflict("user_disabled".into()));
             }
-            if user.authority == authority && pending_ssh_key.is_none() {
+            let existing_pub: Option<String> = row.get("sandbox_ssh_public_key");
+            if let (Some(ex_pk), Some(new_pk)) = (existing_pub.as_deref(), pub_key_opt)
+                && ex_pk != new_pk
+            {
+                tx.commit().await?;
+                return Err(DbError::Conflict("sandbox_ssh_key_mismatch".into()));
+            }
+            if user.authority == authority && (pending_ssh_key.is_none() || existing_pub.is_some()) {
+                sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+                    .bind(&profile)
+                    .execute(&mut *tx)
+                    .await?;
                 tx.commit().await?;
                 return Ok(user);
             }
@@ -199,7 +237,8 @@ impl PetuniaDb {
 
         // Concurrent insert won the race; re-read under lock and enforce identical disabled/authority logic.
         let raced = sqlx::query(
-            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences
+            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences,
+                    sandbox_ssh_public_key
              FROM users WHERE email = $1 FOR UPDATE",
         )
         .bind(&email)
@@ -210,7 +249,18 @@ impl PetuniaDb {
             tx.commit().await?;
             return Err(DbError::Conflict("user_disabled".into()));
         }
-        if user.authority == authority && pending_ssh_key.is_none() {
+        let existing_pub: Option<String> = raced.get("sandbox_ssh_public_key");
+        if let (Some(ex_pk), Some(new_pk)) = (existing_pub.as_deref(), pub_key_opt)
+            && ex_pk != new_pk
+        {
+            tx.commit().await?;
+            return Err(DbError::Conflict("sandbox_ssh_key_mismatch".into()));
+        }
+        if user.authority == authority && (pending_ssh_key.is_none() || existing_pub.is_some()) {
+            sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+                .bind(&profile)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return Ok(user);
         }
@@ -255,6 +305,99 @@ impl PetuniaDb {
             .await?;
         tx.commit().await?;
         parse_user_row(&updated)
+    }
+
+    /// Atomically resolves an existing committed user SSH key OR stages a pending encrypted
+    /// Ed25519 profile keypair in ONE transaction under `pg_advisory_xact_lock`, closing the
+    /// multi-replica / enrollment-vs-worker TOCTOU race where one caller promotes and deletes
+    /// `compat_pending_profile_keys` between another caller's `users` and pending lookups!
+    pub async fn get_or_stage_profile_ssh_key(
+        &self,
+        sandbox_profile: &str,
+        candidate_encrypted_private_key: &[u8],
+        candidate_public_key: &str,
+    ) -> Result<ProfileKeyResolution, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let ssh_lock_key = format!("{PROFILE_SSH_KEY_LOCK_PREFIX}{sandbox_profile}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&ssh_lock_key)
+            .execute(&mut *tx)
+            .await?;
+
+        if let Some(u_row) = sqlx::query(
+            "SELECT status, sandbox_ssh_private_key_enc, sandbox_ssh_public_key
+             FROM users
+             WHERE sandbox_profile = $1
+             FOR SHARE",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let status: String = u_row.get("status");
+            if status != UserStatus::Active.as_str() {
+                tx.commit().await?;
+                return Err(DbError::Conflict("user_disabled".into()));
+            }
+            let enc: Option<Vec<u8>> = u_row.get("sandbox_ssh_private_key_enc");
+            let pub_k: Option<String> = u_row.get("sandbox_ssh_public_key");
+            if let (Some(encrypted_private_key), Some(public_key)) = (enc, pub_k) {
+                sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+                    .bind(sandbox_profile)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Ok(ProfileKeyResolution::UserCommitted {
+                    encrypted_private_key,
+                    public_key,
+                });
+            }
+        }
+
+        if let Some(p_row) = sqlx::query(
+            "SELECT ssh_private_key_enc, ssh_public_key
+             FROM compat_pending_profile_keys
+             WHERE sandbox_profile = $1
+             FOR UPDATE",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let encrypted_private_key: Vec<u8> = p_row.get("ssh_private_key_enc");
+            let public_key: String = p_row.get("ssh_public_key");
+            tx.commit().await?;
+            return Ok(ProfileKeyResolution::PendingStaged {
+                encrypted_private_key,
+                public_key,
+            });
+        }
+
+        sqlx::query(
+            "INSERT INTO compat_pending_profile_keys (
+                sandbox_profile, ssh_private_key_enc, ssh_public_key
+             ) VALUES ($1, $2, $3)
+             ON CONFLICT (sandbox_profile) DO NOTHING",
+        )
+        .bind(sandbox_profile)
+        .bind(candidate_encrypted_private_key)
+        .bind(candidate_public_key)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT ssh_private_key_enc, ssh_public_key
+             FROM compat_pending_profile_keys
+             WHERE sandbox_profile = $1",
+        )
+        .bind(sandbox_profile)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ProfileKeyResolution::PendingStaged {
+            encrypted_private_key: row.get::<Vec<u8>, _>("ssh_private_key_enc"),
+            public_key: row.get::<String, _>("ssh_public_key"),
+        })
     }
 
     /// Reads a staged, AES-256-GCM encrypted pending Ed25519 profile keypair if one exists.
@@ -348,6 +491,12 @@ impl PetuniaDb {
         public_key: &str,
     ) -> Result<(Vec<u8>, String), DbError> {
         let mut tx = self.pool.begin().await?;
+        let ssh_lock_key = format!("{PROFILE_SSH_KEY_LOCK_PREFIX}{sandbox_profile}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&ssh_lock_key)
+            .execute(&mut *tx)
+            .await?;
+
         let row = sqlx::query(
             "SELECT sandbox_ssh_private_key_enc, sandbox_ssh_public_key
              FROM users

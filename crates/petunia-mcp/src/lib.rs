@@ -150,11 +150,14 @@ struct ConnectedPack {
 /// - Strips accidental `"Bearer "` prefix from raw tokens so `rmcp` never sends `Bearer Bearer`.
 /// - Budgets external tool names to `<= 64` chars, pins catalog hash for drift alerts,
 ///   strips locked server arguments from schemas, and coalesces/caches declared read tools.
+pub type SecretSink = Arc<dyn Fn(String) + Send + Sync>;
+
 pub struct McpRegistry {
     packs: RwLock<HashMap<String, Arc<ConnectedPack>>>,
     tools_by_external: RwLock<HashMap<String, RegisteredMcpTool>>,
     read_cache: ReadCache,
     base_reqwest: reqwest::Client,
+    secret_sinks: std::sync::Mutex<Vec<SecretSink>>,
 }
 
 impl McpRegistry {
@@ -164,6 +167,34 @@ impl McpRegistry {
             tools_by_external: RwLock::new(HashMap::new()),
             read_cache: ReadCache::new(),
             base_reqwest,
+            secret_sinks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers a synchronous callback invoked immediately for every currently connected pack
+    /// bearer token AND every future `connect_pack` token so `PetuniaDb` always knows all MCP
+    /// bearer secrets even when packs connect after executor/worker construction.
+    pub fn register_secret_sink(&self, sink: SecretSink) {
+        let existing = self.try_snapshot_secret_values();
+        for tok in existing {
+            sink(tok);
+        }
+        if let Ok(mut sinks) = self.secret_sinks.lock() {
+            sinks.push(sink);
+        }
+    }
+
+    fn notify_secret_sinks(&self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let sinks: Vec<SecretSink> = self
+            .secret_sinks
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for sink in sinks {
+            sink(token.to_string());
         }
     }
 
@@ -181,17 +212,7 @@ impl McpRegistry {
     /// Strips any accidental leading `"Bearer "` prefix because `rmcp`'s reqwest client calls
     /// `.bearer_auth(token)` internally (`SPEC.md` §7.2).
     pub fn normalize_raw_bearer_token(raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            trimmed[7..].trim()
-        } else {
-            trimmed
-        };
-        if stripped.is_empty() {
-            None
-        } else {
-            Some(stripped.to_string())
-        }
+        petunia_types::normalize_bearer_secret(raw)
     }
 
     /// Connects a configured MCP pack, discovers and pins its tool catalog, and registers tools.
@@ -204,6 +225,9 @@ impl McpRegistry {
             .as_deref()
             .and_then(Self::normalize_raw_bearer_token);
         let stored_bearer_token = auth_token.clone();
+        if let Some(ref tok) = stored_bearer_token {
+            self.notify_secret_sinks(tok);
+        }
 
         let http_client = PetuniaHttpMcpClient::new(self.base_reqwest.clone());
         let mut transport_cfg =

@@ -169,58 +169,97 @@ def validate_public_key(value: object) -> str:
     return " ".join(parts[:2])
 
 
+def _atomic_write_text(path: Path, text: str, mode: int) -> None:
+    """Writes text atomically via sibling temp file + fsync + chmod + os.replace so concurrent
+    SSH logins never observe truncated `passwd`, `group`, `meta.json`, or `authorized_keys`."""
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp_name = f".{path.name}.tmp-{secrets.token_hex(8)}"
+    tmp_path = path.parent / tmp_name
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _acquire_provision_lock() -> int:
+    identities = ROOT / ".identities"
+    identities.mkdir(mode=0o700, exist_ok=True)
+    ordinary_directory(identities)
+    lock_path = identities / ".provision.lock"
+    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    return lock_fd
+
+
 def provision(profile: str, public_key: str) -> dict:
     public_key = validate_public_key(public_key)
-    workspace = ROOT / profile
-    meta = ROOT / ".identities" / f"{profile}.json"
-    meta.parent.mkdir(mode=0o700, exist_ok=True)
-    ordinary_directory(meta.parent)
-    if meta.exists():
-        if meta.is_symlink():
-            raise ValueError("Invalid identity file.")
-        identity = json.loads(meta.read_text(encoding="utf-8"))
-        uid = int(identity["uid"])
-        if identity["public_key"] != public_key:
-            raise ValueError("Sandbox key rotation requires an explicit migration.")
-    else:
-        if workspace.exists() or workspace.is_symlink():
-            raise ValueError("Unmanaged sandbox exists; refusing adoption.")
-        used = {
-            int(json.loads(p.read_text(encoding="utf-8"))["uid"])
-            for p in meta.parent.glob("employee-*.json")
+    lock_fd = _acquire_provision_lock()
+    try:
+        workspace = ROOT / profile
+        meta = ROOT / ".identities" / f"{profile}.json"
+        meta.parent.mkdir(mode=0o700, exist_ok=True)
+        ordinary_directory(meta.parent)
+        if meta.exists():
+            if meta.is_symlink():
+                raise ValueError("Invalid identity file.")
+            identity = json.loads(meta.read_text(encoding="utf-8"))
+            uid = int(identity["uid"])
+            if identity["public_key"] != public_key:
+                raise ValueError("Sandbox key rotation requires an explicit migration.")
+        else:
+            if workspace.exists() or workspace.is_symlink():
+                raise ValueError("Unmanaged sandbox exists; refusing adoption.")
+            used = {
+                int(json.loads(p.read_text(encoding="utf-8"))["uid"])
+                for p in meta.parent.glob("employee-*.json")
+            }
+            uid = 20000 + int(profile[-8:], 16) % 1000000000
+            while uid in used:
+                uid += 1
+            identity = {"profile": profile, "uid": uid, "public_key": public_key}
+            _atomic_write_text(meta, json.dumps(identity), 0o600)
+        account(profile, uid)
+        workspace.mkdir(mode=0o700, exist_ok=True)
+        ordinary_directory(workspace)
+        os.chown(workspace, uid, uid)
+        workspace.chmod(0o700)
+        entries = [p for p in pwd.getpwall() if PROFILE_RE.fullmatch(p.pw_name)]
+        _atomic_write_text(
+            TEMPLATE / "etc/passwd",
+            "root:x:0:0:root:/root:/bin/bash\n"
+            + "".join(f"{p.pw_name}:x:{p.pw_uid}:{p.pw_gid}::{p.pw_dir}:/bin/bash\n" for p in entries),
+            0o644,
+        )
+        _atomic_write_text(
+            TEMPLATE / "etc/group",
+            "root:x:0:\n" + "".join(f"{p.pw_name}:x:{p.pw_gid}:\n" for p in entries),
+            0o644,
+        )
+        KEYS.mkdir(mode=0o755, parents=True, exist_ok=True)
+        KEYS.chmod(0o755)
+        key_file = KEYS / profile
+        _atomic_write_text(key_file, f"restrict {public_key}\n", 0o644)
+        return {
+            "ok": True,
+            "profile": profile,
+            "username": profile,
+            "workspace": f"/workspaces/{profile}",
         }
-        uid = 20000 + int(profile[-8:], 16) % 1000000000
-        while uid in used:
-            uid += 1
-        identity = {"profile": profile, "uid": uid, "public_key": public_key}
-        meta.write_text(json.dumps(identity), encoding="utf-8")
-        meta.chmod(0o600)
-    account(profile, uid)
-    workspace.mkdir(mode=0o700, exist_ok=True)
-    ordinary_directory(workspace)
-    os.chown(workspace, uid, uid)
-    workspace.chmod(0o700)
-    entries = [p for p in pwd.getpwall() if PROFILE_RE.fullmatch(p.pw_name)]
-    (TEMPLATE / "etc/passwd").write_text(
-        "root:x:0:0:root:/root:/bin/bash\n"
-        + "".join(f"{p.pw_name}:x:{p.pw_uid}:{p.pw_gid}::{p.pw_dir}:/bin/bash\n" for p in entries),
-        encoding="utf-8",
-    )
-    (TEMPLATE / "etc/group").write_text(
-        "root:x:0:\n" + "".join(f"{p.pw_name}:x:{p.pw_gid}:\n" for p in entries),
-        encoding="utf-8",
-    )
-    KEYS.mkdir(mode=0o755, parents=True, exist_ok=True)
-    KEYS.chmod(0o755)
-    key_file = KEYS / profile
-    key_file.write_text(f"restrict {public_key}\n", encoding="utf-8")
-    key_file.chmod(0o644)
-    return {
-        "ok": True,
-        "profile": profile,
-        "username": profile,
-        "workspace": f"/workspaces/{profile}",
-    }
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _workspace_fd(profile: str) -> tuple[int, int, int]:

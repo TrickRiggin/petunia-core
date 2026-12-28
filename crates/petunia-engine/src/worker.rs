@@ -4,7 +4,9 @@ use crate::executor::RunExecutor;
 use crate::tools::ToolExecutor;
 use petunia_db::{DbDoorbell, DoorbellEvent, PetuniaDb, CHANNEL_RUNS, CHANNEL_SIGNALS};
 use petunia_providers::ProviderRegistry;
-use petunia_types::{redact_sensitive_text, PetuniaConfig};
+use petunia_types::{
+    normalize_bearer_secret, redact_sensitive_text_with_secrets, PetuniaConfig,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +38,7 @@ impl WorkerPool {
         worker_prefix: impl Into<String>,
     ) -> Self {
         petunia_types::install_safe_panic_hook();
+        let mut env_secrets = Vec::new();
         for pack in &config.mcp_packs {
             let mut keys = pack.locked_argument_keys.clone();
             if pack.ownership_mode == petunia_types::OwnershipMode::BrokerPassthrough
@@ -44,7 +47,14 @@ impl WorkerPool {
                 keys.push("context_handle".to_string());
             }
             db.register_pack_locked_argument_keys(&pack.id, keys);
+            if let Some(env_name) = pack.bearer_token_env.as_deref()
+                && let Ok(raw) = std::env::var(env_name)
+                && let Some(norm) = normalize_bearer_secret(&raw)
+            {
+                env_secrets.push(norm);
+            }
         }
+        db.register_redaction_secrets(env_secrets);
         Self {
             db,
             config,
@@ -162,13 +172,16 @@ impl WorkerPool {
             let shutdown = shutdown.clone();
 
             worker_set.spawn(async move {
-                let executor = RunExecutor::new(db.clone(), config.clone(), providers, tools);
+                let executor = RunExecutor::new(db.clone(), config.clone(), providers, tools.clone());
                 let poll_interval = Duration::from_secs(config.worker.poll_fallback_seconds);
 
                 loop {
                     if shutdown.is_cancelled() {
                         return worker_id;
                     }
+                    // Ensure `db.redaction_secrets()` has every live MCP pack secret BEFORE
+                    // `claim_next_primary_run` materializes `initial_user_message` into `transcripts`.
+                    db.register_redaction_secrets(tools.redaction_secrets().await);
                     match db
                         .claim_next_primary_run(&worker_id, config.worker.lease_seconds)
                         .await
@@ -197,7 +210,12 @@ impl WorkerPool {
                             match outcome {
                                 Ok(o) => info!(%run_id, ?o, "run finished"),
                                 Err(e) => {
-                                    let safe_err = redact_sensitive_text(&e.to_string());
+                                    let mut err_secrets = tools.redaction_secrets().await;
+                                    err_secrets.extend(db.redaction_secrets());
+                                    let refs: Vec<&str> =
+                                        err_secrets.iter().map(String::as_str).collect();
+                                    let safe_err =
+                                        redact_sensitive_text_with_secrets(&e.to_string(), &refs);
                                     warn!(%run_id, error = %safe_err, "unrecoverable run error; transitioning run to failed");
                                     let _ = db
                                         .fail_run_fenced(

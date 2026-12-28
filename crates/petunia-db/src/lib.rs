@@ -15,6 +15,7 @@ pub use doorbell::*;
 pub use models::*;
 pub use queue::*;
 pub use usage::*;
+pub use users::ProfileKeyResolution;
 
 use petunia_types::DatabaseConfig;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};

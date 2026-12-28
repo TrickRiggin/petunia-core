@@ -133,7 +133,19 @@ impl PetuniaDb {
             .get_or_create_conversation(&scope, &input.channel, &input.external_conversation_key)
             .await?;
 
-        let capture_sha = canonical_json_sha256(&input.source_capture);
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_initial_msg = petunia_types::redact_sensitive_text_with_secrets(
+            &input.initial_user_message,
+            &secret_refs,
+        );
+        let safe_subject = input
+            .subject
+            .as_deref()
+            .map(|s| petunia_types::redact_sensitive_text_with_secrets(s, &secret_refs));
+        let safe_source_capture =
+            petunia_types::sanitize_safe_output_with_secrets(&input.source_capture, &secret_refs);
+        let capture_sha = canonical_json_sha256(&safe_source_capture);
         let mut tx = self.pool.begin().await?;
 
         let inserted_req: Option<String> = sqlx::query_scalar(
@@ -151,9 +163,9 @@ impl PetuniaDb {
         .bind(&input.source_message_id)
         .bind(&user.email)
         .bind(user.authority.as_str())
-        .bind(input.subject.as_deref())
-        .bind(&input.initial_user_message)
-        .bind(&input.source_capture)
+        .bind(safe_subject.as_deref())
+        .bind(&safe_initial_msg)
+        .bind(&safe_source_capture)
         .bind(&capture_sha)
         .bind(input.ingested_untrusted_external)
         .fetch_optional(&mut *tx)
@@ -1160,6 +1172,10 @@ impl PetuniaDb {
             )));
         }
 
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_payload =
+            petunia_types::sanitize_safe_output_with_secrets(&payload, &secret_refs);
         let inserted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO run_signals (run_id, expected_run_id, idempotency_key, signal_type, sender_email, payload)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -1171,7 +1187,7 @@ impl PetuniaDb {
         .bind(idempotency_key)
         .bind(signal_type.as_str())
         .bind(&sender)
-        .bind(&payload)
+        .bind(&safe_payload)
         .fetch_optional(&mut *tx)
         .await?;
 

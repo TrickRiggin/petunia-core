@@ -3,8 +3,8 @@
 use crate::models::RunLease;
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    redact_sensitive_text, sanitize_receipt_id, sha256_hex, AdminScope,
-    Authority, EffectClass, OwnershipMode, RunKind, RunStatus,
+    redact_sensitive_text_with_secrets, sanitize_receipt_id, sha256_hex, AdminScope, Authority,
+    EffectClass, OwnershipMode, RunKind, RunStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1025,17 +1025,28 @@ impl PetuniaDb {
         evidence: &str,
         requeue_run_if_clear: bool,
     ) -> Result<(), DbError> {
-        let clean_evidence = redact_sensitive_text(evidence.trim());
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let clean_evidence = redact_sensitive_text_with_secrets(evidence.trim(), &secret_refs);
         if clean_evidence.is_empty() {
             return Err(DbError::InvalidData(
                 "reconciliation requires non-empty operator evidence".into(),
             ));
         }
         let clean_receipt = match external_receipt_id {
-            Some(r) if !r.trim().is_empty() => Some(
-                sanitize_receipt_id(r)
-                    .ok_or_else(|| DbError::InvalidData("invalid or secret-bearing receipt_id".into()))?,
-            ),
+            Some(r) if !r.trim().is_empty() => {
+                let scrubbed_r = redact_sensitive_text_with_secrets(r.trim(), &secret_refs);
+                if scrubbed_r != r.trim() {
+                    return Err(DbError::InvalidData(
+                        "invalid or secret-bearing receipt_id".into(),
+                    ));
+                }
+                Some(
+                    sanitize_receipt_id(&scrubbed_r).ok_or_else(|| {
+                        DbError::InvalidData("invalid or secret-bearing receipt_id".into())
+                    })?,
+                )
+            }
             _ => None,
         };
 
@@ -1243,7 +1254,9 @@ impl PetuniaDb {
         guard_key: &str,
         reason: &str,
     ) -> Result<(), DbError> {
-        let clean_reason = redact_sensitive_text(reason.trim());
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let clean_reason = redact_sensitive_text_with_secrets(reason.trim(), &secret_refs);
         if clean_reason.is_empty() {
             return Err(DbError::InvalidData(
                 "clearing a credential lane guard requires a reason".into(),

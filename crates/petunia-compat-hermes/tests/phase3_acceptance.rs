@@ -3071,6 +3071,97 @@ async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
         .await
         .unwrap();
     assert_eq!(r_keyless.status(), reqwest::StatusCode::OK);
+
+    // Concurrent multi-replica enrollment + worker key-promotion race against REAL Docker SSH!
+    // Spin up a second independent `CompatHermesState` (no shared in-process `enroll_locks`)
+    // AND race two concurrent HTTP enrollments + a concurrent worker `private_key_for_profile`
+    // call for both an existing keyless user and a brand-new user.
+    let state_b = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            cfg.clone(),
+            Some(sandbox.clone()),
+            Some(key_provider.clone()),
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let base_url_b = spawn_compat_http_server(state_b).await;
+
+    // Case A: Existing active keyless user raced simultaneously by Replica A, Replica B, and Worker!
+    let race_keyless_email = "concurrent-keyless-race@example.com";
+    let race_keyless_prof = sandbox_profile_for_email(race_keyless_email);
+    db.upsert_user(
+        race_keyless_email,
+        None,
+        Authority::Employee,
+        UserStatus::Active,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (ra, rb, wk) = tokio::join!(
+        http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": race_keyless_email, "authority": "employee"}))
+            .send(),
+        http.post(format!("{base_url_b}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": race_keyless_email, "authority": "employee"}))
+            .send(),
+        key_provider.private_key_for_profile(&race_keyless_prof),
+    );
+    let ra = ra.unwrap();
+    let rb = rb.unwrap();
+    assert_eq!(ra.status(), reqwest::StatusCode::OK);
+    assert_eq!(rb.status(), reqwest::StatusCode::OK);
+    assert_eq!(ra.json::<Value>().await.unwrap()["ready"], true);
+    assert_eq!(rb.json::<Value>().await.unwrap()["ready"], true);
+    assert!(wk.is_ok());
+
+    let race_exec = sandbox
+        .exec_stream(
+            &race_keyless_prof,
+            petunia_sandbox::ExecRequest::shell("echo CONCURRENT_KEYLESS_OK"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(race_exec.exit_code, 0);
+    assert!(String::from_utf8_lossy(&race_exec.stdout).contains("CONCURRENT_KEYLESS_OK"));
+
+    // Case B: Brand-new user enrolled concurrently across Replica A and Replica B!
+    let race_new_email = "concurrent-brandnew-race@example.com";
+    let race_new_prof = sandbox_profile_for_email(race_new_email);
+    let (na, nb) = tokio::join!(
+        http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": race_new_email, "authority": "executive"}))
+            .send(),
+        http.post(format!("{base_url_b}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": race_new_email, "authority": "executive"}))
+            .send(),
+    );
+    let na = na.unwrap();
+    let nb = nb.unwrap();
+    assert_eq!(na.status(), reqwest::StatusCode::OK);
+    assert_eq!(nb.status(), reqwest::StatusCode::OK);
+    assert_eq!(na.json::<Value>().await.unwrap()["ready"], true);
+    assert_eq!(nb.json::<Value>().await.unwrap()["ready"], true);
+    assert!(db.get_pending_profile_key(&race_new_prof).await.unwrap().is_none());
+
+    let new_exec = sandbox
+        .exec_stream(
+            &race_new_prof,
+            petunia_sandbox::ExecRequest::shell("echo CONCURRENT_BRANDNEW_OK"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_exec.exit_code, 0);
+    assert!(String::from_utf8_lossy(&new_exec.stdout).contains("CONCURRENT_BRANDNEW_OK"));
 }
 
 #[tokio::test]
@@ -4075,5 +4166,396 @@ async fn test_p3_10_round4_pre_redaction_broker_decisions_all_secret_sinks_and_u
             .unwrap();
         assert_eq!(ok_gen2.status(), reqwest::StatusCode::OK);
         assert_eq!(ok_gen2.json::<Value>().await.unwrap()["execution_generation"], 2);
+    }
+}
+
+#[tokio::test]
+async fn test_p3_11_round5_final_reply_409_under_status_bearer_and_all_short_token_sinks() {
+    // 1. FinalReply returning embedded `http_status: 409` (with `isError: false`!) while the
+    // MCP pack bearer token is literally `"status"` MUST STILL trip the 409 conflict breaker
+    // (`breaker_state = 'suspended'`) and BLOCK subsequent writes on the same credential lane!
+    {
+        let db = setup_isolated_db().await;
+        let tricky_bearer = "status";
+        let tools_schema = vec![
+            json!({
+                "name": "reply_send",
+                "description": "FinalReply send",
+                "inputSchema": { "type": "object", "properties": { "msg": { "type": "string" } } }
+            }),
+            json!({
+                "name": "mutate_row",
+                "description": "Follow-up write on same lane",
+                "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } }
+            }),
+        ];
+        // Response 1 (reply_send): `isError: false` with embedded `http_status: 409`!
+        // Response 2 (mutate_row): MUST NEVER be reached because lane is suspended!
+        let (broker_url, broker_state) = spawn_mock_smart_broker(
+            tricky_bearer,
+            tools_schema,
+            vec![
+                json!({"http_status": 409, "error": "edit conflict on upstream row"}),
+                json!({"ok": true, "receipt_id": "rcpt_should_never_happen"}),
+            ],
+        )
+        .await;
+
+        let mut cfg = base_p3_config(None);
+        let mut ov = BTreeMap::new();
+        ov.insert(
+            "reply_send".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::FinalReply),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: Some(1),
+                confirmation_ttl_seconds: None,
+            },
+        );
+        ov.insert(
+            "mutate_row".into(),
+            McpToolPolicyOverride {
+                effect_class: Some(EffectClass::Write),
+                min_authority: Some(Authority::Employee),
+                read_cache_ttl_seconds: None,
+                mutation_units: Some(1),
+                confirmation_ttl_seconds: None,
+            },
+        );
+        cfg.mcp_packs.push(McpPackConfig {
+            id: "br409".into(),
+            url: broker_url,
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::Engine,
+            guard_key: Some("lane:r5_409".into()),
+            daily_limit_units: Some(50),
+            conflict_suspend_threshold: 1,
+            conflict_window_seconds: 600,
+            timeout_seconds: 30,
+            max_json_response_bytes: 1_048_576,
+            locked_argument_keys: Vec::new(),
+            tool_overrides: ov,
+        });
+        let cfg = Arc::new(cfg);
+
+        // Provider: Turn 0 calls FinalReply (`br409_reply_send`) -> hits 409 -> Turn 1 attempts
+        // Write (`br409_mutate_row`) -> MUST be denied by suspended breaker -> Turn 2 finishes.
+        let cc = Arc::new(AtomicUsize::new(0));
+        let cc_c = cc.clone();
+        let prov_app = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let c = cc_c.clone();
+                async move {
+                    let body = match c.fetch_add(1, Ordering::SeqCst) {
+                        0 => sse_tool_calls_turn(
+                            vec![("c_fr_409", "br409_reply_send", json!({"msg": "hello"}))],
+                            200,
+                            0,
+                            20,
+                        ),
+                        1 => sse_tool_calls_turn(
+                            vec![("c_wr_after_409", "br409_mutate_row", json!({"id": "row-2"}))],
+                            200,
+                            0,
+                            20,
+                        ),
+                        _ => sse_text_turn("Lane suspended cleanly.", 200, 0, 15),
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(p_listener, prov_app).await;
+        });
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+            "openai",
+            ApiProtocol::OpenAiResponses,
+            format!("http://{p_addr}/v1"),
+            reqwest::Client::new(),
+            "test-openai-key",
+        )));
+        let providers = Arc::new(providers);
+
+        // Deliberately connect the MCP pack AFTER `CompositeToolExecutor::new` to ALSO prove
+        // `McpRegistry::register_secret_sink` dynamically propagates late-connected pack tokens!
+        let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+        let tools = Arc::new(CompositeToolExecutor::new(
+            db.clone(),
+            cfg.clone(),
+            None,
+            mcp.clone(),
+            None,
+        ));
+        mcp.connect_pack(cfg.mcp_packs[0].clone(), Some(tricky_bearer.into()))
+            .await
+            .unwrap();
+
+        let state = Arc::new(
+            CompatHermesState::new(db.clone(), cfg.clone(), None, None, TEST_ROOT_KEY.into())
+                .unwrap(),
+        );
+        let base_url = spawn_compat_http_server(state).await;
+        let http = reqwest::Client::new();
+        let email = "r5-409@example.com";
+        let prof = sandbox_profile_for_email(email);
+        let key = derive_profile_api_key(TEST_ROOT_KEY, email).unwrap();
+        assert_eq!(
+            http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+                .bearer_auth(TEST_ROOT_KEY)
+                .json(&json!({"email": email, "authority": "employee"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let sub: Value = http
+            .post(format!("{base_url}/p/{prof}/v1/runs"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", "r5-409-1")
+            .json(&json!({"input": "Send final reply then mutate"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let run_id = sub["run_id"].as_str().unwrap();
+
+        let shutdown = CancellationToken::new();
+        let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "w-r5-409");
+        let wsd = shutdown.clone();
+        let wh = tokio::spawn(async move { pool.run_until_shutdown(wsd).await });
+        for _ in 0..100 {
+            let g: Value = http
+                .get(format!("{base_url}/p/{prof}/v1/runs/{run_id}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if g["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        shutdown.cancel();
+        let _ = wh.await;
+
+        let breaker_state: String = sqlx::query_scalar(
+            "SELECT breaker_state FROM credential_lane_guards WHERE guard_key = 'lane:r5_409'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(breaker_state, "suspended", "409 under 'status' bearer MUST suspend lane");
+        assert_eq!(
+            broker_state.calls.lock().unwrap().len(),
+            1,
+            "second write MUST be blocked after 409 suspended the credential lane"
+        );
+    }
+
+    // 2. Short token sinks: unregistered `Authorization: Bearer raw7tok`, late-connected pack
+    // secret `late7tk` inside `OpaqueReasoning` + user prompt + HTTP 400 unsupported field error!
+    {
+        let db = setup_isolated_db().await;
+        let late_secret = "late7tk";
+        let unreg_auth_secret = "raw7tok";
+        let read_tools = vec![json!({
+            "name": "ping",
+            "description": "Read ping",
+            "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
+        })];
+        let (mcp_url, _) = spawn_mock_smart_broker(
+            late_secret,
+            read_tools,
+            vec![json!({"ok": true})],
+        )
+        .await;
+
+        let mut cfg = base_p3_config(None);
+        cfg.mcp_packs.push(McpPackConfig {
+            id: "late".into(),
+            url: mcp_url,
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::Engine,
+            guard_key: None,
+            daily_limit_units: None,
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 30,
+            max_json_response_bytes: 1_048_576,
+            locked_argument_keys: Vec::new(),
+            tool_overrides: BTreeMap::new(),
+        });
+        let cfg = Arc::new(cfg);
+
+        // Provider emits an OpenAI Responses `reasoning` item (mapped to `OpaqueReasoning`) AND
+        // final assistant text containing BOTH `late7tk` and `Authorization: Bearer raw7tok`!
+        let prov_app = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                let body = concat!(
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thinking late7tk\"}],\"encrypted_content\":\"enc_ok_123\"}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Header Authorization: Bearer raw7tok and late7tk\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r5_1\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20,\"total_tokens\":70}}}\n\n",
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(p_listener, prov_app).await;
+        });
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+            "openai",
+            ApiProtocol::OpenAiResponses,
+            format!("http://{p_addr}/v1"),
+            reqwest::Client::new(),
+            "test-openai-key",
+        )));
+        let providers = Arc::new(providers);
+
+        let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+        let tools = Arc::new(CompositeToolExecutor::new(
+            db.clone(),
+            cfg.clone(),
+            None,
+            mcp.clone(),
+            None,
+        ));
+        // Connect pack AFTER `CompositeToolExecutor::new` — sink MUST propagate `late7tk` to `db`!
+        mcp.connect_pack(cfg.mcp_packs[0].clone(), Some(late_secret.into()))
+            .await
+            .unwrap();
+
+        let state = Arc::new(
+            CompatHermesState::new(db.clone(), cfg.clone(), None, None, TEST_ROOT_KEY.into())
+                .unwrap(),
+        );
+        let base_url = spawn_compat_http_server(state).await;
+        let http = reqwest::Client::new();
+        let email = "r5-sec@example.com";
+        let prof = sandbox_profile_for_email(email);
+        let key = derive_profile_api_key(TEST_ROOT_KEY, email).unwrap();
+        assert_eq!(
+            http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+                .bearer_auth(TEST_ROOT_KEY)
+                .json(&json!({"email": email, "authority": "employee"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // HTTP 400 unsupported_field error MUST scrub `late7tk`!
+        let bad_resp = http
+            .post(format!("{base_url}/p/{prof}/v1/runs"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", "r5-bad-field")
+            .json(&json!({"input": "hi", "bad_late7tk_field": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_text = bad_resp.text().await.unwrap();
+        assert!(!bad_text.contains(late_secret), "HTTP 400 leaked secret: {bad_text}");
+
+        // Submit run carrying BOTH `Authorization: Bearer raw7tok` and `late7tk`!
+        let sub: Value = http
+            .post(format!("{base_url}/p/{prof}/v1/runs"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", "r5-sec-1")
+            .json(&json!({
+                "input": "Check Authorization: Bearer raw7tok and late7tk",
+                "session_id": "sess-r5-sec"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let run_id = sub["run_id"].as_str().unwrap();
+
+        let shutdown = CancellationToken::new();
+        let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "w-r5-sec");
+        let wsd = shutdown.clone();
+        let wh = tokio::spawn(async move { pool.run_until_shutdown(wsd).await });
+        let mut final_view = json!({});
+        for _ in 0..100 {
+            let g: Value = http
+                .get(format!("{base_url}/p/{prof}/v1/runs/{run_id}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if g["status"] == "completed" {
+                final_view = g;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        shutdown.cancel();
+        let _ = wh.await;
+
+        assert_eq!(final_view["status"], "completed");
+        let view_str = final_view.to_string();
+        assert!(!view_str.contains(late_secret), "GET run leaked late7tk: {view_str}");
+        assert!(!view_str.contains(unreg_auth_secret), "GET run leaked raw7tok: {view_str}");
+
+        let msgs_str = http
+            .get(format!("{base_url}/p/{prof}/api/sessions/sess-r5-sec/messages"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!msgs_str.contains(late_secret), "messages leaked late7tk: {msgs_str}");
+        assert!(!msgs_str.contains(unreg_auth_secret), "messages leaked raw7tok: {msgs_str}");
+
+        let all_transcripts: Vec<String> =
+            sqlx::query_scalar("SELECT content::text FROM transcripts")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        for t in &all_transcripts {
+            assert!(!t.contains(late_secret), "transcript leaked late7tk: {t}");
+            assert!(!t.contains(unreg_auth_secret), "transcript leaked raw7tok: {t}");
+        }
+        // Legitimate opaque encrypted_content MUST remain intact!
+        assert!(
+            all_transcripts.iter().any(|t| t.contains("enc_ok_123")),
+            "legitimate opaque encrypted_content was corrupted"
+        );
     }
 }

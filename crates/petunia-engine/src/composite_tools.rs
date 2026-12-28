@@ -21,7 +21,7 @@ use petunia_mcp::{
 };
 use petunia_sandbox::{validate_relative_path, ExecRequest, SandboxBackend};
 use petunia_types::{
-    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text,
+    canonical_json_sha256, collect_locked_secret_values, normalize_bearer_secret,
     redact_sensitive_text_with_secrets, sandbox_profile_for_email, sanitize_receipt_id,
     sanitize_safe_output_with_secrets, wrap_untrusted_content, Authority, EffectClass,
     OwnershipMode, PetuniaConfig, RunStatus, ToolDefinition, UserScope,
@@ -114,6 +114,7 @@ impl CompositeToolExecutor {
         mcp: Arc<McpRegistry>,
         subagents: Option<Arc<SubagentRunner>>,
     ) -> Self {
+        let mut env_secrets = Vec::new();
         for pack in &config.mcp_packs {
             let mut keys = pack.locked_argument_keys.clone();
             if pack.ownership_mode == OwnershipMode::BrokerPassthrough
@@ -122,6 +123,12 @@ impl CompositeToolExecutor {
                 keys.push("context_handle".to_string());
             }
             db.register_pack_locked_argument_keys(&pack.id, keys);
+            if let Some(env_name) = pack.bearer_token_env.as_deref()
+                && let Ok(raw) = std::env::var(env_name)
+                && let Some(norm) = normalize_bearer_secret(&raw)
+            {
+                env_secrets.push(norm);
+            }
         }
         let snap = mcp.try_snapshot_locked_keys();
         for (pack_id, keys) in snap.by_pack {
@@ -130,7 +137,12 @@ impl CompositeToolExecutor {
         for (ext_tool, keys) in snap.by_tool {
             db.register_tool_locked_argument_keys(&ext_tool, keys);
         }
+        db.register_redaction_secrets(env_secrets);
         db.register_redaction_secrets(mcp.try_snapshot_secret_values());
+        let db_sink = db.clone();
+        mcp.register_secret_sink(Arc::new(move |tok| {
+            db_sink.register_redaction_secrets([tok]);
+        }));
         Self {
             db,
             config,
@@ -139,6 +151,15 @@ impl CompositeToolExecutor {
             subagents,
             final_reply_broker_meta: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    async fn all_secret_values(&self, ctx: &ToolExecutionContext) -> Vec<String> {
+        let mut secrets = collect_locked_secret_values(&ctx.locked_arguments);
+        let mcp_secrets = self.mcp.secret_values().await;
+        self.db.register_redaction_secrets(mcp_secrets.iter().cloned());
+        secrets.extend(mcp_secrets);
+        secrets.extend(self.db.redaction_secrets());
+        secrets
     }
 
     /// Creates a read-only self-reference adapter for `SubagentRunner` (without circular `Arc` leaks).
@@ -223,7 +244,9 @@ impl CompositeToolExecutor {
                 }
             }
             Err(e) => {
-                let safe_msg = redact_sensitive_text(&e.to_string());
+                let sh_secrets = self.all_secret_values(ctx).await;
+                let sh_refs: Vec<&str> = sh_secrets.iter().map(String::as_str).collect();
+                let safe_msg = redact_sensitive_text_with_secrets(&e.to_string(), &sh_refs);
                 ToolCallOutcome {
                     mcp_server: Some("sandbox".into()),
                     canonical_tool_id: BUILTIN_SHELL_EXEC.into(),
@@ -291,7 +314,7 @@ impl CompositeToolExecutor {
             .await
         {
             Ok(meta) => {
-                let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+                let locked_secrets = self.all_secret_values(ctx).await;
                 let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
                 let text = redact_sensitive_text_with_secrets(
                     &String::from_utf8_lossy(&preview.buf),
@@ -322,7 +345,9 @@ impl CompositeToolExecutor {
                 }
             }
             Err(e) => {
-                let safe_msg = redact_sensitive_text(&e.to_string());
+                let locked_secrets = self.all_secret_values(ctx).await;
+                let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
+                let safe_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
                 ToolCallOutcome {
                     mcp_server: Some("sandbox".into()),
                     canonical_tool_id: BUILTIN_FILE_READ.into(),
@@ -438,8 +463,13 @@ finally:
         req.timeout = Duration::from_secs(15);
         match sandbox.exec_stream(&profile, req, cancel).await {
             Ok(res) => {
+                let list_secrets = self.all_secret_values(ctx).await;
+                let list_refs: Vec<&str> = list_secrets.iter().map(String::as_str).collect();
                 if res.exit_code != 0 || res.timed_out || res.cancelled {
-                    let stderr_safe = redact_sensitive_text(&String::from_utf8_lossy(&res.stderr));
+                    let stderr_safe = redact_sensitive_text_with_secrets(
+                        &String::from_utf8_lossy(&res.stderr),
+                        &list_refs,
+                    );
                     return ToolCallOutcome {
                         mcp_server: Some("sandbox".into()),
                         canonical_tool_id: BUILTIN_FILE_LIST.into(),
@@ -460,7 +490,10 @@ finally:
                         park_run_status: None,
                     };
                 }
-                let text = String::from_utf8_lossy(&res.stdout);
+                let text = redact_sensitive_text_with_secrets(
+                    &String::from_utf8_lossy(&res.stdout),
+                    &list_refs,
+                );
                 let entries: Vec<String> = text
                     .lines()
                     .map(str::trim)
@@ -481,7 +514,9 @@ finally:
                 }
             }
             Err(e) => {
-                let safe_msg = redact_sensitive_text(&e.to_string());
+                let list_secrets = self.all_secret_values(ctx).await;
+                let list_refs: Vec<&str> = list_secrets.iter().map(String::as_str).collect();
+                let safe_msg = redact_sensitive_text_with_secrets(&e.to_string(), &list_refs);
                 ToolCallOutcome {
                     mcp_server: Some("sandbox".into()),
                     canonical_tool_id: BUILTIN_FILE_LIST.into(),
@@ -569,7 +604,9 @@ finally:
                 park_run_status: None,
             },
             Err(e) => {
-                let safe_msg = redact_sensitive_text(&e.to_string());
+                let w_secrets = self.all_secret_values(ctx).await;
+                let w_refs: Vec<&str> = w_secrets.iter().map(String::as_str).collect();
+                let safe_msg = redact_sensitive_text_with_secrets(&e.to_string(), &w_refs);
                 ToolCallOutcome {
                     mcp_server: Some("sandbox".into()),
                     canonical_tool_id: BUILTIN_FILE_WRITE.into(),
@@ -861,38 +898,13 @@ finally:
                 .await
             {
                 Ok(res) => {
-                    // Classify broker envelope & extract typed counts STRICTLY BEFORE redaction
-                    // so short exact-secret bearers (e.g. `"count"`, `"unknown"`) can never corrupt
-                    // JSON keys or status strings before settlement!
+                    // Classify broker envelope, extract HTTP status & typed counts STRICTLY BEFORE
+                    // redaction so short exact-secret bearers (e.g. `"status"`, `"http"`, `"count"`,
+                    // `"unknown"`) can never hide a 409 conflict or corrupt JSON keys before settlement!
                     let envelope = classify_broker_envelope(&res.output);
                     let raw_mutations = extract_broker_mutation_count(&res.output);
                     let raw_outbound = extract_broker_outbound_count(&res.output);
-                    let embedded_status = res
-                        .output
-                        .get("http_status")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u16::try_from(n).ok())
-                        .filter(|&c| (400..=599).contains(&c));
-
-                    if let Ok(mut meta_map) = self.final_reply_broker_meta.lock() {
-                        meta_map.insert(
-                            claim_id.clone(),
-                            BrokerEnvelopeMeta {
-                                verdict: envelope,
-                                mutation_count: raw_mutations,
-                                outbound_count: raw_outbound,
-                            },
-                        );
-                    }
-
-                    let mut safe_out = sanitize_safe_output_with_secrets(&res.output, &secret_refs);
-                    let receipts = extract_and_scrub_receipts(&mut safe_out);
-                    if let Some(first_rcpt) = receipts.first()
-                        && let Some(obj) = safe_out.as_object_mut()
-                    {
-                        obj.entry("receipt_id".to_string())
-                            .or_insert_with(|| Value::String(first_rcpt.clone()));
-                    }
+                    let embedded_status = extract_embedded_http_status(&res.output);
                     let partial_batch = envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
                     let envelope_failed = envelope == BrokerEnvelopeVerdict::UpstreamFailed;
                     let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse
@@ -908,6 +920,29 @@ finally:
                         Some(200) | None => embedded_status.or(res.http_status),
                         other => other,
                     };
+
+                    if let Ok(mut meta_map) = self.final_reply_broker_meta.lock() {
+                        meta_map.insert(
+                            claim_id.clone(),
+                            BrokerEnvelopeMeta {
+                                verdict: envelope,
+                                mutation_count: raw_mutations,
+                                outbound_count: raw_outbound,
+                                http_status: detected_status,
+                                not_sent,
+                                ambiguous,
+                            },
+                        );
+                    }
+
+                    let mut safe_out = sanitize_safe_output_with_secrets(&res.output, &secret_refs);
+                    let receipts = extract_and_scrub_receipts(&mut safe_out);
+                    if let Some(first_rcpt) = receipts.first()
+                        && let Some(obj) = safe_out.as_object_mut()
+                    {
+                        obj.entry("receipt_id".to_string())
+                            .or_insert_with(|| Value::String(first_rcpt.clone()));
+                    }
                     ToolCallOutcome {
                         mcp_server: Some(res.pack_id),
                         canonical_tool_id: res.canonical_tool_id,
@@ -942,6 +977,23 @@ finally:
                             | petunia_mcp::McpError::ToolNotFound(_)
                             | petunia_mcp::McpError::PackNotFound(_)
                     );
+                    if let Ok(mut meta_map) = self.final_reply_broker_meta.lock() {
+                        meta_map.insert(
+                            claim_id.clone(),
+                            BrokerEnvelopeMeta {
+                                verdict: if not_sent {
+                                    BrokerEnvelopeVerdict::UpstreamFailed
+                                } else {
+                                    BrokerEnvelopeVerdict::AmbiguousOrPartial
+                                },
+                                mutation_count: None,
+                                outbound_count: None,
+                                http_status: None,
+                                not_sent,
+                                ambiguous: !not_sent,
+                            },
+                        );
+                    }
                     ToolCallOutcome {
                         mcp_server: Some(tool.pack_id),
                         canonical_tool_id: tool.canonical_tool_id,
@@ -1005,7 +1057,7 @@ finally:
         {
             Ok(d) => d,
             Err(e) => {
-                let safe = redact_sensitive_text(&e.to_string());
+                let safe = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
                 return ToolCallOutcome {
                     mcp_server: Some(tool.pack_id),
                     canonical_tool_id: tool.canonical_tool_id,
@@ -1027,13 +1079,16 @@ finally:
                 safe_output,
                 external_receipt_id,
             } => {
-                let mut out = safe_output.unwrap_or_else(|| {
-                    json!({
-                        "deduplicated": true,
-                        "effect_claim_id": effect_claim_id,
-                        "receipt_id": external_receipt_id,
-                    })
-                });
+                let mut out = sanitize_safe_output_with_secrets(
+                    &safe_output.unwrap_or_else(|| {
+                        json!({
+                            "deduplicated": true,
+                            "effect_claim_id": effect_claim_id,
+                            "receipt_id": external_receipt_id,
+                        })
+                    }),
+                    &secret_refs,
+                );
                 if let Some(ref rcpt) = external_receipt_id
                     && let Some(obj) = out.as_object_mut()
                 {
@@ -1189,16 +1244,11 @@ finally:
                     outbound_count,
                 ) = match call_res {
                     Ok(res) => {
-                        // Classify envelope & extract typed counts STRICTLY BEFORE redaction!
+                        // Classify envelope, extract HTTP status & typed counts STRICTLY BEFORE redaction!
                         let envelope = classify_broker_envelope(&res.output);
                         let raw_mutations = extract_broker_mutation_count(&res.output);
                         let raw_outbound = extract_broker_outbound_count(&res.output);
-                        let embedded_status = res
-                            .output
-                            .get("http_status")
-                            .and_then(Value::as_u64)
-                            .and_then(|n| u16::try_from(n).ok())
-                            .filter(|&c| (400..=599).contains(&c));
+                        let embedded_status = extract_embedded_http_status(&res.output);
 
                         let mut cleaned =
                             sanitize_safe_output_with_secrets(&res.output, &secret_refs);
@@ -1329,7 +1379,7 @@ finally:
                     )
                     .await
                 {
-                    let safe_db = redact_sensitive_text(&db_err.to_string());
+                    let safe_db = redact_sensitive_text_with_secrets(&db_err.to_string(), &secret_refs);
                     return ToolCallOutcome {
                         mcp_server: Some(tool.pack_id),
                         canonical_tool_id: tool.canonical_tool_id,
@@ -1608,8 +1658,25 @@ pub fn extract_broker_outbound_count(safe_out: &Value) -> Option<i32> {
         })
 }
 
+/// Extracts an embedded HTTP error status (`400..=599`) from top-level or nested broker
+/// envelope fields strictly BEFORE secret redaction runs.
+pub fn extract_embedded_http_status(raw: &Value) -> Option<u16> {
+    let parse_code = |v: Option<&Value>| -> Option<u16> {
+        let v = v?;
+        let n = v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+        let code = u16::try_from(n).ok()?;
+        (400..=599).contains(&code).then_some(code)
+    };
+    parse_code(raw.get("http_status"))
+        .or_else(|| parse_code(raw.get("work_outcome").and_then(|w| w.get("http_status"))))
+        .or_else(|| parse_code(raw.get("delivery").and_then(|d| d.get("http_status"))))
+}
+
 /// Classifies structured smart-broker (`broker_passthrough`) envelopes so failed or unknown
-/// nested delivery/work outcomes NEVER masquerade as `RespondedSuccess`.
+/// nested delivery/work outcomes (or embedded 4xx/5xx `http_status`) NEVER masquerade as
+/// `RespondedSuccess`.
 pub fn classify_broker_envelope(safe_out: &Value) -> BrokerEnvelopeVerdict {
     let norm = |opt: Option<&Value>| -> Option<String> {
         opt.and_then(Value::as_str)
@@ -1653,7 +1720,8 @@ pub fn classify_broker_envelope(safe_out: &Value) -> BrokerEnvelopeVerdict {
     let any_failed = is_failed(&work_status)
         || is_failed(&deliv_status)
         || is_failed(&top_status)
-        || safe_out.get("ok").and_then(Value::as_bool) == Some(false);
+        || safe_out.get("ok").and_then(Value::as_bool) == Some(false)
+        || extract_embedded_http_status(safe_out).is_some();
     if any_failed {
         let partial_effect = is_mutated(&work_status)
             || is_mutated(&deliv_status)

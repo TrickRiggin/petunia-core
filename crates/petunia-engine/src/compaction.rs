@@ -7,10 +7,10 @@ use petunia_db::{
 };
 use petunia_providers::{collect_turn_stream_bounded, ModelProvider, TurnRequest};
 use petunia_types::{
-    redact_sensitive_text, sanitize_safe_output, wrap_untrusted_content, CallKind,
-    CallOutcomeStatus, CanonicalMessage, CanonicalRole, CompactionConfig, CompactionSummary,
-    ContentBlock, ModelOrigin, ModelSpec, NormalizedUsage, PinnedState, PricingTable,
-    TranscriptRole, UserScope,
+    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets, wrap_untrusted_content,
+    CallKind, CallOutcomeStatus, CanonicalMessage, CanonicalRole, CompactionConfig,
+    CompactionSummary, ContentBlock, ModelOrigin, ModelSpec, NormalizedUsage, PinnedState,
+    PricingTable, TranscriptRole, UserScope,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -363,7 +363,11 @@ pub async fn maybe_compact_window(
     deadline: Option<Instant>,
     cancel: CancellationToken,
     force: bool,
+    extra_secrets: &[String],
 ) -> Result<CompactionOutcome, EngineError> {
+    let mut all_secrets = db.redaction_secrets();
+    all_secrets.extend(extra_secrets.iter().cloned());
+    let secret_refs: Vec<&str> = all_secrets.iter().map(String::as_str).collect();
     if !compaction_cfg.enabled && !force {
         return Ok(CompactionOutcome::Skipped);
     }
@@ -526,7 +530,7 @@ Preserve exact IDs, file paths, receipt IDs, and user instructions. Do not inven
         Ok(s) => s,
         Err(e) => {
             let latency_ms = started.elapsed().as_millis() as i32;
-            let safe_err = redact_sensitive_text(&e.to_string());
+            let safe_err = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
             let usage = e
                 .partial_usage()
                 .cloned()
@@ -621,13 +625,13 @@ Preserve exact IDs, file paths, receipt IDs, and user instructions. Do not inven
         return Ok(CompactionOutcome::Cancelled);
     }
     if let Some(err) = collected.error {
-        return Ok(CompactionOutcome::Failed(redact_sensitive_text(
-            &err.to_string(),
-        )));
+        return Ok(CompactionOutcome::Failed(
+            redact_sensitive_text_with_secrets(&err.to_string(), &secret_refs),
+        ));
     }
 
     let summary_val = match parse_validated_summary(&collected.text) {
-        Ok(v) => sanitize_safe_output(&v),
+        Ok(v) => sanitize_safe_output_with_secrets(&v, &secret_refs),
         Err(reason) => return Ok(CompactionOutcome::Failed(reason)),
     };
 

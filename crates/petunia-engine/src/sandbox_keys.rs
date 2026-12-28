@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use async_trait::async_trait;
-use petunia_db::PetuniaDb;
+use petunia_db::{DbError, PetuniaDb, ProfileKeyResolution};
 use petunia_sandbox::{
     decrypt_profile_private_key, encrypt_profile_private_key, parse_ed25519_private_key,
     Ed25519Keypair, PreparedEnrollmentKey, ProfileKeyProvider, SandboxError, SshPrivateKey,
@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 /// Production Postgres-backed `ProfileKeyProvider` (`SPEC.md` §§4, 7.1):
 /// - Looks up active users by `sandbox_profile`.
-/// - Lazily generates an Ed25519 keypair, encrypts the private key PEM with AES-256-GCM
-///   (AAD bound to `sandbox_profile`), and atomically persists `(sandbox_ssh_private_key_enc,
-///   sandbox_ssh_public_key)` so concurrent workers converge on one durable keypair.
+/// - Atomically coordinates keypair generation, staging (`compat_pending_profile_keys`), and
+///   commitment (`users`) under one per-profile Postgres advisory lock so concurrent multi-replica
+///   enrollments and workers ALWAYS converge on one single Ed25519 keypair.
 /// - Rejects missing or disabled users fail-closed with `SandboxError::AuthFailed`.
 pub struct DbProfileKeyProvider {
     db: PetuniaDb,
@@ -40,7 +40,9 @@ impl ProfileKeyProvider for DbProfileKeyProvider {
             .db
             .get_user_ssh_key_by_profile(profile)
             .await
-            .map_err(|e| SandboxError::Unavailable(format!("DB lookup for sandbox profile failed: {e}")))?
+            .map_err(|e| {
+                SandboxError::Unavailable(format!("DB lookup for sandbox profile failed: {e}"))
+            })?
         else {
             return Err(SandboxError::AuthFailed(format!(
                 "no active user found for sandbox profile {profile}"
@@ -52,43 +54,23 @@ impl ProfileKeyProvider for DbProfileKeyProvider {
             return parse_ed25519_private_key(&pem);
         }
 
-        // Coordinate with `compat_pending_profile_keys` BEFORE generating a new keypair so a
-        // worker never generates a conflicting keypair for an existing keyless user whose
-        // enrollment staged & provisioned a key before committing `users`!
-        let (staged_enc, staged_pub) = if let Some(pending) = self
-            .db
-            .get_pending_profile_key(profile)
-            .await
-            .map_err(|e| {
-                SandboxError::Unavailable(format!(
-                    "DB lookup for pending sandbox key failed for {profile}: {e}"
-                ))
-            })? {
-            pending
-        } else {
-            let kp = Ed25519Keypair::generate()?;
-            let enc_priv = encrypt_profile_private_key(
-                &self.master_secret,
-                profile,
-                &kp.private_key_openssh,
-            )?;
-            self.db
-                .get_or_insert_pending_profile_key(profile, &enc_priv, &kp.public_key_openssh)
-                .await
-                .map_err(|e| {
-                    SandboxError::Unavailable(format!(
-                        "failed to stage pending sandbox SSH keypair for {profile}: {e}"
-                    ))
-                })?
-        };
+        // Single atomic transaction under `pg_advisory_xact_lock(petunia_profile_ssh_key:<profile>)`:
+        // promotes any already-staged pending enrollment key OR commits our newly generated
+        // candidate keypair into `users`, guaranteeing 100% convergence with concurrent enrollments!
+        let kp = Ed25519Keypair::generate()?;
+        let cand_enc =
+            encrypt_profile_private_key(&self.master_secret, profile, &kp.private_key_openssh)?;
         let (winning_enc, _winning_pub) = self
             .db
-            .store_user_ssh_key_if_missing(profile, &staged_enc, &staged_pub)
+            .store_user_ssh_key_if_missing(profile, &cand_enc, &kp.public_key_openssh)
             .await
-            .map_err(|e| {
-                SandboxError::Unavailable(format!(
-                    "failed to persist sandbox SSH keypair for {profile}: {e}"
-                ))
+            .map_err(|e| match e {
+                DbError::NotFound(_) => {
+                    SandboxError::AuthFailed(format!("no active user found for sandbox profile {profile}"))
+                }
+                other => SandboxError::Unavailable(format!(
+                    "failed to persist sandbox SSH keypair for {profile}: {other}"
+                )),
             })?;
         let pem = decrypt_profile_private_key(&self.master_secret, profile, &winning_enc)?;
         parse_ed25519_private_key(&pem)
@@ -98,61 +80,80 @@ impl ProfileKeyProvider for DbProfileKeyProvider {
         &self,
         profile: &str,
     ) -> Result<PreparedEnrollmentKey, SandboxError> {
+        // Fast-path check for already-committed active users (avoids generating throwaway Ed25519
+        // keypairs on repeated idempotent enrollments).
         if let Some(existing) = self
             .db
             .get_user_by_sandbox_profile(profile)
             .await
-            .map_err(|e| SandboxError::Unavailable(format!("DB lookup for sandbox profile failed: {e}")))?
+            .map_err(|e| {
+                SandboxError::Unavailable(format!("DB lookup for sandbox profile failed: {e}"))
+            })?
         {
             if existing.status != petunia_types::UserStatus::Active {
                 return Err(SandboxError::AuthFailed("user_disabled".into()));
             }
-            if let Some((_, Some(_enc_priv), Some(pub_k))) = self
+            if let Some((_, Some(enc_priv), Some(pub_k))) = self
                 .db
                 .get_user_ssh_key_by_profile(profile)
                 .await
-                .map_err(|e| SandboxError::Unavailable(format!("DB lookup for sandbox key failed: {e}")))?
+                .map_err(|e| {
+                    SandboxError::Unavailable(format!("DB lookup for sandbox key failed: {e}"))
+                })?
             {
+                let _ = decrypt_profile_private_key(&self.master_secret, profile, &enc_priv)?;
                 return Ok(PreparedEnrollmentKey {
                     public_key_openssh: pub_k,
                     pending_encrypted_key: None,
                 });
             }
         }
-        // Check for a previously staged pending encrypted keypair so a crash between
-        // `sandbox.provision()` and user enrollment commit recovers cleanly with the identical
-        // public key (never stranding the profile behind the sandbox's key-rotation guard!).
-        if let Some((enc_priv, pub_k)) = self
-            .db
-            .get_pending_profile_key(profile)
-            .await
-            .map_err(|e| SandboxError::Unavailable(format!("DB lookup for pending sandbox key failed: {e}")))?
-        {
-            // Verify decryption before presenting to sandbox.
-            let _ = decrypt_profile_private_key(&self.master_secret, profile, &enc_priv)?;
-            return Ok(PreparedEnrollmentKey {
-                public_key_openssh: pub_k.clone(),
-                pending_encrypted_key: Some((enc_priv, pub_k)),
-            });
-        }
 
-        // Generate, AES-256-GCM encrypt, and stage in `compat_pending_profile_keys` (WITHOUT
-        // inserting or modifying `users`!). Concurrent replicas converge on one winning keypair.
+        // Single atomic advisory-locked transaction checking `users` -> `compat_pending_profile_keys`
+        // -> staging candidate (WITHOUT creating/modifying `users`), closing the TOCTOU window
+        // against concurrent multi-replica enrollments and worker key promotions!
         let kp = Ed25519Keypair::generate()?;
-        let enc_priv =
+        let cand_enc =
             encrypt_profile_private_key(&self.master_secret, profile, &kp.private_key_openssh)?;
-        let (winning_enc, winning_pub) = self
+        match self
             .db
-            .get_or_insert_pending_profile_key(profile, &enc_priv, &kp.public_key_openssh)
+            .get_or_stage_profile_ssh_key(profile, &cand_enc, &kp.public_key_openssh)
             .await
-            .map_err(|e| {
-                SandboxError::Unavailable(format!(
-                    "failed to stage pending sandbox SSH keypair for {profile}: {e}"
-                ))
-            })?;
-        Ok(PreparedEnrollmentKey {
-            public_key_openssh: winning_pub.clone(),
-            pending_encrypted_key: Some((winning_enc, winning_pub)),
-        })
+        {
+            Ok(ProfileKeyResolution::UserCommitted {
+                encrypted_private_key,
+                public_key,
+            }) => {
+                let _ = decrypt_profile_private_key(
+                    &self.master_secret,
+                    profile,
+                    &encrypted_private_key,
+                )?;
+                Ok(PreparedEnrollmentKey {
+                    public_key_openssh: public_key,
+                    pending_encrypted_key: None,
+                })
+            }
+            Ok(ProfileKeyResolution::PendingStaged {
+                encrypted_private_key,
+                public_key,
+            }) => {
+                let _ = decrypt_profile_private_key(
+                    &self.master_secret,
+                    profile,
+                    &encrypted_private_key,
+                )?;
+                Ok(PreparedEnrollmentKey {
+                    public_key_openssh: public_key.clone(),
+                    pending_encrypted_key: Some((encrypted_private_key, public_key)),
+                })
+            }
+            Err(DbError::Conflict(code)) if code == "user_disabled" => {
+                Err(SandboxError::AuthFailed("user_disabled".into()))
+            }
+            Err(e) => Err(SandboxError::Unavailable(format!(
+                "failed to stage pending sandbox SSH keypair for {profile}: {e}"
+            ))),
+        }
     }
 }

@@ -23,9 +23,9 @@ use petunia_db::{
 };
 use petunia_sandbox::{ProfileKeyProvider, SandboxBackend};
 use petunia_types::{
-    canonical_json_sha256, redact_sensitive_text, redact_sensitive_text_with_secrets,
-    sanitize_safe_output_with_secrets, sandbox_profile_for_email, sha256_hex, Authority,
-    PetuniaConfig, UserStatus,
+    canonical_json_sha256, normalize_bearer_secret, redact_sensitive_text,
+    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets,
+    sandbox_profile_for_email, sha256_hex, Authority, PetuniaConfig, UserStatus,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -69,6 +69,19 @@ impl CompatHermesState {
         root_api_key: String,
     ) -> Result<Self, CompatAuthError> {
         validate_root_api_key(&root_api_key)?;
+        // Register root key + all env-resolved MCP pack bearer tokens directly on `db` so even
+        // standalone/split-DB `CompatHermesState` instances scrub short tokens on ingress, errors,
+        // GET runs, and `/api/sessions/<id>/messages` (`SPEC.md` §10.3).
+        let mut init_secrets = vec![root_api_key.clone()];
+        for pack in &config.mcp_packs {
+            if let Some(env_name) = pack.bearer_token_env.as_deref()
+                && let Ok(raw) = std::env::var(env_name)
+                && let Some(norm) = normalize_bearer_secret(&raw)
+            {
+                init_secrets.push(norm);
+            }
+        }
+        db.register_redaction_secrets(init_secrets);
         let max_concurrent_runs = config.compat.hermes_runs.max_concurrent_runs;
         Ok(Self {
             db,
@@ -79,6 +92,25 @@ impl CompatHermesState {
             max_concurrent_runs,
             enroll_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn redact_text(&self, text: &str) -> String {
+        let db_secrets = self.db.redaction_secrets();
+        let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        redact_sensitive_text_with_secrets(text, &refs)
+    }
+
+    fn json_error(&self, status: StatusCode, code: &str, message: &str) -> Response {
+        (
+            status,
+            Json(json!({
+                "error": {
+                    "code": code,
+                    "message": self.redact_text(message),
+                }
+            })),
+        )
+            .into_response()
     }
 
     fn enroll_lock_for_profile(&self, profile: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -124,8 +156,8 @@ impl CompatHermesState {
                 ));
             }
             Err(e) => {
-                warn!(error = %redact_sensitive_text(&e.to_string()), "compat profile lookup failed");
-                return Err(json_error(
+                warn!(error = %self.redact_text(&e.to_string()), "compat profile lookup failed");
+                return Err(self.json_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "database_unavailable",
                     "profile lookup failed",
@@ -265,7 +297,7 @@ async fn health_detailed(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "invalid root bearer token");
     }
     if let Err(e) = state.db.health_check().await {
-        warn!(error = %redact_sensitive_text(&e.to_string()), "compat /health/detailed DB check failed");
+        warn!(error = %state.redact_text(&e.to_string()), "compat /health/detailed DB check failed");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"status": "unhealthy", "database": "error"})),
@@ -276,7 +308,7 @@ async fn health_detailed(
         match sb.health().await {
             Ok(_) => "ok",
             Err(e) => {
-                warn!(error = %redact_sensitive_text(&e.to_string()), "compat /health/detailed sandbox check failed");
+                warn!(error = %state.redact_text(&e.to_string()), "compat /health/detailed sandbox check failed");
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({"status": "unhealthy", "database": "ok", "sandbox": "error"})),
@@ -412,8 +444,8 @@ async fn ensure_profile_enroll(
         }
         Ok(_) => {}
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat pre-enroll user lookup failed");
-            return json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat pre-enroll user lookup failed");
+            return state.json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "enrollment_failed",
                 "failed to verify user enrollment state",
@@ -445,10 +477,10 @@ async fn ensure_profile_enroll(
             Err(e) => {
                 warn!(
                     profile = %profile,
-                    error = %redact_sensitive_text(&e.to_string()),
+                    error = %state.redact_text(&e.to_string()),
                     "failed to prepare profile SSH key during compat enrollment"
                 );
-                return json_error(
+                return state.json_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "sandbox_key_error",
                     "failed to prepare profile SSH identity",
@@ -461,10 +493,10 @@ async fn ensure_profile_enroll(
         {
             warn!(
                 profile = %profile,
-                error = %redact_sensitive_text(&e.to_string()),
+                error = %state.redact_text(&e.to_string()),
                 "sandbox provision failed during compat enrollment; zero DB changes committed"
             );
-            return json_error(
+            return state.json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sandbox_provision_failed",
                 "sandbox profile provisioning failed",
@@ -482,15 +514,23 @@ async fn ensure_profile_enroll(
     {
         Ok(u) => u,
         Err(DbError::Conflict(code)) if code == "user_disabled" => {
-            return json_error(
+            return state.json_error(
                 StatusCode::CONFLICT,
                 "user_disabled",
                 "user is disabled and cannot be enrolled",
             );
         }
+        Err(DbError::Conflict(code)) if code == "sandbox_ssh_key_mismatch" => {
+            warn!(profile = %profile, "compat enrollment detected conflicting sandbox SSH key; failing closed");
+            return state.json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sandbox_ssh_key_mismatch",
+                "sandbox SSH identity mismatch; retry enrollment",
+            );
+        }
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat enroll_compat_user failed");
-            return json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat enroll_compat_user failed");
+            return state.json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "enrollment_failed",
                 "failed to persist user enrollment",
@@ -559,7 +599,7 @@ async fn submit_profile_run(
     };
     for key in body_obj.keys() {
         if !ALLOWED_SUBMIT_FIELDS.contains(&key.as_str()) {
-            return json_error(
+            return state.json_error(
                 StatusCode::BAD_REQUEST,
                 "unsupported_field",
                 &format!("field '{key}' is not permitted on compat run submission"),
@@ -702,8 +742,8 @@ async fn submit_profile_run(
         }
         Err(DbError::Forbidden(msg)) => json_error(StatusCode::FORBIDDEN, "user_disabled", &msg),
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat submit_run failed");
-            json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat submit_run failed");
+            state.json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "submit_failed",
                 "failed to submit compat run",
@@ -738,8 +778,8 @@ async fn get_profile_run(
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "run_not_found", "run not found"),
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat get_run failed");
-            json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat get_run failed");
+            state.json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "run_lookup_failed",
                 "failed to fetch run status",
@@ -774,8 +814,8 @@ async fn stop_profile_run(
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "run_not_found", "run not found"),
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat stop_run failed");
-            json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat stop_run failed");
+            state.json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "stop_failed",
                 "failed to stop run",
@@ -840,8 +880,8 @@ async fn resolve_profile_unknown(
             json_error(StatusCode::CONFLICT, &code, msg)
         }
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat resolve-unknown failed");
-            json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat resolve-unknown failed");
+            state.json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "resolve_failed",
                 "failed to resolve unknown execution",
@@ -884,8 +924,8 @@ async fn get_profile_session_messages(
             .into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "session_not_found", "session not found"),
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat session lookup failed");
-            json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat session lookup failed");
+            state.json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session_lookup_failed",
                 "failed to fetch session",
@@ -932,8 +972,8 @@ async fn get_profile_session_usage(
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "session_not_found", "session not found"),
         Err(e) => {
-            warn!(error = %redact_sensitive_text(&e.to_string()), "compat session usage failed");
-            json_error(
+            warn!(error = %state.redact_text(&e.to_string()), "compat session usage failed");
+            state.json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session_lookup_failed",
                 "failed to fetch session usage",

@@ -205,6 +205,82 @@ pub fn sanitize_safe_output_with_secrets(
     }
 }
 
+/// Strips any accidental leading `"Bearer "` prefix from a raw bearer token secret so
+/// HTTP clients never send `Bearer Bearer <token>` and redaction matches the bare token.
+pub fn normalize_bearer_secret(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.eq_ignore_ascii_case("bearer") {
+        ""
+    } else if trimmed.len() >= 7
+        && trimmed[..6].eq_ignore_ascii_case("bearer")
+        && trimmed.as_bytes()[6].is_ascii_whitespace()
+    {
+        trimmed[6..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// Scrubs ONLY exact runtime secret values (without touching legitimate sensitive-named
+/// provider fields like opaque `signature` or `encrypted_content` unless they literally
+/// contain an exact secret) from a JSON value.
+pub fn scrub_exact_secrets_in_json(
+    value: &serde_json::Value,
+    exact_secrets: &[&str],
+) -> serde_json::Value {
+    let mut ordered: Vec<&str> = exact_secrets
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if ordered.is_empty() {
+        return value.clone();
+    }
+    ordered.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    ordered.dedup();
+    scrub_exact_secrets_json_inner(value, &ordered)
+}
+
+fn scrub_exact_secrets_json_inner(
+    value: &serde_json::Value,
+    ordered_secrets: &[&str],
+) -> serde_json::Value {
+    let replace_str = |raw: &str| -> String {
+        let mut s = raw.to_string();
+        for secret in ordered_secrets {
+            if s.contains(secret) {
+                s = s.replace(secret, "[REDACTED]");
+            }
+        }
+        s
+    };
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    replace_str(k),
+                    scrub_exact_secrets_json_inner(v, ordered_secrets),
+                );
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|v| scrub_exact_secrets_json_inner(v, ordered_secrets))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => serde_json::Value::String(replace_str(s)),
+        other => other.clone(),
+    }
+}
+
 /// Scrubs raw bearer tokens, known provider/context-handle key prefixes, PEM blocks,
 /// AND any caller-supplied exact runtime secret values (of ANY non-empty length, longest-first)
 /// from arbitrary text.
@@ -388,6 +464,37 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                             j += 1;
                         }
                         if j > val_start {
+                            let first_tok = &s[val_start..j];
+                            // Handle `Authorization: Bearer <short-or-long-token>` (and Basic/Token/Digest)
+                            // so unquoted multi-part auth headers NEVER redact only the word `"Bearer"`
+                            // and leave a short (<8 char) credential exposed!
+                            if key.eq_ignore_ascii_case("authorization")
+                                && (first_tok.eq_ignore_ascii_case("bearer")
+                                    || first_tok.eq_ignore_ascii_case("basic")
+                                    || first_tok.eq_ignore_ascii_case("token")
+                                    || first_tok.eq_ignore_ascii_case("digest"))
+                            {
+                                let mut k = j;
+                                while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                                    k += 1;
+                                }
+                                let cred_start = k;
+                                while k < bytes.len()
+                                    && !bytes[k].is_ascii_whitespace()
+                                    && !matches!(
+                                        bytes[k],
+                                        b',' | b';' | b'&' | b'}' | b']' | b')' | b'"' | b'\''
+                                    )
+                                {
+                                    k += 1;
+                                }
+                                if k > cred_start {
+                                    out.push_str(&s[i..cred_start]);
+                                    out.push_str("[REDACTED]");
+                                    i = k;
+                                    continue;
+                                }
+                            }
                             out.push_str(&s[i..val_start]);
                             out.push_str("[REDACTED]");
                             i = j;
@@ -692,6 +799,27 @@ mod tests {
         let clean_multi = redact_sensitive_text(multi_ws);
         assert!(!clean_multi.contains("multi_space_secret_999"));
         assert!(!clean_multi.contains("dXNlcjpwYXNzMTIz"));
+
+        // Unquoted `Authorization: Bearer <short_token>` (<8 chars!) MUST scrub the credential
+        // rather than redacting only the word `"Bearer"` and leaving the short token raw!
+        let short_auth = "upstream rejected header Authorization: Bearer tok7chr\nX-Req: ok";
+        let clean_short_auth = redact_sensitive_text(short_auth);
+        assert!(!clean_short_auth.contains("tok7chr"), "leaked short bearer: {clean_short_auth}");
+        assert!(clean_short_auth.contains("X-Req: ok"));
+
+        let short_auth_multi = "Authorization:  Basic   ab12cd";
+        let clean_short_basic = redact_sensitive_text(short_auth_multi);
+        assert!(!clean_short_basic.contains("ab12cd"), "leaked short basic: {clean_short_basic}");
+
+        // `scrub_exact_secrets_in_json` scrubs exact secrets while preserving opaque signatures!
+        let opaque = json!({"encrypted_content": "legit_blob_xyz", "summary": "leaked tok7chr"});
+        let clean_opaque = scrub_exact_secrets_in_json(&opaque, &["tok7chr"]);
+        assert_eq!(clean_opaque["encrypted_content"], "legit_blob_xyz");
+        assert_eq!(clean_opaque["summary"], "leaked [REDACTED]");
+
+        assert_eq!(normalize_bearer_secret("Bearer  abc1234 "), Some("abc1234".into()));
+        assert_eq!(normalize_bearer_secret("  tok7chr "), Some("tok7chr".into()));
+        assert_eq!(normalize_bearer_secret("Bearer   "), None);
 
         // Receipt ID validation rejects secrets & injection payloads while keeping clean IDs!
         assert_eq!(sanitize_receipt_id("rcpt_abc-123.45"), Some("rcpt_abc-123.45".into()));

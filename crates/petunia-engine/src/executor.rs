@@ -17,11 +17,11 @@ use petunia_db::{
 use petunia_mcp::strip_locked_arguments_from_value;
 use petunia_providers::{collect_turn_stream_bounded, ProviderError, ProviderRegistry, TurnRequest};
 use petunia_types::{
-    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text_with_secrets,
-    sanitize_safe_output, sanitize_safe_output_with_secrets, sha256_hex, Authority, CallKind,
-    CallOutcomeStatus, ContentBlock, EffectClass, ModelSpec, NormalizedUsage, OwnershipMode,
-    PetuniaConfig, RequestStatus, RunKind, RunStatus, SignalType, TranscriptRole, UserScope,
-    UserStatus,
+    canonical_json_sha256, collect_locked_secret_values, normalize_bearer_secret,
+    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets,
+    scrub_exact_secrets_in_json, sha256_hex, Authority, CallKind, CallOutcomeStatus, ContentBlock,
+    EffectClass, ModelSpec, NormalizedUsage, OwnershipMode, PetuniaConfig, RequestStatus, RunKind,
+    RunStatus, SignalType, TranscriptRole, UserScope, UserStatus,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -199,6 +199,14 @@ impl RunExecutor {
         tools: Arc<dyn ToolExecutor>,
     ) -> Self {
         petunia_types::install_safe_panic_hook();
+        let env_secrets: Vec<String> = config
+            .mcp_packs
+            .iter()
+            .filter_map(|p| p.bearer_token_env.as_deref())
+            .filter_map(|env_name| std::env::var(env_name).ok())
+            .filter_map(|raw| normalize_bearer_secret(&raw))
+            .collect();
+        db.register_redaction_secrets(env_secrets);
         Self {
             db,
             config,
@@ -465,6 +473,9 @@ impl RunExecutor {
                 .await?;
 
             {
+                let mut compact_secrets = vec![run_context_handle.clone()];
+                compact_secrets.extend(self.tools.redaction_secrets().await);
+                compact_secrets.extend(self.db.redaction_secrets());
                 let compact_abort = ScopedTurnAbort::new(
                     self.db.clone(),
                     lease.run_id,
@@ -488,6 +499,7 @@ impl RunExecutor {
                     Some(run_deadline),
                     compact_abort.token(),
                     false,
+                    &compact_secrets,
                 )
                 .await
                 {
@@ -900,6 +912,15 @@ impl RunExecutor {
 
             let safe_final_text =
                 redact_sensitive_text_with_secrets(&collected.text, &turn_secret_refs);
+            let scrub_sig = |sig: &Option<String>| -> Option<String> {
+                sig.as_deref().map(|s| {
+                    if redact_sensitive_text_with_secrets(s, &turn_secret_refs) == s {
+                        s.to_string()
+                    } else {
+                        redact_sensitive_text_with_secrets(s, &turn_secret_refs)
+                    }
+                })
+            };
             let sanitized_blocks: Vec<ContentBlock> = collected
                 .blocks
                 .iter()
@@ -909,7 +930,7 @@ impl RunExecutor {
                         thought_signature,
                     } => ContentBlock::Text {
                         text: redact_sensitive_text_with_secrets(text, &turn_secret_refs),
-                        thought_signature: thought_signature.clone(),
+                        thought_signature: scrub_sig(thought_signature),
                     },
                     ContentBlock::ToolCall {
                         call_id,
@@ -924,9 +945,29 @@ impl RunExecutor {
                             .map(|p| scrub_call_id(p, &turn_secret_refs)),
                         name: name.clone(),
                         arguments: sanitize_safe_output_with_secrets(arguments, &turn_secret_refs),
-                        thought_signature: thought_signature.clone(),
+                        thought_signature: scrub_sig(thought_signature),
                     },
-                    other => other.clone(),
+                    ContentBlock::ToolResult {
+                        call_id,
+                        provider_call_id,
+                        tool_name,
+                        is_error,
+                        content,
+                    } => ContentBlock::ToolResult {
+                        call_id: scrub_call_id(call_id, &turn_secret_refs),
+                        provider_call_id: provider_call_id
+                            .as_deref()
+                            .map(|p| scrub_call_id(p, &turn_secret_refs)),
+                        tool_name: tool_name.clone(),
+                        is_error: *is_error,
+                        content: sanitize_safe_output_with_secrets(content, &turn_secret_refs),
+                    },
+                    ContentBlock::OpaqueReasoning { origin, raw } => {
+                        ContentBlock::OpaqueReasoning {
+                            origin: origin.clone(),
+                            raw: scrub_exact_secrets_in_json(raw, &turn_secret_refs),
+                        }
+                    }
                 })
                 .collect();
 
@@ -937,12 +978,16 @@ impl RunExecutor {
             };
             let blocks_json = serde_json::to_value(&sanitized_blocks)
                 .map_err(|e| EngineError::Invariant(e.to_string()))?;
+            let safe_provider_req_id = collected
+                .provider_request_id
+                .as_deref()
+                .map(|r| redact_sensitive_text_with_secrets(r, &turn_secret_refs));
             let provider_meta = json!({
                 "origin": model_spec.origin(),
                 "provider": model_spec.provider,
                 "api_protocol": model_spec.api_protocol.as_str(),
                 "model": collected.served_model,
-                "provider_request_id": collected.provider_request_id,
+                "provider_request_id": safe_provider_req_id,
                 "request_prefix_hash": prefix.system_hash,
             });
             let est = (blocks_json.to_string().len() / 4).max(1) as i32;
@@ -1071,6 +1116,7 @@ impl RunExecutor {
             };
             let mut locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
             locked_secrets.extend(self.tools.redaction_secrets().await);
+            locked_secrets.extend(self.db.redaction_secrets());
             let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
 
             let mut classified = Vec::with_capacity(tool_calls.len());
@@ -1431,13 +1477,16 @@ impl RunExecutor {
                             external_receipt_id,
                             safe_output,
                         } => {
-                            let mut out = safe_output.unwrap_or_else(|| {
-                                json!({
-                                    "deduplicated": true,
-                                    "effect_claim_id": effect_claim_id,
-                                    "reason": "final reply already delivered for this request",
-                                })
-                            });
+                            let mut out = sanitize_safe_output_with_secrets(
+                                &safe_output.unwrap_or_else(|| {
+                                    json!({
+                                        "deduplicated": true,
+                                        "effect_claim_id": effect_claim_id,
+                                        "reason": "final reply already delivered for this request",
+                                    })
+                                }),
+                                &secret_refs,
+                            );
                             if let Some(obj) = out.as_object_mut() {
                                 obj.insert("deduplicated".to_string(), Value::Bool(true));
                                 obj.entry("effect_claim_id".to_string())
@@ -1549,6 +1598,48 @@ impl RunExecutor {
                                 out.effect_claim_id = Some(effect_claim_id.clone());
                             }
                             let pre_meta = self.tools.take_final_reply_broker_meta(&effect_claim_id);
+                            // Extract dispatch tag, broker verdict & HTTP status STRICTLY BEFORE
+                            // secret redaction so short exact-secret bearers (e.g. `"status"`,
+                            // `"http"`, `"dispatch"`) can NEVER mask an HTTP 409 conflict or
+                            // `not_sent`/`partial_batch` outcome!
+                            let raw_dispatch_tag: Option<String> = out
+                                .safe_error
+                                .as_ref()
+                                .and_then(|e| e.get("dispatch_outcome"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let raw_http_status: Option<u16> = pre_meta
+                                .and_then(|m| m.http_status)
+                                .or_else(|| {
+                                    out.safe_error
+                                        .as_ref()
+                                        .and_then(|e| e.get("http_status"))
+                                        .and_then(Value::as_u64)
+                                        .and_then(|n| u16::try_from(n).ok())
+                                })
+                                .or_else(|| {
+                                    crate::composite_tools::extract_embedded_http_status(
+                                        &out.output,
+                                    )
+                                });
+                            let raw_envelope = pre_meta
+                                .map(|m| m.verdict)
+                                .unwrap_or_else(|| {
+                                    crate::composite_tools::classify_broker_envelope(&out.output)
+                                });
+                            let raw_mutations = match pre_meta {
+                                Some(m) => m.mutation_count,
+                                None => crate::composite_tools::extract_broker_mutation_count(
+                                    &out.output,
+                                ),
+                            };
+                            let raw_outbound = match pre_meta {
+                                Some(m) => m.outbound_count,
+                                None => crate::composite_tools::extract_broker_outbound_count(
+                                    &out.output,
+                                ),
+                            };
+
                             let mut safe_out_val =
                                 sanitize_safe_output_with_secrets(&out.output, &secret_refs);
                             let safe_err_val = out
@@ -1583,24 +1674,19 @@ impl RunExecutor {
                                     Err(e) => return Err(e.into()),
                                 }
                             } else {
-                                let dispatch_tag = safe_err_val
-                                    .as_ref()
-                                    .and_then(|e| e.get("dispatch_outcome"))
-                                    .and_then(Value::as_str);
-                                let not_sent = dispatch_tag == Some("not_sent");
-                                // Prefer pre-redaction broker envelope verdict & typed counts when
-                                // executed via `CompositeToolExecutor`, preventing short exact-secret
-                                // bearers (e.g. `"count"`, `"unknown"`) from altering settlement!
-                                let envelope = pre_meta
-                                    .map(|m| m.verdict)
-                                    .unwrap_or_else(|| {
-                                        crate::composite_tools::classify_broker_envelope(&safe_out_val)
-                                    });
-                                let partial_batch = dispatch_tag == Some("partial_batch")
-                                    || envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
+                                let not_sent = pre_meta
+                                    .map(|m| m.not_sent)
+                                    .unwrap_or_else(|| raw_dispatch_tag.as_deref() == Some("not_sent"));
+                                let partial_batch = raw_dispatch_tag.as_deref()
+                                    == Some("partial_batch")
+                                    || raw_envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
+                                let ambiguous = pre_meta.map(|m| m.ambiguous).unwrap_or(false)
+                                    || partial_batch
+                                    || out.park_run_status
+                                        == Some(RunStatus::ReconciliationRequired);
                                 let envelope_failed =
-                                    envelope == BrokerEnvelopeVerdict::UpstreamFailed;
-                                if partial_batch && out.park_run_status.is_none() {
+                                    raw_envelope == BrokerEnvelopeVerdict::UpstreamFailed;
+                                if ambiguous && out.park_run_status.is_none() {
                                     out.park_run_status = Some(RunStatus::ReconciliationRequired);
                                     out.status = "reconciliation_required".to_string();
                                     out.is_error = true;
@@ -1608,49 +1694,25 @@ impl RunExecutor {
                                     out.status = "failed".to_string();
                                     out.is_error = true;
                                 }
-                                let detected_http = safe_err_val
-                                    .as_ref()
-                                    .and_then(|e| e.get("http_status"))
-                                    .and_then(Value::as_u64)
-                                    .and_then(|n| u16::try_from(n).ok())
-                                    .or_else(|| {
-                                        safe_out_val
-                                            .get("http_status")
-                                            .and_then(Value::as_u64)
-                                            .and_then(|n| u16::try_from(n).ok())
-                                            .filter(|&c| (400..=599).contains(&c))
-                                    });
                                 let attempt_outcome = if partial_batch {
                                     ClaimAttemptOutcome::PartialBatch
-                                } else if out.park_run_status
-                                    == Some(RunStatus::ReconciliationRequired)
-                                {
+                                } else if ambiguous {
                                     ClaimAttemptOutcome::SentNoResponse
                                 } else if not_sent {
                                     ClaimAttemptOutcome::NotSent
                                 } else if out.is_error || envelope_failed {
                                     ClaimAttemptOutcome::RespondedError {
-                                        http_status: detected_http,
+                                        http_status: raw_http_status,
                                     }
                                 } else {
                                     ClaimAttemptOutcome::RespondedSuccess
                                 };
                                 let succeeded_cleanly =
                                     attempt_outcome == ClaimAttemptOutcome::RespondedSuccess;
-                                let actual_mutations = match pre_meta {
-                                    Some(m) => m.mutation_count,
-                                    None => crate::composite_tools::extract_broker_mutation_count(
-                                        &safe_out_val,
-                                    ),
-                                }
-                                .or_else(|| succeeded_cleanly.then_some(1));
-                                let outbound_cnt = match pre_meta {
-                                    Some(m) => m.outbound_count,
-                                    None => crate::composite_tools::extract_broker_outbound_count(
-                                        &safe_out_val,
-                                    ),
-                                }
-                                .or_else(|| succeeded_cleanly.then_some(1));
+                                let actual_mutations = raw_mutations
+                                    .or_else(|| succeeded_cleanly.then_some(1));
+                                let outbound_cnt = raw_outbound
+                                    .or_else(|| succeeded_cleanly.then_some(1));
                                 let gk = if ownership_mode == OwnershipMode::Engine {
                                     guard_info.as_ref().and_then(|g| g.guard_key.as_deref())
                                 } else {
@@ -1814,6 +1876,7 @@ impl RunExecutor {
                     &outcome.output,
                     outcome.is_error,
                     result_byte_cap,
+                    &locked_secrets,
                 )
                 .await;
                 let safe_output = projected.safe_output;
@@ -1936,6 +1999,8 @@ impl RunExecutor {
         shutdown_token: &CancellationToken,
         cancel_wakeup: Arc<Notify>,
     ) -> Result<OverflowAction, EngineError> {
+        let mut compact_secrets = self.tools.redaction_secrets().await;
+        compact_secrets.extend(self.db.redaction_secrets());
         let compact_abort = ScopedTurnAbort::new(
             self.db.clone(),
             lease.run_id,
@@ -1959,6 +2024,7 @@ impl RunExecutor {
             Some(run_deadline),
             compact_abort.token(),
             true,
+            &compact_secrets,
         )
         .await
         {
@@ -2032,6 +2098,10 @@ impl RunExecutor {
         let mut audits = Vec::with_capacity(calls.len());
         let mut result_blocks = Vec::with_capacity(calls.len());
 
+        let mut rec_secrets = self.tools.redaction_secrets().await;
+        rec_secrets.extend(self.db.redaction_secrets());
+        let rec_secret_refs: Vec<&str> = rec_secrets.iter().map(String::as_str).collect();
+
         for (call_id, prov_id, name, args) in calls {
             let (canon, eff) = self.tools.classify_tool(&name).await;
             let locked_keys = self
@@ -2047,14 +2117,23 @@ impl RunExecutor {
                 "reason": "previous worker crashed before tool results were recorded; do not assume write succeeded without checking state",
                 "tool": name,
             });
-            let unique_tc_id = format!("{}_{}_{}_recover", lease.run_id.simple(), crash_turn, call_id);
+            let safe_call_id = scrub_call_id(&call_id, &rec_secret_refs);
+            let safe_prov_id = prov_id
+                .as_deref()
+                .map(|p| scrub_call_id(p, &rec_secret_refs));
+            let unique_tc_id = format!(
+                "{}_{}_{}_recover",
+                lease.run_id.simple(),
+                crash_turn,
+                safe_call_id
+            );
             audits.push(ToolCallAuditRecord {
                 tool_call_id: unique_tc_id,
                 turn_index: crash_turn,
                 mcp_server: None,
                 canonical_tool_id: canon,
                 external_tool_name: name.clone(),
-                arguments: sanitize_safe_output(&effective_args),
+                arguments: sanitize_safe_output_with_secrets(&effective_args, &rec_secret_refs),
                 arguments_sha256: canonical_json_sha256(&effective_args),
                 effect_class: eff,
                 status: "aborted_synthetic".to_string(),
@@ -2065,8 +2144,8 @@ impl RunExecutor {
                 duration_ms: Some(0),
             });
             result_blocks.push(ContentBlock::ToolResult {
-                call_id,
-                provider_call_id: prov_id,
+                call_id: safe_call_id,
+                provider_call_id: safe_prov_id,
                 tool_name: name,
                 is_error: true,
                 content: safe_out,

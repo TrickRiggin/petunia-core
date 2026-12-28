@@ -8,8 +8,8 @@ use petunia_db::transcripts::ToolCallAuditRecord;
 use petunia_db::{PetuniaDb, RecordUsageInput, RunLease};
 use petunia_providers::{collect_turn_stream_bounded, ProviderRegistry, TurnRequest};
 use petunia_types::{
-    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text,
-    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets, sha256_hex, Authority,
+    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text_with_secrets,
+    sanitize_safe_output_with_secrets, scrub_exact_secrets_in_json, sha256_hex, Authority,
     CallKind, CallOutcomeStatus, CanonicalMessage, CanonicalRole, ContentBlock, EffectClass,
     NormalizedUsage, PetuniaConfig, RunKind, RunStatus, ToolDefinition, TranscriptRole,
 };
@@ -289,6 +289,8 @@ impl SubagentRunner {
             return Ok(existing);
         }
         // Fail closed if Postgres budget totals cannot be read (never silently zero spent budget!).
+        let db_secrets = self.db.redaction_secrets();
+        let db_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         let (prior_tokens, prior_cost, prior_unpriced) = self
             .db
             .subagent_usage_totals_for_parent(parent_run_id)
@@ -296,7 +298,7 @@ impl SubagentRunner {
             .map_err(|e| {
                 format!(
                     "failed to load parent subagent usage budget (fail-closed): {}",
-                    redact_sensitive_text(&e.to_string())
+                    redact_sensitive_text_with_secrets(&e.to_string(), &db_refs)
                 )
             })?;
         let budget = Arc::new(SharedSubagentBudget::new(
@@ -1171,6 +1173,10 @@ async fn run_single_subagent(
             .collect();
 
         let safe_text = redact_sensitive_text_with_secrets(&collected.text, &secret_refs);
+        let scrub_sig = |sig: &Option<String>| -> Option<String> {
+            sig.as_deref()
+                .map(|s| redact_sensitive_text_with_secrets(s, &secret_refs))
+        };
         let sanitized_blocks: Vec<ContentBlock> = collected
             .blocks
             .iter()
@@ -1180,7 +1186,7 @@ async fn run_single_subagent(
                     thought_signature,
                 } => ContentBlock::Text {
                     text: redact_sensitive_text_with_secrets(text, &secret_refs),
-                    thought_signature: thought_signature.clone(),
+                    thought_signature: scrub_sig(thought_signature),
                 },
                 ContentBlock::ToolCall {
                     call_id,
@@ -1195,9 +1201,27 @@ async fn run_single_subagent(
                         .map(|p| crate::tools::scrub_call_id(p, &secret_refs)),
                     name: name.clone(),
                     arguments: sanitize_safe_output_with_secrets(arguments, &secret_refs),
-                    thought_signature: thought_signature.clone(),
+                    thought_signature: scrub_sig(thought_signature),
                 },
-                other => other.clone(),
+                ContentBlock::ToolResult {
+                    call_id,
+                    provider_call_id,
+                    tool_name,
+                    is_error,
+                    content,
+                } => ContentBlock::ToolResult {
+                    call_id: crate::tools::scrub_call_id(call_id, &secret_refs),
+                    provider_call_id: provider_call_id
+                        .as_deref()
+                        .map(|p| crate::tools::scrub_call_id(p, &secret_refs)),
+                    tool_name: tool_name.clone(),
+                    is_error: *is_error,
+                    content: sanitize_safe_output_with_secrets(content, &secret_refs),
+                },
+                ContentBlock::OpaqueReasoning { origin, raw } => ContentBlock::OpaqueReasoning {
+                    origin: origin.clone(),
+                    raw: scrub_exact_secrets_in_json(raw, &secret_refs),
+                },
             })
             .collect();
 
@@ -1426,6 +1450,7 @@ async fn run_single_subagent(
                 &outcome.output,
                 outcome.is_error,
                 config.compaction.max_tool_result_bytes_mcp,
+                &locked_secrets,
             )
             .await;
 

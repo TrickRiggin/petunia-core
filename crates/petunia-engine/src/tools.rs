@@ -65,13 +65,18 @@ pub enum BrokerEnvelopeVerdict {
     UpstreamFailed,
 }
 
-/// Pre-redaction broker envelope verdict & typed mutation/outbound counts extracted from a raw
-/// MCP response before secret redaction runs.
+/// Pre-redaction broker envelope verdict, HTTP status, dispatch boundary state & typed
+/// mutation/outbound counts extracted from a raw MCP response strictly BEFORE secret redaction
+/// runs, so short bearer tokens (e.g. `"status"`, `"http"`, `"count"`, `"unknown"`) can NEVER
+/// hide a 409 conflict or distort settlement!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrokerEnvelopeMeta {
     pub verdict: BrokerEnvelopeVerdict,
     pub mutation_count: Option<i32>,
     pub outbound_count: Option<i32>,
+    pub http_status: Option<u16>,
+    pub not_sent: bool,
+    pub ambiguous: bool,
 }
 
 /// Deterministically replaces a `call_id` or `provider_call_id` containing an exact secret or
@@ -200,9 +205,11 @@ pub async fn project_and_cap_tool_output(
     output: &Value,
     is_error: bool,
     max_bytes: usize,
+    extra_secrets: &[String],
 ) -> ProjectedToolOutput {
     let mut locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
     locked_secrets.extend(executor.redaction_secrets().await);
+    locked_secrets.extend(extra_secrets.iter().cloned());
     let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
     let sanitized = sanitize_safe_output_with_secrets(output, &secret_refs);
     if is_error {
