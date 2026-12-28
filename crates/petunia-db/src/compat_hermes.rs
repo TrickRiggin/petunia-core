@@ -98,6 +98,30 @@ pub struct CompatSessionCounters {
     pub model: String,
 }
 
+/// Determines the active `(execution_generation, effective_resolved_outcome)` for a compat run.
+/// A historical `resolved_outcome` applies ONLY to the exact `(execution_generation, lease_epoch)`
+/// that was acknowledged; if the run was reopened and executed at a newer generation or lease epoch,
+/// `effective_resolved_outcome` is `None` so any new ambiguity is surfaced cleanly as `"unknown"`
+/// with an advanced `execution_generation`!
+fn effective_generation_and_resolution(
+    db_gen: i32,
+    resolved_gen: Option<i32>,
+    resolved_lease_epoch: Option<i64>,
+    resolved_outcome: Option<&str>,
+    run_lease_epoch: i64,
+) -> (i32, Option<&str>) {
+    match (resolved_gen, resolved_lease_epoch, resolved_outcome) {
+        (Some(rg), Some(re), Some(out)) if rg == db_gen => {
+            if run_lease_epoch > re {
+                (db_gen.saturating_add(1), None)
+            } else {
+                (db_gen, Some(out))
+            }
+        }
+        _ => (db_gen, None),
+    }
+}
+
 fn map_hermes_status(
     run_status: &str,
     lease_expired: bool,
@@ -167,8 +191,9 @@ impl PetuniaDb {
         // 1. Idempotency check FIRST (before taking global concurrency gate so replays never 429).
         let existing = sqlx::query(
             "SELECT c.compat_run_id, c.run_id, c.request_id, c.payload_sha256,
-                    c.session_id, c.admission_id, c.execution_generation, c.resolved_outcome,
-                    r.status AS run_status,
+                    c.session_id, c.admission_id, c.execution_generation,
+                    c.resolved_generation, c.resolved_lease_epoch, c.resolved_outcome,
+                    r.status AS run_status, r.lease_epoch AS run_lease_epoch,
                     (r.status = 'running' AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= clock_timestamp())) AS lease_expired,
                     EXISTS (
                         SELECT 1 FROM run_signals s
@@ -208,12 +233,23 @@ impl PetuniaDb {
             let run_status: String = row.get("run_status");
             let lease_expired: bool = row.get("lease_expired");
             let has_pending_cancel: bool = row.get("has_pending_cancel");
+            let db_gen: i32 = row.get("execution_generation");
+            let resolved_gen: Option<i32> = row.get("resolved_generation");
+            let resolved_epoch: Option<i64> = row.get("resolved_lease_epoch");
             let resolved_outcome: Option<String> = row.get("resolved_outcome");
+            let run_lease_epoch: i64 = row.get("run_lease_epoch");
+            let (eff_gen, active_resolved) = effective_generation_and_resolution(
+                db_gen,
+                resolved_gen,
+                resolved_epoch,
+                resolved_outcome.as_deref(),
+                run_lease_epoch,
+            );
             let mapped = map_hermes_status(
                 &run_status,
                 lease_expired,
                 has_pending_cancel,
-                resolved_outcome.as_deref(),
+                active_resolved,
             );
             tx.commit().await?;
             return Ok(CompatSubmitOutcome::Replayed(CompatSubmitAccepted {
@@ -222,7 +258,7 @@ impl PetuniaDb {
                 request_id: row.get("request_id"),
                 session_id: row.get("session_id"),
                 admission_id: row.get("admission_id"),
-                execution_generation: row.get("execution_generation"),
+                execution_generation: eff_gen,
                 status: mapped,
                 replayed: true,
             }));
@@ -398,8 +434,10 @@ impl PetuniaDb {
     ) -> Result<Option<CompatRunView>, DbError> {
         let row = sqlx::query(
             "SELECT c.compat_run_id, c.run_id, c.request_id, c.profile, c.user_email,
-                    c.session_id, c.admission_id, c.execution_generation, c.resolved_outcome,
-                    r.status AS run_status, r.final_output, r.error AS safe_error,
+                    c.session_id, c.admission_id, c.execution_generation,
+                    c.resolved_generation, c.resolved_lease_epoch, c.resolved_outcome,
+                    r.status AS run_status, r.lease_epoch AS run_lease_epoch,
+                    r.final_output, r.error AS safe_error,
                     (r.status = 'running' AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= clock_timestamp())) AS lease_expired,
                     EXISTS (
                         SELECT 1 FROM run_signals s
@@ -426,12 +464,23 @@ impl PetuniaDb {
         let run_status: String = row.get("run_status");
         let lease_expired: bool = row.get("lease_expired");
         let has_pending_cancel: bool = row.get("has_pending_cancel");
+        let db_gen: i32 = row.get("execution_generation");
+        let resolved_gen: Option<i32> = row.get("resolved_generation");
+        let resolved_epoch: Option<i64> = row.get("resolved_lease_epoch");
         let resolved_outcome: Option<String> = row.get("resolved_outcome");
+        let run_lease_epoch: i64 = row.get("run_lease_epoch");
+        let (eff_gen, active_resolved) = effective_generation_and_resolution(
+            db_gen,
+            resolved_gen,
+            resolved_epoch,
+            resolved_outcome.as_deref(),
+            run_lease_epoch,
+        );
         let status = map_hermes_status(
             &run_status,
             lease_expired,
             has_pending_cancel,
-            resolved_outcome.as_deref(),
+            active_resolved,
         );
 
         // Aggregate ONLY non-unavailable `ai_usage` rows so `usage_status = 'unavailable'` never
@@ -509,7 +558,7 @@ impl PetuniaDb {
             user_email: row.get("user_email"),
             session_id: row.get("session_id"),
             admission_id: row.get("admission_id"),
-            execution_generation: row.get("execution_generation"),
+            execution_generation: eff_gen,
             status,
             output: row.get("final_output"),
             safe_error: row.get("safe_error"),
@@ -654,7 +703,8 @@ impl PetuniaDb {
         // Acquire row locks FIRST without evaluating `clock_timestamp()` in the same statement!
         let row = sqlx::query(
             "SELECT c.run_id, c.request_id, c.admission_id, c.execution_generation,
-                    c.resolved_outcome, r.status AS run_status
+                    c.resolved_generation, c.resolved_lease_epoch, c.resolved_outcome,
+                    r.status AS run_status, r.lease_epoch AS run_lease_epoch
              FROM compat_hermes_runs c
              JOIN runs r ON r.run_id = c.run_id
              WHERE c.profile = $1 AND c.compat_run_id = $2
@@ -668,7 +718,18 @@ impl PetuniaDb {
 
         let db_admission: String = row.get("admission_id");
         let db_gen: i32 = row.get("execution_generation");
-        if db_admission != admission_id || db_gen != execution_generation {
+        let resolved_gen: Option<i32> = row.get("resolved_generation");
+        let resolved_epoch: Option<i64> = row.get("resolved_lease_epoch");
+        let resolved_outcome: Option<String> = row.get("resolved_outcome");
+        let mut run_lease_epoch: i64 = row.get("run_lease_epoch");
+        let (eff_gen, active_resolved) = effective_generation_and_resolution(
+            db_gen,
+            resolved_gen,
+            resolved_epoch,
+            resolved_outcome.as_deref(),
+            run_lease_epoch,
+        );
+        if db_admission != admission_id || eff_gen != execution_generation {
             tx.commit().await?;
             return Err(DbError::Conflict("admission_mismatch".into()));
         }
@@ -693,7 +754,16 @@ impl PetuniaDb {
             return Err(DbError::Conflict("unknown_execution".into()));
         }
 
-        let existing_outcome: Option<String> = row.get("resolved_outcome");
+        if let Some(prev) = active_resolved {
+            // Exact idempotent replay for an already-settled `(eff_gen, run_lease_epoch)`.
+            tx.commit().await?;
+            return Ok(CompatResolveReceipt {
+                compat_run_id: compat_run_id.to_string(),
+                admission_id: db_admission,
+                execution_generation: eff_gen,
+                outcome: prev.to_string(),
+            });
+        }
 
         let outcome = match run_status.as_str() {
             "completed" => "completed",
@@ -723,6 +793,7 @@ impl PetuniaDb {
                 .await?;
 
                 if run_status == "running" {
+                    run_lease_epoch += 1;
                     if has_reconciliation_claim {
                         // Preserve `SPEC.md` §6.3 invariant: any run with an ambiguous/stranded
                         // claim MUST settle to `reconciliation_required` so operator reconciliation
@@ -732,12 +803,13 @@ impl PetuniaDb {
                              SET status = 'reconciliation_required',
                                  lease_owner = NULL,
                                  lease_expires_at = NULL,
-                                 lease_epoch = lease_epoch + 1,
+                                 lease_epoch = $2,
                                  completed_at = NULL,
                                  updated_at = clock_timestamp()
                              WHERE run_id = $1",
                         )
                         .bind(run_id)
+                        .bind(run_lease_epoch)
                         .execute(&mut *tx)
                         .await?;
 
@@ -755,13 +827,14 @@ impl PetuniaDb {
                              SET status = 'failed',
                                  lease_owner = NULL,
                                  lease_expires_at = NULL,
-                                 lease_epoch = lease_epoch + 1,
+                                 lease_epoch = $2,
                                  error = COALESCE(error, '{\"code\":\"hermes_unknown_resolved\"}'::jsonb),
                                  completed_at = COALESCE(completed_at, clock_timestamp()),
                                  updated_at = clock_timestamp()
                              WHERE run_id = $1",
                         )
                         .bind(run_id)
+                        .bind(run_lease_epoch)
                         .execute(&mut *tx)
                         .await?;
 
@@ -779,29 +852,43 @@ impl PetuniaDb {
             }
         };
 
-        let final_outcome = if let Some(prev) = existing_outcome {
-            prev
-        } else {
-            sqlx::query(
-                "UPDATE compat_hermes_runs
-                 SET resolved_unknown_at = clock_timestamp(),
-                     resolved_outcome = $2,
-                     updated_at = clock_timestamp()
-                 WHERE compat_run_id = $1",
-            )
-            .bind(compat_run_id)
-            .bind(outcome)
-            .execute(&mut *tx)
-            .await?;
-            outcome.to_string()
-        };
+        // Append strictly immutable per-generation audit record BEFORE updating latest pointer!
+        sqlx::query(
+            "INSERT INTO compat_hermes_resolutions (
+                compat_run_id, admission_id, execution_generation, settled_lease_epoch, outcome
+             ) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(compat_run_id)
+        .bind(&db_admission)
+        .bind(eff_gen)
+        .bind(run_lease_epoch)
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE compat_hermes_runs
+             SET execution_generation = $2,
+                 resolved_generation = $2,
+                 resolved_lease_epoch = $3,
+                 resolved_unknown_at = clock_timestamp(),
+                 resolved_outcome = $4,
+                 updated_at = clock_timestamp()
+             WHERE compat_run_id = $1",
+        )
+        .bind(compat_run_id)
+        .bind(eff_gen)
+        .bind(run_lease_epoch)
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(CompatResolveReceipt {
             compat_run_id: compat_run_id.to_string(),
             admission_id: db_admission,
-            execution_generation: db_gen,
-            outcome: final_outcome,
+            execution_generation: eff_gen,
+            outcome: outcome.to_string(),
         })
     }
 
@@ -964,10 +1051,15 @@ fn project_visible_message_content(content: &Value) -> Option<Value> {
                 Some(Value::Array(visible))
             }
         }
-        Value::Object(obj) => obj
-            .get("text")
-            .and_then(Value::as_str)
-            .map(|text| Value::String(redact_sensitive_text(text))),
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("text") {
+                obj.get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| Value::String(redact_sensitive_text(text)))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

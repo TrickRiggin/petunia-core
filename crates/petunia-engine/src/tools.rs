@@ -164,7 +164,8 @@ pub async fn project_and_cap_tool_output(
     is_error: bool,
     max_bytes: usize,
 ) -> ProjectedToolOutput {
-    let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+    let mut locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+    locked_secrets.extend(executor.redaction_secrets().await);
     let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
     let sanitized = sanitize_safe_output_with_secrets(output, &secret_refs);
     if is_error {

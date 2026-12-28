@@ -93,14 +93,40 @@ impl ProfileKeyProvider for DbProfileKeyProvider {
                 });
             }
         }
-        // Generate and encrypt strictly in memory without mutating `users`; the caller persists
-        // `(enc_priv, pub_openssh)` atomically ONLY AFTER `SandboxBackend::provision` succeeds!
+        // Check for a previously staged pending encrypted keypair so a crash between
+        // `sandbox.provision()` and user enrollment commit recovers cleanly with the identical
+        // public key (never stranding the profile behind the sandbox's key-rotation guard!).
+        if let Some((enc_priv, pub_k)) = self
+            .db
+            .get_pending_profile_key(profile)
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("DB lookup for pending sandbox key failed: {e}")))?
+        {
+            // Verify decryption before presenting to sandbox.
+            let _ = decrypt_profile_private_key(&self.master_secret, profile, &enc_priv)?;
+            return Ok(PreparedEnrollmentKey {
+                public_key_openssh: pub_k.clone(),
+                pending_encrypted_key: Some((enc_priv, pub_k)),
+            });
+        }
+
+        // Generate, AES-256-GCM encrypt, and stage in `compat_pending_profile_keys` (WITHOUT
+        // inserting or modifying `users`!). Concurrent replicas converge on one winning keypair.
         let kp = Ed25519Keypair::generate()?;
         let enc_priv =
             encrypt_profile_private_key(&self.master_secret, profile, &kp.private_key_openssh)?;
+        let (winning_enc, winning_pub) = self
+            .db
+            .get_or_insert_pending_profile_key(profile, &enc_priv, &kp.public_key_openssh)
+            .await
+            .map_err(|e| {
+                SandboxError::Unavailable(format!(
+                    "failed to stage pending sandbox SSH keypair for {profile}: {e}"
+                ))
+            })?;
         Ok(PreparedEnrollmentKey {
-            public_key_openssh: kp.public_key_openssh.clone(),
-            pending_encrypted_key: Some((enc_priv, kp.public_key_openssh)),
+            public_key_openssh: winning_pub.clone(),
+            pending_encrypted_key: Some((winning_enc, winning_pub)),
         })
     }
 }

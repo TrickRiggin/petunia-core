@@ -162,6 +162,11 @@ impl PetuniaDb {
                 .await?;
             }
 
+            sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+                .bind(&profile)
+                .execute(&mut *tx)
+                .await?;
+
             tx.commit().await?;
             return parse_user_row(&updated);
         }
@@ -184,6 +189,10 @@ impl PetuniaDb {
         .await?;
 
         if let Some(row) = inserted {
+            sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+                .bind(&profile)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return parse_user_row(&row);
         }
@@ -240,8 +249,70 @@ impl PetuniaDb {
             .execute(&mut *tx)
             .await?;
         }
+        sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
+            .bind(&profile)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         parse_user_row(&updated)
+    }
+
+    /// Reads a staged, AES-256-GCM encrypted pending Ed25519 profile keypair if one exists.
+    pub async fn get_pending_profile_key(
+        &self,
+        sandbox_profile: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, DbError> {
+        let row = sqlx::query(
+            "SELECT ssh_private_key_enc, ssh_public_key
+             FROM compat_pending_profile_keys
+             WHERE sandbox_profile = $1",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<Vec<u8>, _>("ssh_private_key_enc"),
+                r.get::<String, _>("ssh_public_key"),
+            )
+        }))
+    }
+
+    /// Atomically stages a pending encrypted Ed25519 profile keypair BEFORE `sandbox.provision()`
+    /// (without touching `users`), returning the winning durable `(enc_priv, pub_key)` so retries
+    /// after process loss or concurrent replicas always present the exact same public key.
+    pub async fn get_or_insert_pending_profile_key(
+        &self,
+        sandbox_profile: &str,
+        encrypted_private_key: &[u8],
+        public_key: &str,
+    ) -> Result<(Vec<u8>, String), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO compat_pending_profile_keys (
+                sandbox_profile, ssh_private_key_enc, ssh_public_key
+             ) VALUES ($1, $2, $3)
+             ON CONFLICT (sandbox_profile) DO NOTHING",
+        )
+        .bind(sandbox_profile)
+        .bind(encrypted_private_key)
+        .bind(public_key)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT ssh_private_key_enc, ssh_public_key
+             FROM compat_pending_profile_keys
+             WHERE sandbox_profile = $1",
+        )
+        .bind(sandbox_profile)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((
+            row.get::<Vec<u8>, _>("ssh_private_key_enc"),
+            row.get::<String, _>("ssh_public_key"),
+        ))
     }
 
     /// Loads encrypted SSH key material for an active user's sandbox profile.

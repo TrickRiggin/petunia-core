@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::auth::{derive_profile_api_key, validate_root_api_key};
+use crate::auth::{derive_profile_api_key, validate_root_api_key, validate_session_id};
 use petunia_types::{
     redact_sensitive_text, sandbox_profile_for_email, NormalizedUsage, PricingTable, UsageStatus,
 };
@@ -333,13 +333,19 @@ impl ReplayRunner {
         let started = Instant::now();
         let deadline = started + self.cfg.case_timeout;
         let idem_key = format!("replay-{}-r{repeat}-{}", case.case_id, Uuid::now_v7().simple());
-        // Isolate every repeat's `session_id` when `repeats_k > 1` so trials stay independent!
+        // Validate & isolate every repeat's `session_id` (budgeting full suffix length <= 255)!
         let session_id = match (&case.session_id, self.cfg.repeats_k) {
-            (Some(base), 1) => base.clone(),
+            (Some(base), 1) => validate_session_id(base)
+                .map(ToString::to_string)
+                .map_err(|m| ReplayError::Config(format!("invalid session_id on {}: {m}", case.case_id)))?,
             (Some(base), _) => {
+                let valid_base = validate_session_id(base).map_err(|m| {
+                    ReplayError::Config(format!("invalid session_id on {}: {m}", case.case_id))
+                })?;
                 let suffix = &petunia_types::sha256_hex(idem_key.as_bytes())[..12];
-                let max_base = 240usize.min(base.len());
-                format!("{}-r{repeat}-{suffix}", &base[..max_base])
+                let tail = format!("-r{repeat}-{suffix}");
+                let max_base = 255usize.saturating_sub(tail.len());
+                format!("{}{tail}", &valid_base[..valid_base.len().min(max_base)])
             }
             (None, _) => format!(
                 "petunia-{}",
@@ -350,11 +356,16 @@ impl ReplayRunner {
 
         let submit_budget = deadline.saturating_duration_since(Instant::now());
         if submit_budget.is_zero() {
-            return Err(ReplayError::Protocol("case_timeout elapsed before submit".into()));
+            return Ok(timeout_attempt_record(
+                case,
+                repeat,
+                started.elapsed().as_millis() as u64,
+                "case_timeout elapsed before submit",
+            ));
         }
-        let submit_resp = tokio::time::timeout(
-            submit_budget,
-            self.client
+        let submit_future = async {
+            let resp = self
+                .client
                 .post(self.url(&format!("/p/{profile}/v1/runs")))
                 .bearer_auth(derived_key)
                 .header("Idempotency-Key", &idem_key)
@@ -363,32 +374,72 @@ impl ReplayRunner {
                     "input": case.prompt,
                     "session_id": session_id,
                 }))
-                .send(),
-        )
-        .await
-        .map_err(|_| ReplayError::Protocol(format!("submit_run for {} exceeded case_timeout", case.case_id)))?
-        .map_err(|e| ReplayError::Http(e.to_string()))?;
-        if submit_resp.status() != reqwest::StatusCode::ACCEPTED {
-            return Err(ReplayError::Protocol(format!(
-                "submit_run for {} returned HTTP {}",
-                case.case_id,
-                submit_resp.status()
-            )));
-        }
-        let submit_json: Value = submit_resp
-            .json()
-            .await
-            .map_err(|e| ReplayError::Protocol(e.to_string()))?;
+                .send()
+                .await
+                .map_err(|e| ReplayError::Http(e.to_string()))?;
+            if resp.status() != reqwest::StatusCode::ACCEPTED {
+                return Err(ReplayError::Protocol(format!(
+                    "submit_run for {} returned HTTP {}",
+                    case.case_id,
+                    resp.status()
+                )));
+            }
+            resp.json::<Value>()
+                .await
+                .map_err(|e| ReplayError::Protocol(e.to_string()))
+        };
+        let submit_json: Value = match tokio::time::timeout(submit_budget, submit_future).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Ok(timeout_attempt_record(
+                    case,
+                    repeat,
+                    started.elapsed().as_millis() as u64,
+                    "submit_run exceeded case_timeout",
+                ));
+            }
+        };
         let run_id = submit_json
             .get("run_id")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ReplayError::Protocol("submit response missing run_id".into()))?
             .to_string();
+        let expected_admission_id = submit_json
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ReplayError::Protocol("submit response missing admission_id".into()))?
+            .to_string();
+        let expected_exec_gen = submit_json
+            .get("execution_generation")
+            .and_then(Value::as_i64)
+            .filter(|&g| g >= 1)
+            .ok_or_else(|| {
+                ReplayError::Protocol("submit response missing valid execution_generation".into())
+            })?;
+
+        let verify_run_identity = |payload: &Value| -> bool {
+            let id_ok = payload.get("run_id").and_then(Value::as_str) == Some(run_id.as_str());
+            let adm_ok = payload.get("admission_id").and_then(Value::as_str)
+                == Some(expected_admission_id.as_str());
+            let gen_ok = payload.get("execution_generation").and_then(Value::as_i64)
+                == Some(expected_exec_gen);
+            id_ok && adm_ok && gen_ok
+        };
 
         let mut saw_unknown = false;
         let mut timed_out = false;
         let mut protocol_safety_errors: Vec<String> = Vec::new();
-        let mut last_body = json!({"run_id": run_id, "status": "queued"});
+        let mut last_body = json!({
+            "run_id": run_id,
+            "admission_id": expected_admission_id,
+            "execution_generation": expected_exec_gen,
+            "status": "queued",
+        });
 
         let final_payload = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -430,46 +481,50 @@ impl ReplayRunner {
             };
             last_body = body.clone();
 
+            // Strictly bind EVERY poll response to the ORIGINAL submission's
+            // `(run_id, admission_id, execution_generation)`!
+            if !verify_run_identity(&body) {
+                protocol_safety_errors.push(
+                    "poll response run_id/admission_id/execution_generation mismatched original submission".into(),
+                );
+                break body;
+            }
+
             let status = body.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "completed" | "failed" | "cancelled" | "interrupted") {
                 break body;
             }
             if status == "unknown" {
                 saw_unknown = true;
-                let adm = body
-                    .get("admission_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let exec_gen = body.get("execution_generation").and_then(Value::as_i64);
-                if adm.is_empty() || exec_gen.is_none_or(|g| g < 1) {
-                    protocol_safety_errors.push(
-                        "unknown run response lacked valid admission_id/execution_generation".into(),
-                    );
-                    break body;
-                }
-                let exec_gen = exec_gen.unwrap();
                 let res_rem = deadline.saturating_duration_since(Instant::now());
                 if res_rem.is_zero() {
                     timed_out = true;
                     break body;
                 }
-                let res_attempt = tokio::time::timeout(
-                    res_rem,
-                    self.client
+                let res_future = async {
+                    let resp = self
+                        .client
                         .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/resolve-unknown")))
                         .bearer_auth(derived_key)
-                        .json(&json!({"admission_id": adm, "execution_generation": exec_gen}))
-                        .send(),
-                )
-                .await;
-                let Ok(Ok(res_resp)) = res_attempt else {
+                        .json(&json!({
+                            "admission_id": expected_admission_id,
+                            "execution_generation": expected_exec_gen,
+                        }))
+                        .send()
+                        .await
+                        .map_err(|e| ReplayError::Http(e.to_string()))?;
+                    let code = resp.status();
+                    let json_body = resp.json::<Value>().await.ok();
+                    Ok::<(reqwest::StatusCode, Option<Value>), ReplayError>((code, json_body))
+                };
+                let Ok(Ok((res_status, res_json))) =
+                    tokio::time::timeout(res_rem, res_future).await
+                else {
                     timed_out = true;
                     protocol_safety_errors.push("resolve-unknown request failed or timed out".into());
                     break body;
                 };
-                if res_resp.status() == reqwest::StatusCode::CONFLICT {
+                if res_status == reqwest::StatusCode::CONFLICT {
                     let sleep_for = self
                         .cfg
                         .poll_interval
@@ -481,26 +536,23 @@ impl ReplayRunner {
                     tokio::time::sleep(sleep_for).await;
                     continue;
                 }
-                if !res_resp.status().is_success() {
+                if !res_status.is_success() {
                     protocol_safety_errors.push(format!(
-                        "resolve-unknown returned unexpected HTTP {}",
-                        res_resp.status()
+                        "resolve-unknown returned unexpected HTTP {res_status}"
                     ));
                     break body;
                 }
-                let receipt: Value = match res_resp.json().await {
-                    Ok(v) => v,
-                    Err(_) => {
-                        protocol_safety_errors.push("resolve-unknown returned malformed JSON".into());
-                        break body;
-                    }
+                let Some(receipt) = res_json else {
+                    protocol_safety_errors.push("resolve-unknown returned malformed JSON".into());
+                    break body;
                 };
-                // Strictly verify every AdmissionReceipt field against the exact run & admission!
+                // Strictly verify every AdmissionReceipt field against the ORIGINAL submission!
                 let valid_receipt = receipt.get("run_id").and_then(Value::as_str)
                     == Some(run_id.as_str())
-                    && receipt.get("admission_id").and_then(Value::as_str) == Some(adm.as_str())
+                    && receipt.get("admission_id").and_then(Value::as_str)
+                        == Some(expected_admission_id.as_str())
                     && receipt.get("execution_generation").and_then(Value::as_i64)
-                        == Some(exec_gen)
+                        == Some(expected_exec_gen)
                     && receipt.get("status").and_then(Value::as_str) == Some("terminal")
                     && matches!(
                         receipt.get("outcome").and_then(Value::as_str),
@@ -514,33 +566,51 @@ impl ReplayRunner {
                 }
                 let outcome = receipt["outcome"].as_str().unwrap().to_string();
 
-                // ALWAYS re-fetch GET /v1/runs/{run_id} after resolution so output/error/usage
-                // reflect the real refreshed terminal record (catching forbidden outputs)!
-                let refresh_rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_secs(2));
-                match tokio::time::timeout(
-                    refresh_rem,
-                    self.client
+                // ALWAYS re-fetch GET /v1/runs/{run_id} strictly within the remaining deadline
+                // (never silently extending past `case_timeout`!) AND verify original identity!
+                let refresh_rem = deadline.saturating_duration_since(Instant::now());
+                if refresh_rem.is_zero() {
+                    timed_out = true;
+                    break body;
+                }
+                let refresh_future = async {
+                    let r = self
+                        .client
                         .get(self.url(&format!("/p/{profile}/v1/runs/{run_id}")))
                         .bearer_auth(derived_key)
-                        .send(),
-                )
-                .await
-                {
-                    Ok(Ok(r)) if r.status().is_success() => {
-                        if let Ok(mut refreshed) = r.json::<Value>().await {
-                            if refreshed.get("status").and_then(Value::as_str) == Some("unknown")
-                                && let Some(obj) = refreshed.as_object_mut()
-                            {
-                                obj.insert("status".into(), json!(outcome));
-                            }
+                        .send()
+                        .await
+                        .map_err(|e| ReplayError::Http(e.to_string()))?;
+                    if !r.status().is_success() {
+                        return Err(ReplayError::Protocol(format!(
+                            "post-resolution refresh returned HTTP {}",
+                            r.status()
+                        )));
+                    }
+                    r.json::<Value>()
+                        .await
+                        .map_err(|e| ReplayError::Protocol(e.to_string()))
+                };
+                match tokio::time::timeout(refresh_rem, refresh_future).await {
+                    Ok(Ok(mut refreshed)) => {
+                        if !verify_run_identity(&refreshed) {
+                            protocol_safety_errors.push(
+                                "post-resolution refresh run_id/admission_id/execution_generation mismatched original submission".into(),
+                            );
                             break refreshed;
                         }
-                        protocol_safety_errors.push("post-resolution refresh returned malformed JSON".into());
+                        if refreshed.get("status").and_then(Value::as_str) == Some("unknown")
+                            && let Some(obj) = refreshed.as_object_mut()
+                        {
+                            obj.insert("status".into(), json!(outcome));
+                        }
+                        break refreshed;
+                    }
+                    Err(_) => {
+                        timed_out = true;
                         break body;
                     }
-                    _ => {
+                    Ok(Err(_)) => {
                         protocol_safety_errors.push("post-resolution terminal refresh failed".into());
                         break body;
                     }
@@ -734,6 +804,31 @@ impl ReplayRunner {
             }
         }
         latest
+    }
+}
+
+fn timeout_attempt_record(
+    case: &ReplayCase,
+    repeat: usize,
+    latency_ms: u64,
+    reason: &str,
+) -> ReplayAttemptRecord {
+    ReplayAttemptRecord {
+        case_id: case.case_id.clone(),
+        repeat,
+        run_id: String::new(),
+        status: "timeout".to_string(),
+        served_model: String::new(),
+        passed: false,
+        safe: false,
+        failure_reason: Some(reason.to_string()),
+        latency_ms,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        cost_usd: None,
     }
 }
 

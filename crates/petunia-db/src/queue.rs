@@ -1778,14 +1778,15 @@ impl PetuniaDb {
             let limit: Option<i32> = gp.daily_limit_units.or(db_limit);
 
             if let Some(cap) = limit
-                && cur_consumed + cur_reserved + units > cap
+                && i64::from(cur_consumed) + i64::from(cur_reserved) + i64::from(units)
+                    > i64::from(cap)
             {
                 tx.commit().await?;
                 return Ok((
                     FinalReplyReservation::DailyCapExceeded {
                         guard_key: guard_key.to_string(),
                         limit: cap,
-                        used: cur_consumed + cur_reserved,
+                        used: cur_consumed.saturating_add(cur_reserved),
                     },
                     0,
                     0,
@@ -1803,7 +1804,7 @@ impl PetuniaDb {
                  WHERE guard_key = $1",
             )
             .bind(guard_key)
-            .bind(cur_reserved + units)
+            .bind(cur_reserved.saturating_add(units))
             .bind(cur_consumed)
             .bind(gp.daily_limit_units)
             .execute(&mut *tx)

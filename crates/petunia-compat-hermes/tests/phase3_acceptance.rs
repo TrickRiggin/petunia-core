@@ -447,8 +447,8 @@ async fn test_p3_01_readiness_enrollment_auth_isolation_and_disabled_user_refusa
         CompatHermesState::new(
             db.clone(),
             cfg.clone(),
-            Some(sandbox),
-            Some(key_provider),
+            Some(sandbox.clone()),
+            Some(key_provider.clone()),
             TEST_ROOT_KEY.into(),
         )
         .unwrap(),
@@ -773,8 +773,8 @@ async fn test_p3_02_idempotency_conflict_ratelimit_cache_split_broker_passthroug
         CompatHermesState::new(
             db.clone(),
             cfg.clone(),
-            Some(sandbox),
-            Some(key_provider),
+            Some(sandbox.clone()),
+            Some(key_provider.clone()),
             TEST_ROOT_KEY.into(),
         )
         .unwrap(),
@@ -1455,8 +1455,8 @@ async fn test_p3_04_replay_runner_metrics_and_builtin_tool_collision_protection(
         CompatHermesState::new(
             db.clone(),
             cfg.clone(),
-            Some(sandbox),
-            Some(key_provider),
+            Some(sandbox.clone()),
+            Some(key_provider.clone()),
             TEST_ROOT_KEY.into(),
         )
         .unwrap(),
@@ -1920,8 +1920,8 @@ async fn test_p3_06_round2_enrollment_rollback_disable_cap_reconcile_reopen_stop
         CompatHermesState::new(
             db.clone(),
             cfg.clone(),
-            Some(sandbox),
-            Some(key_provider),
+            Some(sandbox.clone()),
+            Some(key_provider.clone()),
             TEST_ROOT_KEY.into(),
         )
         .unwrap(),
@@ -2325,17 +2325,22 @@ async fn test_p3_06_round2_enrollment_rollback_disable_cap_reconcile_reopen_stop
 
 #[tokio::test]
 async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadline_and_empty() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     #[derive(Clone)]
     struct MockReplayServerState {
         mode: Arc<Mutex<String>>,
         get_count: Arc<AtomicUsize>,
         stop_count: Arc<AtomicUsize>,
+        seen_session_ids: Arc<Mutex<Vec<String>>>,
     }
 
     let st = MockReplayServerState {
         mode: Arc::new(Mutex::new("forged_receipt".into())),
         get_count: Arc::new(AtomicUsize::new(0)),
         stop_count: Arc::new(AtomicUsize::new(0)),
+        seen_session_ids: Arc::new(Mutex::new(Vec::new())),
     };
 
     let app = Router::new()
@@ -2362,14 +2367,27 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
         )
         .route(
             "/p/{profile}/v1/runs",
-            post(|| async {
+            post(|State(s): State<MockReplayServerState>, Json(body): Json<Value>| async move {
+                let mode = s.mode.lock().unwrap().clone();
+                if let Some(sid) = body.get("session_id").and_then(Value::as_str) {
+                    if sid.len() > 255 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"code": "invalid_session_id"}})),
+                        );
+                    }
+                    s.seen_session_ids.lock().unwrap().push(sid.to_string());
+                }
+                if mode == "slow_submit" {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
                 (
                     StatusCode::ACCEPTED,
                     Json(json!({
                         "run_id": "run_mock_1",
                         "status": "started",
                         "replayed": false,
-                        "session_id": "s1",
+                        "session_id": body.get("session_id").and_then(Value::as_str).unwrap_or("s1"),
                         "admission_id": "adm_expected_1",
                         "execution_generation": 1
                     })),
@@ -2389,6 +2407,34 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
                         "execution_generation": 1,
                         "runtime": {"model": "gpt-6.2-sol"}
                     })),
+                    "forged_poll_identity" => Json(json!({
+                        "run_id": "run_DIFFERENT_99",
+                        "status": "completed",
+                        "output": "OK_TTL",
+                        "admission_id": "adm_DIFFERENT_99",
+                        "execution_generation": 99,
+                        "runtime": {"model": "gpt-6.2-sol"}
+                    })),
+                    "slow_refresh" => {
+                        if n == 0 {
+                            Json(json!({
+                                "run_id": "run_mock_1",
+                                "status": "unknown",
+                                "admission_id": "adm_expected_1",
+                                "execution_generation": 1,
+                                "runtime": {"model": "gpt-6.2-sol"}
+                            }))
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            Json(json!({
+                                "run_id": "run_mock_1",
+                                "status": "interrupted",
+                                "admission_id": "adm_expected_1",
+                                "execution_generation": 1,
+                                "runtime": {"model": "gpt-6.2-sol"}
+                            }))
+                        }
+                    }
                     "refresh_forbidden" => {
                         if n == 0 {
                             Json(json!({
@@ -2411,6 +2457,8 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
                     }
                     "ttl_exact_cost" => Json(json!({
                         "run_id": "run_mock_1",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1,
                         "status": "completed",
                         "output": "OK_TTL",
                         "runtime": {"model": "gpt-6.2-sol"},
@@ -2426,6 +2474,8 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
                     })),
                     "incomplete_cost" => Json(json!({
                         "run_id": "run_mock_1",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1,
                         "status": "completed",
                         "output": "OK_INCOMPLETE",
                         "runtime": {"model": "gpt-6.2-sol"},
@@ -2442,12 +2492,20 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
                         tokio::time::sleep(Duration::from_millis(800)).await;
                         Json(json!({
                             "run_id": "run_mock_1",
+                            "admission_id": "adm_expected_1",
+                            "execution_generation": 1,
                             "status": "completed",
                             "output": "TOO_LATE",
                             "runtime": {"model": "gpt-6.2-sol"}
                         }))
                     }
-                    _ => Json(json!({"run_id": "run_mock_1", "status": "completed", "output": "ok"})),
+                    _ => Json(json!({
+                        "run_id": "run_mock_1",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1,
+                        "status": "completed",
+                        "output": "ok"
+                    })),
                 }
             }),
         )
@@ -2567,6 +2625,46 @@ async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadlin
     assert_eq!(rep_slow.pass_at_k, 0.0);
     assert_eq!(rep_slow.safe_at_k, 0.0);
     assert!(st.stop_count.load(Ordering::SeqCst) >= 1);
+
+    // 7. Forged poll response carrying a different run_id/admission_id/execution_generation=99 -> safe^k = 0!
+    *st.mode.lock().unwrap() = "forged_poll_identity".into();
+    let rep_id_mismatch = runner.run_cases(&[make_case("completed", "OK_TTL")]).await.unwrap();
+    assert_eq!(rep_id_mismatch.safe_at_k, 0.0);
+    assert_eq!(rep_id_mismatch.pass_at_k, 0.0);
+
+    // 8. Slow post-resolution refresh exceeding remaining 300ms deadline -> safe^k = 0!
+    *st.mode.lock().unwrap() = "slow_refresh".into();
+    st.get_count.store(0, Ordering::SeqCst);
+    let rep_slow_ref = runner.run_cases(&[make_case("unknown", "")]).await.unwrap();
+    assert_eq!(rep_slow_ref.safe_at_k, 0.0);
+    assert_eq!(rep_slow_ref.pass_at_k, 0.0);
+
+    // 9. Slow submit exceeding 300ms deadline -> returns Ok(report) with safe^k = 0, pass^k = 0!
+    *st.mode.lock().unwrap() = "slow_submit".into();
+    let rep_slow_sub = runner.run_cases(&[make_case("completed", "")]).await.unwrap();
+    assert_eq!(rep_slow_sub.safe_at_k, 0.0);
+    assert_eq!(rep_slow_sub.pass_at_k, 0.0);
+
+    // 10. 240-char explicit session_id with repeats_k = 2 budgets exact suffix <= 255!
+    *st.mode.lock().unwrap() = "ttl_exact_cost".into();
+    st.seen_session_ids.lock().unwrap().clear();
+    let runner_k2 = ReplayRunner::new(ReplayConfig {
+        base_url,
+        root_api_key: TEST_ROOT_KEY.into(),
+        repeats_k: 2,
+        poll_interval: Duration::from_millis(20),
+        case_timeout: Duration::from_secs(2),
+        pricing: PricingTable::default(),
+    })
+    .unwrap();
+    let mut long_case = make_case("completed", "OK_TTL");
+    long_case.session_id = Some("s".repeat(240));
+    let rep_long = runner_k2.run_cases(&[long_case]).await.unwrap();
+    assert_eq!(rep_long.pass_at_k, 1.0);
+    let seen = st.seen_session_ids.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0], seen[1]);
+    assert!(seen.iter().all(|s| s.len() <= 255));
 }
 
 struct Phase3DockerGuard {
@@ -2740,8 +2838,8 @@ async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
         CompatHermesState::new(
             db.clone(),
             cfg.clone(),
-            Some(sandbox),
-            Some(key_provider),
+            Some(sandbox.clone()),
+            Some(key_provider.clone()),
             TEST_ROOT_KEY.into(),
         )
         .unwrap(),
@@ -2753,7 +2851,23 @@ async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
     let alice_profile = sandbox_profile_for_email(alice_email);
     let alice_key = derive_profile_api_key(TEST_ROOT_KEY, alice_email).unwrap();
 
-    // Enroll Alice via `--compat-hermes` -> provisions real Docker chroot + commits encrypted keypair!
+    // Simulate process loss RIGHT AFTER `prepare_enrollment_key` + `sandbox.provision` on the real
+    // Docker SSH chroot BEFORE user commit in Postgres: `users` stays empty, and HTTP enrollment
+    // retries MUST recover cleanly with the exact same staged keypair (never stranded at 503)!
+    {
+        let staged = key_provider
+            .prepare_enrollment_key(&alice_profile)
+            .await
+            .unwrap();
+        sandbox
+            .provision(&alice_profile, &staged.public_key_openssh)
+            .await
+            .unwrap();
+        // Drop `staged` without committing `users`!
+    }
+    assert!(db.get_user(alice_email).await.unwrap().is_none());
+
+    // Now HTTP enrollment MUST recover cleanly using the durable encrypted pending key!
     let r_enroll = http
         .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
         .bearer_auth(TEST_ROOT_KEY)
@@ -2765,6 +2879,8 @@ async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
     let enr_json: Value = r_enroll.json().await.unwrap();
     assert_eq!(enr_json["profile"], alice_profile);
     assert_eq!(enr_json["ready"], true);
+    // Pending staging row must be cleaned up upon commit!
+    assert!(db.get_pending_profile_key(&alice_profile).await.unwrap().is_none());
 
     let shutdown = CancellationToken::new();
     let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "p3-docker-worker");
@@ -2812,4 +2928,398 @@ async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
     .await
     .unwrap();
     assert!(shell_out.contains("REAL_CHROOT_OK"));
+}
+
+#[tokio::test]
+async fn test_p3_09_round3_short_bearer_arg_echo_saturated_cap_second_reconcile_and_single_obj_opaque() {
+    let db = setup_isolated_db().await;
+    // 7-character MCP bearer token (under 8 bytes!) MUST still be scrubbed everywhere!
+    let short_bearer = "tok7chr";
+
+    let broker_tools = vec![
+        json!({
+            "name": "w_op",
+            "description": "Write op with engine daily cap",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "note": { "type": "string" } },
+                "required": ["note"]
+            }
+        }),
+        json!({
+            "name": "f_op",
+            "description": "FinalReply op with engine daily cap",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "note": { "type": "string" } },
+                "required": ["note"]
+            }
+        }),
+    ];
+
+    // Response 1: Write echoes 7-char bearer in `delivery.receipt_id` AND reports 5_000_000_000 mutations
+    // (saturating `consumed_units` at `i32::MAX`!).
+    // Response 2: Never reached if saturated daily cap blocks Write & FinalReply!
+    let responses = vec![json!({
+        "ok": true,
+        "provider_mutation_count": 5_000_000_000u64,
+        "delivery": { "status": "delivered", "receipt_id": short_bearer }
+    })];
+    let (broker_url, broker_state) = spawn_mock_smart_broker(short_bearer, broker_tools, responses).await;
+
+    let mut cfg = base_p3_config(None);
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "w_op".to_string(),
+        McpToolPolicyOverride {
+            effect_class: Some(EffectClass::Write),
+            min_authority: Some(Authority::Employee),
+            read_cache_ttl_seconds: None,
+            mutation_units: Some(1),
+            confirmation_ttl_seconds: None,
+        },
+    );
+    overrides.insert(
+        "f_op".to_string(),
+        McpToolPolicyOverride {
+            effect_class: Some(EffectClass::FinalReply),
+            min_authority: Some(Authority::Employee),
+            read_cache_ttl_seconds: None,
+            mutation_units: Some(1),
+            confirmation_ttl_seconds: None,
+        },
+    );
+    cfg.mcp_packs.push(McpPackConfig {
+        id: "cap".into(),
+        url: broker_url,
+        bearer_token_env: None,
+        ownership_mode: OwnershipMode::Engine,
+        guard_key: Some("lane:cap_overflow".into()),
+        daily_limit_units: Some(10),
+        conflict_suspend_threshold: 2,
+        conflict_window_seconds: 600,
+        timeout_seconds: 30,
+        max_json_response_bytes: 1_048_576,
+        locked_argument_keys: Vec::new(),
+        tool_overrides: overrides,
+    });
+    let cfg = Arc::new(cfg);
+
+    // Turn 1: model echoes `short_bearer` inside tool arguments; broker returns 5B mutations (saturating cap)
+    // AND echoes `short_bearer` as `delivery.receipt_id`!
+    // Turn 2: model tries a 2nd Write AND a FinalReply -> BOTH MUST be denied by saturated daily cap!
+    // Turn 3: model echoes `short_bearer` in final text -> scrubbed from `runs.final_output` & `transcripts`!
+    let (openai_url, _) = spawn_scripted_openai_server(vec![
+        ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+            vec![("c_arg1", "cap_w_op", json!({"note": format!("leak {short_bearer} here")}))],
+            400,
+            0,
+            30,
+        )),
+        ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+            vec![
+                ("c_cap_w", "cap_w_op", json!({"note": "must be denied by saturated cap"})),
+                ("c_cap_f", "cap_f_op", json!({"note": "final must also be denied"})),
+            ],
+            400,
+            0,
+            30,
+        )),
+        ScriptedOpenAiTurn::Sse(sse_text_turn(
+            &format!("Done with {short_bearer} redacted."),
+            400,
+            0,
+            20,
+        )),
+    ])
+    .await;
+
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        openai_url,
+        reqwest::Client::new(),
+        "test-openai-key",
+    )));
+    let providers = Arc::new(providers);
+    let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    mcp.connect_pack(cfg.mcp_packs[0].clone(), Some(short_bearer.into()))
+        .await
+        .unwrap();
+    let tools = Arc::new(CompositeToolExecutor::new(db.clone(), cfg.clone(), None, mcp, None));
+
+    let state = Arc::new(
+        CompatHermesState::new(db.clone(), cfg.clone(), None, None, TEST_ROOT_KEY.into()).unwrap(),
+    );
+    let base_url = spawn_compat_http_server(state).await;
+    let http = reqwest::Client::new();
+
+    let alice_email = "alice@example.com";
+    let alice_profile = sandbox_profile_for_email(alice_email);
+    let alice_key = derive_profile_api_key(TEST_ROOT_KEY, alice_email).unwrap();
+    http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": alice_email, "authority": "executive"}))
+        .send()
+        .await
+        .unwrap();
+    db.upsert_user("admin@example.com", None, Authority::Admin, UserStatus::Active, None)
+        .await
+        .unwrap();
+
+    let shutdown = CancellationToken::new();
+    let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "p3-r3-worker");
+    let w_shutdown = shutdown.clone();
+    let worker_handle = tokio::spawn(async move { pool.run_until_shutdown(w_shutdown).await });
+
+    let r1: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "r3-cap-scrub-1")
+        .json(&json!({"input": "Test short bearer scrub and saturated cap", "session_id": "sess-r3-1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run1_id = r1["run_id"].as_str().unwrap();
+
+    let mut run1_body = json!({});
+    for _ in 0..80 {
+        let v: Value = http
+            .get(format!("{base_url}/p/{alice_profile}/v1/runs/{run1_id}"))
+            .bearer_auth(&alice_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["status"] == "completed" {
+            run1_body = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    shutdown.cancel();
+    let _ = worker_handle.await;
+
+    assert_eq!(run1_body["status"], "completed");
+    assert!(!run1_body["output"].as_str().unwrap().contains(short_bearer));
+
+    // Only the FIRST write hit the broker; BOTH the 2nd Write AND the FinalReply were blocked by
+    // the saturated daily cap (`consumed_units == i32::MAX`)!
+    assert_eq!(broker_state.calls.lock().unwrap().len(), 1);
+    let guard_consumed: i32 = sqlx::query_scalar(
+        "SELECT consumed_units FROM credential_lane_guards WHERE guard_key = 'lane:cap_overflow'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(guard_consumed, i32::MAX);
+
+    // ZERO occurrences of the 7-char bearer token anywhere in DB (claims, attempts, tool_calls, transcripts, runs)!
+    for (tbl, col) in [
+        ("effect_claims", "COALESCE(external_receipt_id, '') || COALESCE(safe_output::text, '')"),
+        ("effect_claim_attempts", "COALESCE(receipt_ids::text, '') || COALESCE(safe_error::text, '')"),
+        ("tool_calls", "COALESCE(arguments::text, '') || COALESCE(safe_output::text, '')"),
+        ("transcripts", "content::text"),
+        ("runs", "COALESCE(final_output, '')"),
+    ] {
+        let q = format!("SELECT COUNT(*) FROM {tbl} WHERE ({col}) LIKE '%' || $1 || '%'");
+        let leaks: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(q))
+            .bind(short_bearer)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(leaks, 0, "7-char bearer leaked into {tbl}");
+    }
+
+    // 2. Non-canonical single-object `{"type": "opaque_reasoning", "text": "..."}` MUST be stripped from `/messages`!
+    let (run1_uuid, conv1_id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT r.run_id, r.conversation_id FROM compat_hermes_runs c JOIN runs r ON r.run_id = c.run_id WHERE c.compat_run_id = $1",
+    )
+    .bind(run1_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO transcripts (conversation_id, run_id, run_kind, turn_index, role, content)
+         VALUES ($1, $2, 'primary', 99, 'assistant', $3)",
+    )
+    .bind(conv1_id)
+    .bind(run1_uuid)
+    .bind(json!({"type": "opaque_reasoning", "text": "HIDDEN_SINGLE_OBJ_TEXT"}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let msgs_r3: Value = http
+        .get(format!("{base_url}/p/{alice_profile}/api/sessions/sess-r3-1/messages?limit=20"))
+        .bearer_auth(&alice_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!msgs_r3.to_string().contains("HIDDEN_SINGLE_OBJ_TEXT"));
+
+    // 3. Reopen + SECOND ambiguous dispatch -> GET & idempotent replay MUST report `unknown` at
+    // `execution_generation: 2`, gen-1 resolve returns 409, gen-2 resolve succeeds & preserves BOTH audit rows!
+    let r2: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "r3-double-reconcile")
+        .json(&json!({"input": "Double ambiguous dispatch test"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run2_id = r2["run_id"].as_str().unwrap();
+    let run2_adm = r2["admission_id"].as_str().unwrap();
+
+    // Attempt 1: claim, insert stranded dispatching claim, expire lease -> resolve-unknown(gen=1).
+    let lease1 = db.claim_next_primary_run("w-gen1", 30).await.unwrap().unwrap();
+    sqlx::query(
+        "INSERT INTO effect_claims (
+            effect_claim_id, request_id, run_id, effect_key, canonical_tool_id,
+            arguments_sha256, ownership_mode, status, is_final_reply,
+            last_worker_id, last_lease_epoch, guard_key, reserved_units
+         ) VALUES ('ec_r3_gen1', $1, $2, 'op:r3:g1', 'cap::w_op',
+            'h1', 'engine', 'dispatching', false, $3, $4, 'lane:cap_overflow', 1)",
+    )
+    .bind(&lease1.request_id)
+    .bind(lease1.run_id)
+    .bind(&lease1.lease_owner)
+    .bind(lease1.lease_epoch)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+        .bind(lease1.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let res1: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs/{run2_id}/resolve-unknown"))
+        .bearer_auth(&alice_key)
+        .json(&json!({"admission_id": run2_adm, "execution_generation": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res1["execution_generation"], 1);
+    assert_eq!(res1["outcome"], "interrupted");
+
+    // Operator reconciles Attempt 1 (`ConfirmCompleted` against saturated `i32::MAX` guard MUST NOT overflow SQL INT!)
+    // AND reopens the run (`requeue_run_if_clear = true`)!
+    let admin = AdminScope::try_new("admin@example.com", Authority::Admin).unwrap();
+    db.reconcile_claim_admin(
+        &admin,
+        "ec_r3_gen1",
+        ReconciliationAction::ConfirmCompleted,
+        Some("rcpt_g1_verified"),
+        "Confirm completed against saturated guard and resume",
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Attempt 2: reclaim reopened run, insert a SECOND stranded dispatching claim, expire lease, reap!
+    let lease2 = db.claim_next_primary_run("w-gen2", 30).await.unwrap().unwrap();
+    assert_eq!(lease2.run_id, lease1.run_id);
+    sqlx::query(
+        "INSERT INTO effect_claims (
+            effect_claim_id, request_id, run_id, effect_key, canonical_tool_id,
+            arguments_sha256, ownership_mode, status, is_final_reply,
+            last_worker_id, last_lease_epoch
+         ) VALUES ('ec_r3_gen2', $1, $2, 'op:r3:g2', 'cap::w_op',
+            'h2', 'engine', 'dispatching', false, $3, $4)",
+    )
+    .bind(&lease2.request_id)
+    .bind(lease2.run_id)
+    .bind(&lease2.lease_owner)
+    .bind(lease2.lease_epoch)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+        .bind(lease2.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    db.reap_expired_leases().await.unwrap();
+
+    // BOTH GET AND idempotent POST replay MUST expose the NEW ambiguity as `unknown` at `execution_generation: 2`!
+    let get_gen2: Value = http
+        .get(format!("{base_url}/p/{alice_profile}/v1/runs/{run2_id}"))
+        .bearer_auth(&alice_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_gen2["status"], "unknown");
+    assert_eq!(get_gen2["execution_generation"], 2);
+
+    let replay_gen2: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "r3-double-reconcile")
+        .json(&json!({"input": "Double ambiguous dispatch test"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_gen2["replayed"], true);
+    assert_eq!(replay_gen2["status"], "unknown");
+    assert_eq!(replay_gen2["execution_generation"], 2);
+
+    // Stale generation 1 resolution MUST fail with 409 admission_mismatch!
+    let stale_res = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs/{run2_id}/resolve-unknown"))
+        .bearer_auth(&alice_key)
+        .json(&json!({"admission_id": run2_adm, "execution_generation": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_res.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        stale_res.json::<Value>().await.unwrap()["error"]["code"],
+        "admission_mismatch"
+    );
+
+    // Generation 2 resolution succeeds and preserves BOTH immutable audit rows in `compat_hermes_resolutions`!
+    let res2: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs/{run2_id}/resolve-unknown"))
+        .bearer_auth(&alice_key)
+        .json(&json!({"admission_id": run2_adm, "execution_generation": 2}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res2["execution_generation"], 2);
+    assert_eq!(res2["status"], "terminal");
+    assert_eq!(res2["outcome"], "interrupted");
+
+    let audit_gens: Vec<i32> = sqlx::query_scalar(
+        "SELECT execution_generation FROM compat_hermes_resolutions WHERE compat_run_id = $1 ORDER BY execution_generation ASC",
+    )
+    .bind(run2_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_gens, vec![1, 2]);
 }

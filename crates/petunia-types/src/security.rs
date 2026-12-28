@@ -206,13 +206,20 @@ pub fn sanitize_safe_output_with_secrets(
 }
 
 /// Scrubs raw bearer tokens, known provider/context-handle key prefixes, PEM blocks,
-/// AND any caller-supplied exact runtime secret values from arbitrary text.
+/// AND any caller-supplied exact runtime secret values (of ANY non-empty length, longest-first)
+/// from arbitrary text.
 pub fn redact_sensitive_text_with_secrets(input: &str, exact_secrets: &[&str]) -> String {
     let mut s = input.to_string();
-    for secret in exact_secrets {
-        let trimmed = secret.trim();
-        if trimmed.len() >= 8 && s.contains(trimmed) {
-            s = s.replace(trimmed, "[REDACTED]");
+    let mut ordered: Vec<&str> = exact_secrets
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    ordered.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    ordered.dedup();
+    for secret in ordered {
+        if s.contains(secret) {
+            s = s.replace(secret, "[REDACTED]");
         }
     }
     redact_sensitive_text(&s)
@@ -226,7 +233,7 @@ pub fn collect_locked_secret_values(
     for v in locked.values() {
         if let Some(s) = v.as_str() {
             let trimmed = s.trim();
-            if trimmed.len() >= 8 {
+            if !trimmed.is_empty() {
                 out.push(trimmed.to_string());
             }
         }

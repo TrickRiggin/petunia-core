@@ -627,13 +627,14 @@ impl PetuniaDb {
             let limit: Option<i32> = input.daily_limit_units.or(db_limit);
 
             if let Some(cap) = limit
-                && cur_consumed + cur_reserved + units > cap
+                && i64::from(cur_consumed) + i64::from(cur_reserved) + i64::from(units)
+                    > i64::from(cap)
             {
                 tx.commit().await?;
                 return Ok(WriteClaimDecision::DailyCapExceeded {
                     guard_key: guard_key.to_string(),
                     limit: cap,
-                    used: cur_consumed + cur_reserved,
+                    used: cur_consumed.saturating_add(cur_reserved),
                 });
             }
 
@@ -648,7 +649,7 @@ impl PetuniaDb {
                  WHERE guard_key = $1",
             )
             .bind(guard_key)
-            .bind(cur_reserved + units)
+            .bind(cur_reserved.saturating_add(units))
             .bind(cur_consumed)
             .bind(input.daily_limit_units)
             .execute(&mut *tx)
@@ -1133,7 +1134,7 @@ impl PetuniaDb {
                              SET reserved_units = GREATEST(0, reserved_units - $2),
                                  consumed_units = CASE
                                      WHEN budget_day IS DISTINCT FROM CURRENT_DATE THEN $3
-                                     ELSE consumed_units + $3
+                                     ELSE LEAST(2147483647::BIGINT, consumed_units::BIGINT + $3::BIGINT)::INT
                                  END,
                                  budget_day = CURRENT_DATE,
                                  updated_at = clock_timestamp()
@@ -1185,6 +1186,20 @@ impl PetuniaDb {
                          WHERE request_id = $1 AND status = 'reconciliation_required'",
                     )
                     .bind(&request_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    // Advance `--compat-hermes` execution_generation when an already-acknowledged
+                    // compat run is reopened so any future ambiguous execution gets a distinct
+                    // generation and is never masked by the earlier resolution!
+                    sqlx::query(
+                        "UPDATE compat_hermes_runs
+                         SET execution_generation = execution_generation + 1,
+                             updated_at = clock_timestamp()
+                         WHERE run_id = $1
+                           AND resolved_generation IS NOT NULL
+                           AND resolved_generation = execution_generation",
+                    )
+                    .bind(run_id)
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query("SELECT pg_notify('petunia_runs', $1)")

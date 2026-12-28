@@ -18,7 +18,7 @@ use petunia_mcp::strip_locked_arguments_from_value;
 use petunia_providers::{collect_turn_stream_bounded, ProviderError, ProviderRegistry, TurnRequest};
 use petunia_types::{
     canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text,
-    sanitize_safe_output, sanitize_safe_output_with_secrets, sha256_hex, Authority, CallKind,
+    redact_sensitive_text_with_secrets, sanitize_safe_output, sanitize_safe_output_with_secrets, sha256_hex, Authority, CallKind,
     CallOutcomeStatus, ContentBlock, EffectClass, ModelSpec, NormalizedUsage, OwnershipMode,
     PetuniaConfig, RequestStatus, RunKind, RunStatus, SignalType, TranscriptRole, UserScope,
     UserStatus,
@@ -877,9 +877,16 @@ impl RunExecutor {
                 })
                 .collect();
 
-            // Scrub sensitive tokens/URLs inside model-generated text AND tool arguments BEFORE
-            // appending to immutable transcripts or persisting `runs.final_output`.
-            let safe_final_text = redact_sensitive_text(&collected.text);
+            // Load exact runtime secrets (run context_handle + configured MCP pack bearers)
+            // BEFORE appending any model-generated text or tool arguments to immutable transcripts
+            // or persisting `runs.final_output` (`SPEC.md` §10.3)!
+            let mut turn_exact_secrets = vec![run_context_handle.clone()];
+            turn_exact_secrets.extend(self.tools.redaction_secrets().await);
+            let turn_secret_refs: Vec<&str> =
+                turn_exact_secrets.iter().map(String::as_str).collect();
+
+            let safe_final_text =
+                redact_sensitive_text_with_secrets(&collected.text, &turn_secret_refs);
             let sanitized_blocks: Vec<ContentBlock> = collected
                 .blocks
                 .iter()
@@ -888,7 +895,7 @@ impl RunExecutor {
                         text,
                         thought_signature,
                     } => ContentBlock::Text {
-                        text: redact_sensitive_text(text),
+                        text: redact_sensitive_text_with_secrets(text, &turn_secret_refs),
                         thought_signature: thought_signature.clone(),
                     },
                     ContentBlock::ToolCall {
@@ -901,7 +908,7 @@ impl RunExecutor {
                         call_id: call_id.clone(),
                         provider_call_id: provider_call_id.clone(),
                         name: name.clone(),
-                        arguments: sanitize_safe_output(arguments),
+                        arguments: sanitize_safe_output_with_secrets(arguments, &turn_secret_refs),
                         thought_signature: thought_signature.clone(),
                     },
                     other => other.clone(),
