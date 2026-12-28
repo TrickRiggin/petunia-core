@@ -82,6 +82,7 @@ pub enum FinalReplyReservation {
     AmbiguousExisting { effect_claim_id: String },
     AlreadyNotExecuted { effect_claim_id: String },
     PendingConfirmation { effect_claim_id: String },
+    ActionMismatch { effect_claim_id: String },
     BlockedByCancel,
     BlockedBySteer,
     RequesterDisabled,
@@ -1390,23 +1391,26 @@ impl PetuniaDb {
             return Ok(FinalReplyReservation::BlockedBySteer);
         }
 
-        // Check ANY existing `is_final_reply = true` claim on this request (preventing duplicate
-        // outbound replies across turns, different call_ids, or slightly altered arguments!).
-        let existing = sqlx::query(
-            "SELECT effect_claim_id, status
+        // Lock ALL existing `is_final_reply = true` claims on this request so a completed,
+        // ambiguous, pending, or mismatched claim can NEVER be bypassed across turns or edits!
+        let existing_rows = sqlx::query(
+            "SELECT effect_claim_id, status, canonical_tool_id, arguments_sha256
              FROM effect_claims
              WHERE request_id = $1 AND is_final_reply = true
              ORDER BY created_at ASC
-             LIMIT 1
              FOR UPDATE",
         )
         .bind(&lease.request_id)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
 
-        if let Some(ex) = existing {
+        let mut matching_reclaim: Option<String> = None;
+        for ex in &existing_rows {
             let cid: String = ex.get("effect_claim_id");
             let st: String = ex.get("status");
+            let ex_tool: String = ex.get("canonical_tool_id");
+            let ex_sha: String = ex.get("arguments_sha256");
+
             match st.as_str() {
                 "completed" => {
                     tx.commit().await?;
@@ -1414,7 +1418,28 @@ impl PetuniaDb {
                         effect_claim_id: cid,
                     });
                 }
-                "dispatching" | "reconciliation_required" => {
+                "dispatching" => {
+                    // Advance orphaned/ambiguous `dispatching` claim to `reconciliation_required`
+                    // under the active run lock so parking the run never strands a `dispatching` row!
+                    sqlx::query(
+                        "UPDATE effect_claims
+                         SET status = 'reconciliation_required',
+                             last_worker_id = $2,
+                             last_lease_epoch = $3,
+                             updated_at = clock_timestamp()
+                         WHERE effect_claim_id = $1 AND status = 'dispatching'",
+                    )
+                    .bind(&cid)
+                    .bind(&lease.lease_owner)
+                    .bind(lease.lease_epoch)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::AmbiguousExisting {
+                        effect_claim_id: cid,
+                    });
+                }
+                "reconciliation_required" => {
                     tx.commit().await?;
                     return Ok(FinalReplyReservation::AmbiguousExisting {
                         effect_claim_id: cid,
@@ -1432,24 +1457,28 @@ impl PetuniaDb {
                         effect_claim_id: cid,
                     });
                 }
-                "claimed" | "retryable" | "failed" => {
-                    sqlx::query(
-                        "UPDATE effect_claims
-                         SET status = 'dispatching',
-                             last_worker_id = $2,
-                             last_lease_epoch = $3,
-                             updated_at = clock_timestamp()
-                         WHERE effect_claim_id = $1",
-                    )
-                    .bind(&cid)
-                    .bind(&lease.lease_owner)
-                    .bind(lease.lease_epoch)
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    return Ok(FinalReplyReservation::Reserved {
-                        effect_claim_id: cid,
-                    });
+                "claimed" | "retryable" => {
+                    if ex_tool == canonical_tool_id && ex_sha == arguments_sha256 {
+                        if matching_reclaim.is_none() {
+                            matching_reclaim = Some(cid);
+                        }
+                    } else {
+                        tx.commit().await?;
+                        return Ok(FinalReplyReservation::ActionMismatch {
+                            effect_claim_id: cid,
+                        });
+                    }
+                }
+                "failed" => {
+                    // Only reclaim a failed row if its canonical tool + arguments hash match
+                    // identically; a corrected retry with new args gets a fresh claim row so the
+                    // ledger preserves exact historical action identity.
+                    if ex_tool == canonical_tool_id
+                        && ex_sha == arguments_sha256
+                        && matching_reclaim.is_none()
+                    {
+                        matching_reclaim = Some(cid);
+                    }
                 }
                 _ => {
                     tx.commit().await?;
@@ -1458,6 +1487,28 @@ impl PetuniaDb {
                     });
                 }
             }
+        }
+
+        if let Some(cid) = matching_reclaim {
+            sqlx::query(
+                "UPDATE effect_claims
+                 SET status = 'dispatching',
+                     last_worker_id = $2,
+                     last_lease_epoch = $3,
+                     safe_error = NULL,
+                     completed_at = NULL,
+                     updated_at = clock_timestamp()
+                 WHERE effect_claim_id = $1",
+            )
+            .bind(&cid)
+            .bind(&lease.lease_owner)
+            .bind(lease.lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(FinalReplyReservation::Reserved {
+                effect_claim_id: cid,
+            });
         }
 
         let claim_id = format!("ec_{}", Uuid::now_v7().simple());
@@ -1507,7 +1558,7 @@ impl PetuniaDb {
                  external_receipt_id = COALESCE($3, external_receipt_id),
                  outbound_message_count = COALESCE($4, outbound_message_count),
                  safe_output = COALESCE($5, safe_output),
-                 safe_error = COALESCE($6, safe_error),
+                 safe_error = CASE WHEN $2 = 'completed' THEN $6 ELSE COALESCE($6, safe_error) END,
                  last_worker_id = $7,
                  last_lease_epoch = $8,
                  completed_at = CASE WHEN $2 IN ('completed', 'failed', 'not_executed') THEN clock_timestamp() ELSE completed_at END,

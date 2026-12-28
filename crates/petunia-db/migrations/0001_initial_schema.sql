@@ -205,6 +205,7 @@ CREATE TABLE tool_calls (
     )),
     safe_output JSONB,
     safe_error JSONB,
+    harness_offloaded_path TEXT CHECK (harness_offloaded_path IS NULL OR length(btrim(harness_offloaded_path)) > 0),
     effect_claim_id TEXT,
     duration_ms INT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -623,9 +624,16 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- Lease-less reaper/drain/cancel sweep fallback: ONLY dispatching -> reconciliation_required
-    -- with unchanged evidence is allowed without an active matching lease!
-    IF OLD.status = 'dispatching' AND NEW.status = 'reconciliation_required' AND NOT evidence_changed THEN
+    -- Lease-less reaper/drain/cancel sweep fallback: ONLY `status` (dispatching ->
+    -- reconciliation_required) and `updated_at` may change without an active matching lease!
+    IF OLD.status = 'dispatching'
+       AND NEW.status = 'reconciliation_required'
+       AND NOT evidence_changed
+       AND NEW.last_worker_id IS NOT DISTINCT FROM OLD.last_worker_id
+       AND NEW.last_lease_epoch IS NOT DISTINCT FROM OLD.last_lease_epoch
+       AND NEW.resolution IS NOT DISTINCT FROM OLD.resolution
+       AND NEW.reconciled_at IS NOT DISTINCT FROM OLD.reconciled_at
+       AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
         RETURN NEW;
     END IF;
 

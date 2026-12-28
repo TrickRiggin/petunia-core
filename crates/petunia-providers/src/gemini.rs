@@ -344,8 +344,7 @@ impl ModelProvider for GoogleGeminiProvider {
                                         .to_string();
                                     let args = match fc.get("args") {
                                         Some(v) if v.is_object() => v.clone(),
-                                        None => json!({}),
-                                        Some(_) => continue, // Reject non-object args!
+                                        _ => continue, // Strictly require an explicit JSON object for args!
                                     };
                                     call_seq += 1;
                                     let native_id = fc

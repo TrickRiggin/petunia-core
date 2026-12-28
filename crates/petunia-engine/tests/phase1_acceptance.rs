@@ -810,6 +810,55 @@ async fn test_1_schema_immutability_triggers_numeric_authority_and_user_scope() 
         .await
         .unwrap();
     assert!(db.verify_schema_current().await.is_ok());
+
+    // Sweep fallback column lock: insert a 'dispatching' claim, expire the lease, and verify
+    // ONLY status + updated_at may change during lease-less sweep (never worker/epoch/resolution)!
+    sqlx::query(
+        "INSERT INTO effect_claims (effect_claim_id, run_id, request_id, effect_key, canonical_tool_id, arguments_sha256, ownership_mode, status, last_worker_id, last_lease_epoch)
+         VALUES ('ec-sweep', $1, 'req-1', 'k-sweep', 'write_rec', 'abc2', 'engine', 'dispatching', 'w1', 1)",
+    )
+    .bind(enq.run_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+        .bind(enq.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query(
+            "UPDATE effect_claims SET status = 'reconciliation_required', last_worker_id = NULL WHERE effect_claim_id = 'ec-sweep'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err(),
+        "lease-less sweep MUST reject clearing last_worker_id"
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE effect_claims SET status = 'reconciliation_required', last_lease_epoch = 999 WHERE effect_claim_id = 'ec-sweep'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err(),
+        "lease-less sweep MUST reject modifying last_lease_epoch"
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE effect_claims SET status = 'reconciliation_required', resolution = '{\"forged\":true}'::jsonb WHERE effect_claim_id = 'ec-sweep'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err(),
+        "lease-less sweep MUST reject modifying resolution"
+    );
+    sqlx::query(
+        "UPDATE effect_claims SET status = 'reconciliation_required', updated_at = clock_timestamp() WHERE effect_claim_id = 'ec-sweep'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1166,12 +1215,14 @@ async fn test_4_compaction_conversation_wide_pins_and_malformed_summary_rejectio
         "succeeded",
         Some(&json!({"offloaded": true, "offloaded_path": "/workspaces/u/outputs/run1_export.csv"})),
         None,
+        Some("/workspaces/u/outputs/run1_export.csv"),
         None,
         Some(10),
     )
     .await
     .unwrap();
-    // Untrusted read tool output with arbitrary path fields MUST NOT enter pinned_state or completed_receipt_ids!
+    // Untrusted read tool output attempting to spoof `offloaded: true` + `offloaded_path` in JSON
+    // (with harness_offloaded_path = None!) MUST NEVER enter pinned_state or completed_receipt_ids!
     db.record_tool_call_fenced(
         &lease1,
         "tc_r1_untrusted_read",
@@ -1183,7 +1234,12 @@ async fn test_4_compaction_conversation_wide_pins_and_malformed_summary_rejectio
         "sha2",
         EffectClass::Read,
         "succeeded",
-        Some(&json!({"artifact_path": "/etc/passwd", "offloaded_path": "/workspaces/u/outputs/fake_unoffloaded.csv"})),
+        Some(&json!({
+            "offloaded": true,
+            "artifact_path": "/etc/passwd",
+            "offloaded_path": "/workspaces/u/outputs/spoofed_by_tool.csv"
+        })),
+        None,
         None,
         None,
         Some(10),
@@ -1272,14 +1328,19 @@ async fn test_4_compaction_conversation_wide_pins_and_malformed_summary_rejectio
     assert!(!turn1_str.contains("NOT VALID JSON!!!"));
     assert!(turn1_str.contains("TAIL_KEEP_VERBATIM"));
 
-    // Call 4 (main Turn 2 after valid compaction) MUST contain Run 1's receipt AND harness-offloaded
-    // artifact path wrapped in an untrusted fence, NEVER untrusted tool paths or read tool_call_ids or secrets!
+    // Call 3 (auxiliary compaction prompt) AND Call 4 (main Turn 2 after valid compaction) MUST
+    // BOTH isolate harness-offloaded artifact paths inside `<untrusted-content>` and reject spoofed JSON paths!
+    let compact_prompt_str = serde_json::to_string(&bodies[2]).unwrap();
+    assert!(compact_prompt_str.contains("<untrusted-content source=\\\"staged_artifact_paths\\\" trust=\\\"harness_metadata\\\">"));
+    assert!(compact_prompt_str.contains("/workspaces/u/outputs/run1_export.csv"));
+    assert!(!compact_prompt_str.contains("spoofed_by_tool.csv"));
+
     let turn2_str = serde_json::to_string(&bodies[3]).unwrap();
     assert!(turn2_str.contains("rcpt-from-run-1"), "conversation-wide pinned_state must retain earlier run's receipt");
     assert!(turn2_str.contains("/workspaces/u/outputs/run1_export.csv"), "pinned_state must preserve harness-offloaded artifact paths");
-    assert!(turn2_str.contains("staged_artifact_paths"), "staged_artifact_paths must be separated into untrusted metadata fence");
+    assert!(turn2_str.contains("<untrusted-content source=\\\"staged_artifact_paths\\\" trust=\\\"harness_metadata\\\">"));
     assert!(!turn2_str.contains("/etc/passwd"), "untrusted tool artifact_path must NEVER enter checkpoint");
-    assert!(!turn2_str.contains("fake_unoffloaded.csv"), "non-offloaded tool output path must NEVER enter checkpoint");
+    assert!(!turn2_str.contains("spoofed_by_tool.csv"), "tool JSON spoofing offloaded=true must NEVER enter checkpoint");
     assert!(!turn2_str.contains("tc_r1_untrusted_read"), "read tool calls must NEVER enter completed_receipt_ids");
     assert!(!turn2_str.contains("sk-ant-compactionsecret1234567890"), "compaction summary secrets must be redacted");
     assert!(!turn2_str.contains("ctx_cmp_secret_999"), "structured secrets in compaction summary must be redacted");
@@ -2527,11 +2588,17 @@ struct Round3RegressionToolExecutor {
     panic_on_read: bool,
     ambiguous_final_reply: bool,
     demote_on_read_db: Option<PetuniaDb>,
+    enqueue_cancel_on_list_tools: Option<(PetuniaDb, Uuid, String)>,
 }
 
 #[async_trait]
 impl ToolExecutor for Round3RegressionToolExecutor {
     async fn list_tools(&self, authority: Authority) -> Vec<ToolDefinition> {
+        if let Some((db, run_id, sender)) = &self.enqueue_cancel_on_list_tools {
+            let _ = db
+                .enqueue_signal(*run_id, *run_id, SignalType::Cancel, sender, json!({}), Some("list-tools-cancel"))
+                .await;
+        }
         let mut tools = vec![
             ToolDefinition {
                 name: "read_status".into(),
@@ -2579,7 +2646,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
         match call.external_name.as_str() {
             "read_status" => {
                 if self.panic_on_read {
-                    panic!("simulated read tool crash");
+                    panic!("simulated crash Bearer PANIC_SECRET_77777");
                 }
                 if let Some(db) = &self.demote_on_read_db {
                     db.set_user_authority(&ctx.user_email, Authority::Employee)
@@ -2690,7 +2757,9 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
         .await
         .unwrap();
 
-    // 1. Pre-stream cancel (already enqueued BEFORE ScopedTurnAbort starts) MUST NOT be missed!
+    // 1. Cancel arriving AFTER top-of-turn check (during prefix/list_tools) and BEFORE
+    // ScopedTurnAbort::new is constructed (with NO Notify wakeup) MUST be caught by ScopedTurnAbort's
+    // initial DB check and immediately abort the live stalling stream!
     let pre_cancel_enq = db
         .enqueue_request_idempotent(EnqueueRequestInput {
             request_id: "req-precancel".into(),
@@ -2700,7 +2769,7 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
             user_email: "bob@example.com".into(),
             subject: None,
             source_capture: json!({}),
-            initial_user_message: "cancel before watcher".into(),
+            initial_user_message: "cancel during prefix before watcher".into(),
             ingested_untrusted_external: false,
             priority: 0,
         })
@@ -2708,17 +2777,6 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
         .unwrap();
     let lease_pc = db.claim_next_primary_run("w-pc", 60).await.unwrap().unwrap();
     assert_eq!(lease_pc.run_id, pre_cancel_enq.run_id);
-    // Enqueue cancel BEFORE executor starts (simulating Notify firing before ScopedTurnAbort exists!)
-    db.enqueue_signal(
-        pre_cancel_enq.run_id,
-        pre_cancel_enq.run_id,
-        SignalType::Cancel,
-        "bob@example.com",
-        json!({}),
-        None,
-    )
-    .await
-    .unwrap();
     let stall_url = spawn_stalling_openai(Arc::new(Notify::new())).await;
     let mut reg_pc = ProviderRegistry::new();
     reg_pc.register(Arc::new(OpenAiResponsesProvider::with_base_url(
@@ -2732,16 +2790,40 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
         db.clone(),
         Arc::new(base_test_config(200_000, 16_000)),
         Arc::new(reg_pc),
-        Arc::new(BarrierToolExecutor::simple()),
+        Arc::new(Round3RegressionToolExecutor {
+            write_hits: Arc::new(AtomicUsize::new(0)),
+            admin_write_hits: Arc::new(AtomicUsize::new(0)),
+            final_reply_hits: Arc::new(AtomicUsize::new(0)),
+            seen_write_authorities: Arc::new(Mutex::new(Vec::new())),
+            panic_on_read: false,
+            ambiguous_final_reply: false,
+            demote_on_read_db: None,
+            enqueue_cancel_on_list_tools: Some((
+                db.clone(),
+                pre_cancel_enq.run_id,
+                "bob@example.com".into(),
+            )),
+        }),
     );
     let pc_out = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         exec_pc.execute_claimed_run(lease_pc, Arc::new(Notify::new()), CancellationToken::new()),
     )
     .await
-    .expect("pre-existing cancel must abort immediately without missing Notify")
+    .expect("cancel arriving during prefix assembly must abort live turn via ScopedTurnAbort")
     .unwrap();
     assert_eq!(pc_out, ExecutionOutcome::Cancelled);
+    let pc_usage_cancelled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ai_usage WHERE run_id = $1 AND status = 'cancelled'",
+    )
+    .bind(pre_cancel_enq.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        pc_usage_cancelled, 1,
+        "ScopedTurnAbort must have aborted the actual turn call rather than exiting before inference"
+    );
 
     // 2. Mid-batch demotion across 2 writes (`[read_status, write_item, admin_only_write]`):
     // Alice starts as Admin; `read_status` demotes Alice to Employee BEFORE `write_item`;
@@ -2815,6 +2897,7 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
             panic_on_read: false,
             ambiguous_final_reply: false,
             demote_on_read_db: Some(db.clone()),
+            enqueue_cancel_on_list_tools: None,
         }),
     );
     assert_eq!(
@@ -2891,6 +2974,7 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
             panic_on_read: false,
             ambiguous_final_reply: true,
             demote_on_read_db: None,
+            enqueue_cancel_on_list_tools: None,
         }),
     );
     assert_eq!(
@@ -2960,10 +3044,175 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
     assert_eq!(
         second_res,
         petunia_db::FinalReplyReservation::AmbiguousExisting {
-            effect_claim_id: cid,
+            effect_claim_id: cid.clone(),
         }
     );
+    // Encountering an existing `dispatching` FinalReply claim MUST transition it to
+    // `reconciliation_required` immediately so parking never leaves a stranded `dispatching` row!
+    let amb2_status: String =
+        sqlx::query_scalar("SELECT status FROM effect_claims WHERE effect_claim_id = $1")
+            .bind(&cid)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(amb2_status, "reconciliation_required");
     db.fail_run_fenced(&lease_amb2, 1, &json!({"cleanup": true}))
+        .await
+        .unwrap();
+
+    // Verify FinalReply retry action-identity check (P1-2):
+    // 1. A `failed` claim with args_sha="sha_old" is NOT overwritten by a corrected retry with
+    //    args_sha="sha_new"; instead, a fresh claim row is created preserving exact ledger history!
+    // 2. A `retryable` claim with different args_sha returns `ActionMismatch`!
+    // 3. Once the corrected claim completes, ANY subsequent FinalReply call returns `AlreadyCompleted`!
+    let enq_id = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-fr-identity".into(),
+            channel: "http".into(),
+            source_message_id: "msg-fr-identity".into(),
+            external_conversation_key: "conv-fr-identity".into(),
+            user_email: "bob@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "final reply retry identity".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_id = db.claim_next_primary_run("w-id", 60).await.unwrap().unwrap();
+    assert_eq!(lease_id.run_id, enq_id.run_id);
+
+    let r_a = db
+        .reserve_final_reply_claim_fenced(
+            &lease_id,
+            0,
+            Authority::Employee.rank(),
+            "final_reply:req-fr-identity:send_final_reply:sha_old",
+            "send_final_reply",
+            "sha_old",
+            petunia_types::OwnershipMode::Engine,
+        )
+        .await
+        .unwrap();
+    let cid_old = match r_a {
+        petunia_db::FinalReplyReservation::Reserved { effect_claim_id } => effect_claim_id,
+        other => panic!("expected Reserved, got {other:?}"),
+    };
+    // Mark as retryable and verify mismatched args_sha is REJECTED with ActionMismatch!
+    db.finalize_final_reply_claim_fenced(
+        &lease_id,
+        &cid_old,
+        "retryable",
+        None,
+        None,
+        Some(&json!({"code": "temp_503"})),
+    )
+    .await
+    .unwrap();
+    let r_mismatch = db
+        .reserve_final_reply_claim_fenced(
+            &lease_id,
+            0,
+            Authority::Employee.rank(),
+            "final_reply:req-fr-identity:send_final_reply:sha_new",
+            "send_final_reply",
+            "sha_new",
+            petunia_types::OwnershipMode::Engine,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_mismatch,
+        petunia_db::FinalReplyReservation::ActionMismatch {
+            effect_claim_id: cid_old.clone(),
+        }
+    );
+    // Identical args_sha reclaims cid_old AND clears stale safe_error!
+    let r_same = db
+        .reserve_final_reply_claim_fenced(
+            &lease_id,
+            0,
+            Authority::Employee.rank(),
+            "final_reply:req-fr-identity:send_final_reply:sha_old",
+            "send_final_reply",
+            "sha_old",
+            petunia_types::OwnershipMode::Engine,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_same,
+        petunia_db::FinalReplyReservation::Reserved {
+            effect_claim_id: cid_old.clone(),
+        }
+    );
+    let cleared_err: Option<Value> =
+        sqlx::query_scalar("SELECT safe_error FROM effect_claims WHERE effect_claim_id = $1")
+            .bind(&cid_old)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(cleared_err.is_none(), "re-claimed claim must clear stale prior safe_error");
+
+    // Mark cid_old as failed; corrected retry with sha_new MUST create a DISTINCT claim row!
+    db.finalize_final_reply_claim_fenced(
+        &lease_id,
+        &cid_old,
+        "failed",
+        None,
+        None,
+        Some(&json!({"code": "bad_recipient"})),
+    )
+    .await
+    .unwrap();
+    let r_new = db
+        .reserve_final_reply_claim_fenced(
+            &lease_id,
+            1,
+            Authority::Employee.rank(),
+            "final_reply:req-fr-identity:send_final_reply:sha_new",
+            "send_final_reply",
+            "sha_new",
+            petunia_types::OwnershipMode::Engine,
+        )
+        .await
+        .unwrap();
+    let cid_new = match r_new {
+        petunia_db::FinalReplyReservation::Reserved { effect_claim_id } => effect_claim_id,
+        other => panic!("expected fresh Reserved claim for corrected args, got {other:?}"),
+    };
+    assert_ne!(cid_old, cid_new, "corrected FinalReply retry must get its own claim row");
+    db.finalize_final_reply_claim_fenced(
+        &lease_id,
+        &cid_new,
+        "completed",
+        Some("rcpt-new"),
+        Some(&json!({"ok": true})),
+        None,
+    )
+    .await
+    .unwrap();
+    // Subsequent call with ANY args returns AlreadyCompleted(cid_new)!
+    let r_after = db
+        .reserve_final_reply_claim_fenced(
+            &lease_id,
+            2,
+            Authority::Employee.rank(),
+            "final_reply:req-fr-identity:send_final_reply:sha_third",
+            "send_final_reply",
+            "sha_third",
+            petunia_types::OwnershipMode::Engine,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_after,
+        petunia_db::FinalReplyReservation::AlreadyCompleted {
+            effect_claim_id: cid_new,
+        }
+    );
+    db.complete_run_fenced(&lease_id, 2, "done", None, petunia_types::RequestStatus::Completed)
         .await
         .unwrap();
 
@@ -3036,6 +3285,7 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
             panic_on_read: true,
             ambiguous_final_reply: false,
             demote_on_read_db: None,
+            enqueue_cancel_on_list_tools: None,
         }),
     );
     assert_eq!(
@@ -3045,14 +3295,19 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
             .unwrap(),
         ExecutionOutcome::Completed
     );
-    let tc_status: String = sqlx::query_scalar(
-        "SELECT status FROM tool_calls WHERE run_id = $1 AND tool_call_id LIKE '%_c_pan'",
+    let tc_row: (String, Option<Value>) = sqlx::query_as(
+        "SELECT status, safe_output FROM tool_calls WHERE run_id = $1 AND tool_call_id LIKE '%_c_pan'",
     )
     .bind(enq_pan.run_id)
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(tc_status, "failed", "panicking read tool must record failed, not aborted_synthetic");
+    assert_eq!(tc_row.0, "failed", "panicking read tool must record failed, not aborted_synthetic");
+    let tc_out_str = serde_json::to_string(&tc_row.1).unwrap();
+    assert!(
+        !tc_out_str.contains("PANIC_SECRET_77777") && !tc_out_str.contains("simulated crash"),
+        "raw panic message must NEVER be persisted in tool_calls"
+    );
 
     let carol_audit = db
         .load_full_transcript_for_audit_scoped(
@@ -3061,10 +3316,13 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
         )
         .await
         .unwrap();
+    let carol_audit_str = serde_json::to_string(&carol_audit).unwrap();
     assert!(
-        !serde_json::to_string(&carol_audit)
-            .unwrap()
-            .contains("steer_secret_321"),
+        !carol_audit_str.contains("steer_secret_321"),
         "steer secrets must be redacted before persisting to transcripts"
+    );
+    assert!(
+        !carol_audit_str.contains("PANIC_SECRET_77777") && !carol_audit_str.contains("simulated crash"),
+        "raw panic message must NEVER be persisted in transcripts"
     );
 }

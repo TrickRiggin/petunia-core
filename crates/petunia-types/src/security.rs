@@ -273,6 +273,13 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                             out.push(quote as char);
                             i = j + 2;
                             continue;
+                        } else if val_start < bytes.len() {
+                            // Unterminated escaped quoted secret (e.g., truncated error body):
+                            // redact through end of input rather than leaking raw prefix!
+                            out.push_str(&s[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = bytes.len();
+                            continue;
                         }
                     } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
                         let quote = bytes[j];
@@ -290,6 +297,13 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                             out.push_str("[REDACTED]");
                             out.push(quote as char);
                             i = j + 1;
+                            continue;
+                        } else if val_start < bytes.len() {
+                            // Unterminated quoted secret (e.g., 64 KiB truncated error body):
+                            // redact through end of input!
+                            out.push_str(&s[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = bytes.len();
                             continue;
                         }
                     } else if !had_quote && j < bytes.len() {
@@ -490,11 +504,20 @@ mod tests {
         assert!(!note.contains("deadbeef99"));
         assert!(note.contains("foo=1"));
 
-        // Structured secrets inside serialized error strings must also be scrubbed!
+        // Structured secrets inside serialized error strings AND truncated unterminated quotes must be scrubbed!
         let err_str = r#"provider error: {"context_handle": "ctx_secret_888", "uploadUrl": "https://graph.ms/u1"}"#;
         let clean_err = redact_sensitive_text(err_str);
         assert!(!clean_err.contains("ctx_secret_888"));
         assert!(!clean_err.contains("https://graph.ms/u1"));
+
+        let trunc_err = r#"truncated error: {"context_handle": "ctx_truncated_secret_999"#;
+        let clean_trunc = redact_sensitive_text(trunc_err);
+        assert!(!clean_trunc.contains("ctx_truncated_secret_999"));
+        assert!(clean_trunc.contains("[REDACTED]"));
+
+        let trunc_escaped = r#"truncated escaped: {\"client_secret\": \"cs_trunc_888"#;
+        let clean_trunc_esc = redact_sensitive_text(trunc_escaped);
+        assert!(!clean_trunc_esc.contains("cs_trunc_888"));
     }
 
     #[test]

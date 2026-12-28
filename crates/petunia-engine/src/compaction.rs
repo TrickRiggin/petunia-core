@@ -198,8 +198,8 @@ pub fn build_canonical_messages(window: &ActiveWindow) -> Vec<CanonicalMessage> 
     messages
 }
 
-fn render_checkpoint_message(cp: &CompactionCheckpointRow) -> String {
-    let mut authoritative = cp.pinned_state.clone();
+fn format_pinned_state_sections(pinned_val: &Value) -> String {
+    let mut authoritative = pinned_val.clone();
     let staged_paths: Vec<String> = authoritative
         .as_object_mut()
         .and_then(|m| m.remove("staged_artifact_paths"))
@@ -207,12 +207,7 @@ fn render_checkpoint_message(cp: &CompactionCheckpointRow) -> String {
         .unwrap_or_default();
 
     let mut out = format!(
-        "[COMPACTION CHECKPOINT — covers transcript seq <= {}, keeping verbatim seq >= {}]\n\
-         Summary:\n{}\n\n\
-         Deterministic Operational State Pin (authoritative receipts & claims from database):\n{}",
-        cp.covers_through_seq,
-        cp.first_kept_seq,
-        serde_json::to_string_pretty(&cp.summary).unwrap_or_else(|_| cp.summary.to_string()),
+        "Deterministic Operational State Pin (authoritative receipts & claims from database):\n{}",
         serde_json::to_string_pretty(&authoritative).unwrap_or_else(|_| authoritative.to_string()),
     );
     if !staged_paths.is_empty() {
@@ -225,6 +220,17 @@ fn render_checkpoint_message(cp: &CompactionCheckpointRow) -> String {
         ));
     }
     out
+}
+
+fn render_checkpoint_message(cp: &CompactionCheckpointRow) -> String {
+    format!(
+        "[COMPACTION CHECKPOINT — covers transcript seq <= {}, keeping verbatim seq >= {}]\n\
+         Summary:\n{}\n\n{}",
+        cp.covers_through_seq,
+        cp.first_kept_seq,
+        serde_json::to_string_pretty(&cp.summary).unwrap_or_else(|_| cp.summary.to_string()),
+        format_pinned_state_sections(&cp.pinned_state),
+    )
 }
 
 /// Computes hybrid token count (`SPEC.md` §6.1):
@@ -410,7 +416,8 @@ pub async fn maybe_compact_window(
     let pinned_state: PinnedState = db
         .extract_pinned_state(scope, conv.conversation_id, &prior_staged_paths)
         .await?;
-    let pinned_str = serde_json::to_string_pretty(&pinned_state).unwrap_or_default();
+    let pinned_val = serde_json::to_value(&pinned_state).unwrap_or_default();
+    let pinned_sections = format_pinned_state_sections(&pinned_val);
 
     let system_prompt = "\
 You are a context compaction summarizer. Produce ONLY valid JSON matching this schema:\n\
@@ -421,7 +428,7 @@ Preserve exact IDs, file paths, receipt IDs, and user instructions. Do not inven
 
     let user_prompt = format!(
         "Compact the following conversation history.\n\n\
-         Authoritative database state (must stay consistent):\n{pinned_str}\n\n\
+         {pinned_sections}\n\n\
          History to summarize:\n{transcript_digest}"
     );
 

@@ -204,6 +204,7 @@ enum ActiveBlock {
         initial_input: Option<Value>,
         json_buf: String,
         saw_json_delta: bool,
+        malformed_delta: bool,
     },
     Thinking {
         thinking_buf: String,
@@ -380,6 +381,7 @@ impl ModelProvider for AnthropicMessagesProvider {
                                             initial_input,
                                             json_buf: String::new(),
                                             saw_json_delta: false,
+                                            malformed_delta: false,
                                         });
                                     }
                                     Some("thinking") => {
@@ -426,13 +428,18 @@ impl ModelProvider for AnthropicMessagesProvider {
                                         if let Some(ActiveBlock::ToolUse {
                                             json_buf,
                                             saw_json_delta,
+                                            malformed_delta,
                                             ..
                                         }) = &mut active_block
-                                            && let Some(p) =
-                                                delta.get("partial_json").and_then(Value::as_str)
                                         {
                                             *saw_json_delta = true;
-                                            json_buf.push_str(p);
+                                            if let Some(p) =
+                                                delta.get("partial_json").and_then(Value::as_str)
+                                            {
+                                                json_buf.push_str(p);
+                                            } else {
+                                                *malformed_delta = true;
+                                            }
                                         }
                                     }
                                     Some("thinking_delta") => {
@@ -466,19 +473,19 @@ impl ModelProvider for AnthropicMessagesProvider {
                                         initial_input,
                                         json_buf,
                                         saw_json_delta,
+                                        malformed_delta,
                                     } => {
-                                        // Require an explicit JSON object: either parsed from
-                                        // streamed `input_json_delta`s or provided as `input: {}`
-                                        // on `content_block_start`. Never invent `{}` on malformed
-                                        // or non-object tool arguments.
-                                        let parsed_obj = if saw_json_delta {
-                                            if json_buf.trim().is_empty() {
-                                                initial_input.filter(|v| v.is_object())
-                                            } else {
-                                                serde_json::from_str::<Value>(&json_buf)
-                                                    .ok()
-                                                    .filter(|v| v.is_object())
-                                            }
+                                        // Require an explicit JSON object: if ANY `input_json_delta`
+                                        // arrived, `json_buf` MUST parse cleanly to a JSON object
+                                        // (never falling back to `initial_input` on malformed/empty
+                                        // deltas); only when zero deltas arrived may `initial_input`
+                                        // provide the object.
+                                        let parsed_obj = if malformed_delta {
+                                            None
+                                        } else if saw_json_delta {
+                                            serde_json::from_str::<Value>(&json_buf)
+                                                .ok()
+                                                .filter(|v| v.is_object())
                                         } else {
                                             initial_input.filter(|v| v.is_object())
                                         };

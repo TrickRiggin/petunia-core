@@ -961,7 +961,8 @@ async fn gemini_empty_text_signature_carrier_replays_on_gemini_and_drops_on_anth
 #[tokio::test]
 async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
     // Anthropic: missing input with no deltas -> rejected; non-object JSON delta -> rejected;
-    // explicit `input: {}` on content_block_start with no deltas -> accepted!
+    // malformed delta (missing partial_json) or empty delta on `input: {}` -> rejected (no fallback!);
+    // explicit `input: {}` on content_block_start with ZERO deltas -> accepted!
     let ant_sse = vec![
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_arg\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n".to_string(),
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_missing\",\"name\":\"write_item\"}}\n\n".to_string(),
@@ -969,8 +970,14 @@ async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_array\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[1,2,3]\"}}\n\n".to_string(),
         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n".to_string(),
-        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_valid_empty\",\"name\":\"read_status\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_malformed_delta\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":123}}\n\n".to_string(),
         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_empty_delta\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_valid_empty\",\"name\":\"read_status\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":4}\n\n".to_string(),
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
     ];
@@ -1016,9 +1023,9 @@ async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
         .collect();
     assert_eq!(calls, vec!["tu_valid_empty"]);
 
-    // Gemini: non-object `args` array rejected, object `args` accepted!
+    // Gemini: absent `args` AND non-object `args` array rejected; explicit object `args` accepted!
     let gem_sse = vec![
-        "data: {\"responseId\":\"g_args\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_bad\",\"name\":\"write_item\",\"args\":[\"not_obj\"]}},{\"functionCall\":{\"id\":\"fc_ok\",\"name\":\"read_status\",\"args\":{\"k\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n".to_string(),
+        "data: {\"responseId\":\"g_args\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_absent\",\"name\":\"write_item\"}},{\"functionCall\":{\"id\":\"fc_bad\",\"name\":\"write_item\",\"args\":[\"not_obj\"]}},{\"functionCall\":{\"id\":\"fc_ok\",\"name\":\"read_status\",\"args\":{\"k\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n".to_string(),
     ];
     let (u_gem, _, _) =
         spawn_mock_sse_server("/v1beta/models/gemini-2.5-pro:streamGenerateContent", gem_sse, None)

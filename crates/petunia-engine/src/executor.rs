@@ -76,12 +76,9 @@ impl ScopedTurnAbort {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
 
-                    if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
-                        tok_c.cancel();
-                        return;
-                    }
-
-                    tokio::select! {
+                    // Race the DB check against stop/lease/shutdown so slow DB queries can NEVER
+                    // delay shutdown or lease-loss propagation!
+                    let check_res = tokio::select! {
                         biased;
                         _ = stop_c.cancelled() => return,
                         _ = lease_c.cancelled() => {
@@ -92,8 +89,51 @@ impl ScopedTurnAbort {
                             tok_c.cancel();
                             return;
                         }
-                        _ = notified => {
-                            // Re-check Postgres immediately at the top of the loop.
+                        res = db.has_authorized_pending_cancel_signal(run_id) => res,
+                    };
+
+                    let retry_after_err = match check_res {
+                        Ok(true) => {
+                            tok_c.cancel();
+                            return;
+                        }
+                        Ok(false) => false,
+                        Err(e) => {
+                            warn!(run_id = %run_id, error = %e, "transient DB error checking live cancel; retrying shortly");
+                            true
+                        }
+                    };
+
+                    if retry_after_err {
+                        tokio::select! {
+                            biased;
+                            _ = stop_c.cancelled() => return,
+                            _ = lease_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = sd_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = stop_c.cancelled() => return,
+                            _ = lease_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = sd_c.cancelled() => {
+                                tok_c.cancel();
+                                return;
+                            }
+                            _ = notified => {
+                                // Re-check Postgres immediately at the top of the loop.
+                            }
                         }
                     }
                 }
@@ -609,6 +649,10 @@ impl RunExecutor {
                                 .await?
                             {
                                 OverflowAction::RetryTurn => continue,
+                                OverflowAction::RetryAfterRevokedCancel => {
+                                    overflow_retried = false;
+                                    continue;
+                                }
                                 OverflowAction::Stop(outcome) => return Ok(outcome),
                                 OverflowAction::Fail => {}
                             }
@@ -763,6 +807,10 @@ impl RunExecutor {
                         .await?
                     {
                         OverflowAction::RetryTurn => continue,
+                        OverflowAction::RetryAfterRevokedCancel => {
+                            overflow_retried = false;
+                            continue;
+                        }
                         OverflowAction::Stop(outcome) => return Ok(outcome),
                         OverflowAction::Fail => {}
                     }
@@ -1055,7 +1103,13 @@ impl RunExecutor {
                             read_task_meta.remove(&tid)
                         {
                             read_idx_map.remove(&tid);
-                            warn!(run_id = %lease.run_id, tool = %name, error = %join_err, "read tool task failed/panicked");
+                            // Never log or persist raw panic payloads (which may contain sensitive data)!
+                            let code = if join_err.is_panic() {
+                                "tool_task_panic"
+                            } else {
+                                "tool_task_cancelled"
+                            };
+                            warn!(run_id = %lease.run_id, tool = %name, code, "read tool task did not complete");
                             results[idx] = Some((
                                 call_id,
                                 prov_id,
@@ -1067,10 +1121,11 @@ impl RunExecutor {
                                     status: "failed".to_string(),
                                     is_error: true,
                                     output: json!({
-                                        "error": format!("read tool task panicked: {join_err}"),
+                                        "error": "read tool execution failed unexpectedly",
+                                        "code": code,
                                         "tool": name,
                                     }),
-                                    safe_error: Some(json!({"code": "tool_task_panic"})),
+                                    safe_error: Some(json!({"code": code})),
                                     effect_claim_id: None,
                                     duration_ms: 0,
                                     park_run_status: None,
@@ -1136,9 +1191,10 @@ impl RunExecutor {
                     }
 
                     let args_sha = canonical_json_sha256(args);
-                    // Request-scoped effect key ensures a final reply can NEVER be dispatched
-                    // twice for the same request even across different turns, call IDs, or edits!
-                    let effect_key = format!("final_reply:{}:{}", lease.request_id, canon);
+                    // Include args_sha in effect_key so a corrected retry after an explicit `failed`
+                    // attempt gets its own immutable audit row while request-wide `is_final_reply`
+                    // locking still guarantees at-most-one completed/active final reply!
+                    let effect_key = format!("final_reply:{}:{}:{}", lease.request_id, canon, args_sha);
                     let mut reservation = match self
                         .db
                         .reserve_final_reply_claim_fenced(
@@ -1301,6 +1357,24 @@ impl RunExecutor {
                                 park_run_status: Some(RunStatus::WaitingConfirmation),
                             }
                         }
+                        FinalReplyReservation::ActionMismatch { effect_claim_id } => {
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon.clone(),
+                                effect_class: EffectClass::FinalReply,
+                                status: "denied".to_string(),
+                                is_error: true,
+                                output: json!({
+                                    "denied": true,
+                                    "effect_claim_id": effect_claim_id,
+                                    "reason": "existing pending final reply claim targets a different tool or arguments",
+                                }),
+                                safe_error: Some(json!({"code": "final_reply_action_mismatch"})),
+                                effect_claim_id: Some(effect_claim_id),
+                                duration_ms: 0,
+                                park_run_status: None,
+                            }
+                        }
                         FinalReplyReservation::Reserved { effect_claim_id } => {
                             let mut fr_ctx = ctx.clone();
                             fr_ctx.reserved_effect_claim_id = Some(effect_claim_id.clone());
@@ -1460,7 +1534,7 @@ impl RunExecutor {
 
                 let args_sha = canonical_json_sha256(&args);
                 let unique_tc_id = format!("{}_{}_{}", lease.run_id.simple(), turn_index, call_id);
-                let safe_output = project_and_cap_tool_output(
+                let projected = project_and_cap_tool_output(
                     self.tools.as_ref(),
                     &ctx,
                     &unique_tc_id,
@@ -1469,6 +1543,7 @@ impl RunExecutor {
                     self.config.compaction.max_tool_result_bytes_mcp,
                 )
                 .await;
+                let safe_output = projected.safe_output;
                 let safe_error = outcome.safe_error.as_ref().map(sanitize_safe_output);
 
                 audits.push(ToolCallAuditRecord {
@@ -1483,6 +1558,7 @@ impl RunExecutor {
                     status: outcome.status,
                     safe_output: Some(safe_output.clone()),
                     safe_error,
+                    harness_offloaded_path: projected.harness_offloaded_path,
                     effect_claim_id: outcome.effect_claim_id,
                     duration_ms: Some(outcome.duration_ms),
                 });
@@ -1608,8 +1684,8 @@ impl RunExecutor {
                 if let Some(outcome) = self.finish_cancelled(lease, turn_index).await? {
                     return Ok(OverflowAction::Stop(outcome));
                 }
-                // Cancel was revoked mid-compaction; retry the turn cleanly instead of failing!
-                Ok(OverflowAction::RetryTurn)
+                // Cancel was revoked mid-compaction; restore overflow_retried and retry turn cleanly!
+                Ok(OverflowAction::RetryAfterRevokedCancel)
             }
             Ok(CompactionOutcome::Failed(_) | CompactionOutcome::Skipped) => {
                 Ok(OverflowAction::Fail)
@@ -1685,6 +1761,7 @@ impl RunExecutor {
                 status: "aborted_synthetic".to_string(),
                 safe_output: Some(safe_out.clone()),
                 safe_error: Some(json!({"code": "worker_crash_recovery"})),
+                harness_offloaded_path: None,
                 effect_claim_id: None,
                 duration_ms: Some(0),
             });
@@ -1874,6 +1951,7 @@ impl RunExecutor {
 
 enum OverflowAction {
     RetryTurn,
+    RetryAfterRevokedCancel,
     Stop(ExecutionOutcome),
     Fail,
 }

@@ -107,11 +107,20 @@ impl ToolExecutor for NoopToolExecutor {
     }
 }
 
+/// Harness-projected tool output separating untrusted tool JSON from harness-owned offload provenance.
+#[derive(Debug, Clone)]
+pub struct ProjectedToolOutput {
+    pub safe_output: Value,
+    /// `Some(path)` ONLY when the harness itself offloaded an oversized non-error output.
+    /// Tool-supplied JSON fields can NEVER populate this field.
+    pub harness_offloaded_path: Option<String>,
+}
+
 /// Projects tool output safely (`SPEC.md` §6.1 & §10):
 /// 1. Redacts credentials, bearer tokens, signed upload URLs, private keys, and context handles first.
 /// 2. Preserves error diagnostics verbatim (never silently truncating error payloads).
 /// 3. For oversized non-error outputs, persists via `offload_large_output` when available and
-///    emits a deterministic hash-addressed stub (explicitly flagging if offload was unavailable).
+///    emits a deterministic hash-addressed stub + separate harness-owned provenance path.
 pub async fn project_and_cap_tool_output(
     executor: &dyn ToolExecutor,
     ctx: &ToolExecutionContext,
@@ -119,10 +128,13 @@ pub async fn project_and_cap_tool_output(
     output: &Value,
     is_error: bool,
     max_bytes: usize,
-) -> Value {
+) -> ProjectedToolOutput {
     let sanitized = sanitize_safe_output(output);
     if is_error {
-        return sanitized;
+        return ProjectedToolOutput {
+            safe_output: sanitized,
+            harness_offloaded_path: None,
+        };
     }
 
     let serialized = match &sanitized {
@@ -130,7 +142,10 @@ pub async fn project_and_cap_tool_output(
         other => serde_json::to_string(other).unwrap_or_default(),
     };
     if serialized.len() <= max_bytes {
-        return sanitized;
+        return ProjectedToolOutput {
+            safe_output: sanitized,
+            harness_offloaded_path: None,
+        };
     }
 
     let digest = sha256_hex(serialized.as_bytes());
@@ -138,7 +153,12 @@ pub async fn project_and_cap_tool_output(
         .offload_large_output(ctx, tool_call_id, serialized.as_bytes(), &digest)
         .await;
 
-    enforce_tool_output_cap(&sanitized, false, max_bytes, offloaded_path.as_deref())
+    let safe_output =
+        enforce_tool_output_cap(&sanitized, false, max_bytes, offloaded_path.as_deref());
+    ProjectedToolOutput {
+        safe_output,
+        harness_offloaded_path: offloaded_path,
+    }
 }
 
 /// Synchronous deterministic capping helper (assumes input is already sanitized).

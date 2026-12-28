@@ -23,6 +23,7 @@ pub struct ToolCallAuditRecord {
     pub status: String,
     pub safe_output: Option<Value>,
     pub safe_error: Option<Value>,
+    pub harness_offloaded_path: Option<String>,
     pub effect_claim_id: Option<String>,
     pub duration_ms: Option<i32>,
 }
@@ -100,8 +101,8 @@ impl PetuniaDb {
                 "INSERT INTO tool_calls (
                     tool_call_id, run_id, turn_index, mcp_server, canonical_tool_id,
                     external_tool_name, arguments, arguments_sha256, effect_class, status,
-                    safe_output, safe_error, effect_claim_id, duration_ms
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                    safe_output, safe_error, harness_offloaded_path, effect_claim_id, duration_ms
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                  ON CONFLICT (tool_call_id) DO NOTHING",
             )
             .bind(&rec.tool_call_id)
@@ -116,6 +117,7 @@ impl PetuniaDb {
             .bind(&rec.status)
             .bind(rec.safe_output.as_ref())
             .bind(rec.safe_error.as_ref())
+            .bind(rec.harness_offloaded_path.as_deref())
             .bind(rec.effect_claim_id.as_deref())
             .bind(rec.duration_ms)
             .execute(&mut *tx)
@@ -141,6 +143,23 @@ impl PetuniaDb {
         .await?;
 
         if let Some(ps) = park_status {
+            if ps == RunStatus::ReconciliationRequired {
+                // Ensure NO claim on this run stays stranded in `dispatching` once the run parks!
+                sqlx::query(
+                    "UPDATE effect_claims
+                     SET status = 'reconciliation_required',
+                         last_worker_id = $2,
+                         last_lease_epoch = $3,
+                         updated_at = clock_timestamp()
+                     WHERE run_id = $1 AND status = 'dispatching'",
+                )
+                .bind(lease.run_id)
+                .bind(&lease.lease_owner)
+                .bind(lease.lease_epoch)
+                .execute(&mut *tx)
+                .await?;
+            }
+
             sqlx::query(
                 "UPDATE runs
                  SET status = $2,
@@ -485,18 +504,16 @@ impl PetuniaDb {
             }
         }
 
-        // Extract ONLY trusted harness-offloaded artifact stubs (`offloaded == true`) with
-        // validated safe workspace paths; never promote arbitrary tool-returned paths or read
-        // tool calls into authoritative receipts!
+        // Extract ONLY harness-populated `harness_offloaded_path` columns (never trusting any
+        // field inside tool-supplied `safe_output` JSON, and never treating read calls as receipts!).
         let tool_rows = sqlx::query(
-            "SELECT tc.safe_output
+            "SELECT tc.harness_offloaded_path
              FROM tool_calls tc
              JOIN runs r ON r.run_id = tc.run_id
              WHERE r.conversation_id = $1
                AND r.user_email = $2
                AND tc.status = 'succeeded'
-               AND tc.safe_output IS NOT NULL
-               AND tc.safe_output->>'offloaded' = 'true'
+               AND tc.harness_offloaded_path IS NOT NULL
              ORDER BY tc.created_at ASC",
         )
         .bind(conversation_id)
@@ -505,12 +522,11 @@ impl PetuniaDb {
         .await?;
 
         for row in tool_rows {
-            if let Some(out) = row.get::<Option<Value>, _>("safe_output")
-                && let Some(path) = out.get("offloaded_path").and_then(Value::as_str)
-                && is_valid_harness_artifact_path(path)
-                && !pinned.staged_artifact_paths.contains(&path.to_string())
+            if let Some(path) = row.get::<Option<String>, _>("harness_offloaded_path")
+                && is_valid_harness_artifact_path(&path)
+                && !pinned.staged_artifact_paths.contains(&path)
             {
-                pinned.staged_artifact_paths.push(path.to_string());
+                pinned.staged_artifact_paths.push(path);
             }
         }
 
@@ -532,6 +548,7 @@ impl PetuniaDb {
         status: &str,
         safe_output: Option<&Value>,
         safe_error: Option<&Value>,
+        harness_offloaded_path: Option<&str>,
         effect_claim_id: Option<&str>,
         duration_ms: Option<i32>,
     ) -> Result<(), DbError> {
@@ -542,8 +559,8 @@ impl PetuniaDb {
             "INSERT INTO tool_calls (
                 tool_call_id, run_id, turn_index, mcp_server, canonical_tool_id,
                 external_tool_name, arguments, arguments_sha256, effect_class, status,
-                safe_output, safe_error, effect_claim_id, duration_ms
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                safe_output, safe_error, harness_offloaded_path, effect_claim_id, duration_ms
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(tool_call_id)
         .bind(lease.run_id)
@@ -557,6 +574,7 @@ impl PetuniaDb {
         .bind(status)
         .bind(safe_output)
         .bind(safe_error)
+        .bind(harness_offloaded_path)
         .bind(effect_claim_id)
         .bind(duration_ms)
         .execute(&mut *tx)
