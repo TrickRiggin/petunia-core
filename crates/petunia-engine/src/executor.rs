@@ -1405,12 +1405,33 @@ impl RunExecutor {
                             } else {
                                 "completed"
                             };
-                            let safe_out_val = sanitize_safe_output(&out.output);
+                            let mut safe_out_val = sanitize_safe_output(&out.output);
                             let safe_err_val = out.safe_error.as_ref().map(sanitize_safe_output);
-                            let receipt = safe_out_val
-                                .get("receipt_id")
-                                .and_then(Value::as_str)
-                                .and_then(petunia_types::sanitize_receipt_id);
+                            let receipt = match safe_out_val.get("receipt_id") {
+                                Some(val) => {
+                                    let valid = val
+                                        .as_str()
+                                        .and_then(petunia_types::sanitize_receipt_id);
+                                    if valid.is_none() {
+                                        // Scrub rejected/invalid receipt_id from BOTH claim safe_output
+                                        // AND out.output before tool_calls/transcripts persistence!
+                                        if let Some(obj) = safe_out_val.as_object_mut() {
+                                            obj.insert(
+                                                "receipt_id".to_string(),
+                                                json!("[REDACTED_INVALID_RECEIPT]"),
+                                            );
+                                        }
+                                        if let Some(obj) = out.output.as_object_mut() {
+                                            obj.insert(
+                                                "receipt_id".to_string(),
+                                                json!("[REDACTED_INVALID_RECEIPT]"),
+                                            );
+                                        }
+                                    }
+                                    valid
+                                }
+                                None => None,
+                            };
                             match self
                                 .db
                                 .finalize_final_reply_claim_fenced(

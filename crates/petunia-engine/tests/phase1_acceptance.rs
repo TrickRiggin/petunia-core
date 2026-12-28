@@ -2986,7 +2986,7 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
                 effect_class: EffectClass::FinalReply,
                 status: "succeeded".into(),
                 is_error: false,
-                output: json!({"receipt_id": "Bearer SECRET_RECEIPT_TOKEN_999"}),
+                output: json!({"receipt_id": "Bearer  SECRET_RECEIPT_TOKEN_999"}),
                 safe_error: None,
                 effect_claim_id: ctx.reserved_effect_claim_id.clone(),
                 duration_ms: 1,
@@ -3007,15 +3007,48 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
             .unwrap(),
         ExecutionOutcome::Completed
     );
-    let stored_rcpt: Option<String> = sqlx::query_scalar(
-        "SELECT external_receipt_id FROM effect_claims WHERE request_id = 'req-sec-rcpt'",
+    let stored_claim: (Option<String>, Option<Value>) = sqlx::query_as(
+        "SELECT external_receipt_id, safe_output FROM effect_claims WHERE request_id = 'req-sec-rcpt'",
     )
     .fetch_one(db.pool())
     .await
     .unwrap();
     assert!(
-        stored_rcpt.is_none(),
-        "secret-bearing FinalReply receipt_id must be rejected before persistence, got {stored_rcpt:?}"
+        stored_claim.0.is_none(),
+        "secret-bearing FinalReply receipt_id must be rejected before persistence, got {:?}",
+        stored_claim.0
+    );
+    assert!(
+        !serde_json::to_string(&stored_claim.1)
+            .unwrap()
+            .contains("SECRET_RECEIPT_TOKEN_999"),
+        "secret-bearing FinalReply receipt_id must NOT persist in effect_claims.safe_output"
+    );
+    let tc_sr_out: Option<Value> = sqlx::query_scalar(
+        "SELECT safe_output FROM tool_calls WHERE run_id = $1 AND canonical_tool_id = 'send_final_reply'",
+    )
+    .bind(enq_sr.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        !serde_json::to_string(&tc_sr_out)
+            .unwrap()
+            .contains("SECRET_RECEIPT_TOKEN_999"),
+        "secret-bearing FinalReply receipt_id must NOT persist in tool_calls.safe_output"
+    );
+    let sr_audit = db
+        .load_full_transcript_for_audit_scoped(
+            &UserScope::new("alice@example.com", Authority::Employee),
+            enq_sr.conversation_id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&sr_audit)
+            .unwrap()
+            .contains("SECRET_RECEIPT_TOKEN_999"),
+        "secret-bearing FinalReply receipt_id must NOT persist in transcripts"
     );
     let pinned_sr = db
         .extract_pinned_state(

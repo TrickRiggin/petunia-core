@@ -393,8 +393,27 @@ fn redact_bearer_tokens(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
-            let tok_start = i + 7;
+        let prev_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let scheme = if prev_boundary
+            && i + 6 < bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            Some(("Bearer", 6))
+        } else if prev_boundary
+            && i + 5 < bytes.len()
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
+            && matches!(bytes[i + 5], b' ' | b'\t')
+        {
+            Some(("Basic", 5))
+        } else {
+            None
+        };
+        if let Some((label, slen)) = scheme {
+            let mut tok_start = i + slen;
+            while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
             let mut tok_end = tok_start;
             while tok_end < bytes.len()
                 && !bytes[tok_end].is_ascii_whitespace()
@@ -403,7 +422,8 @@ fn redact_bearer_tokens(input: &str) -> String {
                 tok_end += 1;
             }
             if tok_end - tok_start >= 8 {
-                out.push_str("Bearer [REDACTED]");
+                out.push_str(label);
+                out.push_str(" [REDACTED]");
                 i = tok_end;
                 continue;
             }
@@ -579,6 +599,12 @@ mod tests {
         let empty_esc = r#"{\"client_secret\": \"\", \"code\": 400}"#;
         let clean_empty_esc = redact_sensitive_text(empty_esc);
         assert_eq!(clean_empty_esc, empty_esc);
+
+        // Multi-space / tab Bearer & Basic schemes must also be scrubbed!
+        let multi_ws = "Bearer   multi_space_secret_999 and Basic\tdXNlcjpwYXNzMTIz";
+        let clean_multi = redact_sensitive_text(multi_ws);
+        assert!(!clean_multi.contains("multi_space_secret_999"));
+        assert!(!clean_multi.contains("dXNlcjpwYXNzMTIz"));
 
         // Receipt ID validation rejects secrets & injection payloads while keeping clean IDs!
         assert_eq!(sanitize_receipt_id("rcpt_abc-123.45"), Some("rcpt_abc-123.45".into()));
