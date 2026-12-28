@@ -1403,18 +1403,33 @@ impl RunExecutor {
                             duration_ms: 0,
                             park_run_status: None,
                         },
-                        FinalReplyReservation::AlreadyCompleted { effect_claim_id } => {
+                        FinalReplyReservation::AlreadyCompleted {
+                            effect_claim_id,
+                            external_receipt_id,
+                            safe_output,
+                        } => {
+                            let mut out = safe_output.unwrap_or_else(|| {
+                                json!({
+                                    "deduplicated": true,
+                                    "effect_claim_id": effect_claim_id,
+                                    "reason": "final reply already delivered for this request",
+                                })
+                            });
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert("deduplicated".to_string(), Value::Bool(true));
+                                obj.entry("effect_claim_id".to_string())
+                                    .or_insert_with(|| Value::String(effect_claim_id.clone()));
+                                if let Some(ref rcpt) = external_receipt_id {
+                                    obj.insert("receipt_id".to_string(), Value::String(rcpt.clone()));
+                                }
+                            }
                             ToolCallOutcome {
                                 mcp_server: None,
                                 canonical_tool_id: canon.clone(),
                                 effect_class: EffectClass::FinalReply,
                                 status: "succeeded".to_string(),
                                 is_error: false,
-                                output: json!({
-                                    "deduplicated": true,
-                                    "effect_claim_id": effect_claim_id,
-                                    "reason": "final reply already delivered for this request",
-                                }),
+                                output: out,
                                 safe_error: None,
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
@@ -1998,6 +2013,14 @@ impl RunExecutor {
 
         for (call_id, prov_id, name, args) in calls {
             let (canon, eff) = self.tools.classify_tool(&name).await;
+            let locked_keys = self
+                .tools
+                .tool_guard_info(&name)
+                .await
+                .map(|g| g.locked_argument_keys)
+                .unwrap_or_else(|| self.db.locked_argument_keys());
+            let effective_args =
+                petunia_types::strip_locked_arguments_from_value(&args, &locked_keys);
             let safe_out = json!({
                 "aborted": true,
                 "reason": "previous worker crashed before tool results were recorded; do not assume write succeeded without checking state",
@@ -2010,8 +2033,8 @@ impl RunExecutor {
                 mcp_server: None,
                 canonical_tool_id: canon,
                 external_tool_name: name.clone(),
-                arguments: sanitize_safe_output(&args),
-                arguments_sha256: canonical_json_sha256(&args),
+                arguments: sanitize_safe_output(&effective_args),
+                arguments_sha256: canonical_json_sha256(&effective_args),
                 effect_class: eff,
                 status: "aborted_synthetic".to_string(),
                 safe_output: Some(safe_out.clone()),

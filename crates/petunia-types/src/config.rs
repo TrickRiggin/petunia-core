@@ -352,6 +352,27 @@ pub struct McpPackConfig {
     pub tool_overrides: BTreeMap<String, McpToolPolicyOverride>,
 }
 
+impl McpPackConfig {
+    /// Returns the effective `credential_lane_guards.guard_key`.
+    /// When `daily_limit_units` is configured on an `engine` pack without an explicit `guard_key`,
+    /// derives a deterministic pack-scoped key (`pack:<id>`) so daily limits can NEVER silently
+    /// go unenforced.
+    pub fn effective_guard_key(&self) -> Option<String> {
+        if let Some(gk) = self
+            .guard_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(gk.to_string());
+        }
+        if self.ownership_mode == OwnershipMode::Engine && self.daily_limit_units.is_some() {
+            return Some(format!("pack:{}", self.id));
+        }
+        None
+    }
+}
+
 fn default_ownership_engine() -> OwnershipMode {
     OwnershipMode::Engine
 }
@@ -522,6 +543,22 @@ impl PetuniaConfig {
             if pack.timeout_seconds == 0 {
                 return Err(ConfigError::Validation(format!(
                     "mcp_packs[{}].timeout_seconds must be >= 1",
+                    pack.id
+                )));
+            }
+            if let Some(limit) = pack.daily_limit_units
+                && limit <= 0
+            {
+                return Err(ConfigError::Validation(format!(
+                    "mcp_packs[{}].daily_limit_units must be >= 1",
+                    pack.id
+                )));
+            }
+            if let Some(ref gk) = pack.guard_key
+                && gk.trim().is_empty()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "mcp_packs[{}].guard_key cannot be empty or whitespace",
                     pack.id
                 )));
             }

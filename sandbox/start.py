@@ -4,6 +4,7 @@
 probing kernel Landlock/seccomp availability, and enforcing configured egress controls."""
 import ctypes
 import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -59,16 +60,63 @@ def probe_kernel_isolation() -> dict:
     return status
 
 
+def _kernel_ipv6_enabled() -> bool:
+    try:
+        disabled_flag = Path("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+        if disabled_flag.exists() and disabled_flag.read_text().strip() == "1":
+            return False
+        if_inet6 = Path("/proc/net/if_inet6")
+        return if_inet6.exists() and bool(if_inet6.read_text().strip())
+    except OSError:
+        return False
+
+
+def _ensure_firewall_rules(binary: str, uid_range: str, allow_cidrs: list[str]) -> None:
+    rules = [
+        ["-m", "owner", "--uid-owner", uid_range, "-o", "lo", "-j", "ACCEPT"],
+        [
+            "-m",
+            "owner",
+            "--uid-owner",
+            uid_range,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "ACCEPT",
+        ],
+    ]
+    for cidr in allow_cidrs:
+        rules.append(
+            ["-m", "owner", "--uid-owner", uid_range, "-d", cidr, "-j", "ACCEPT"]
+        )
+    rules.append(["-m", "owner", "--uid-owner", uid_range, "-j", "REJECT"])
+    for rule in rules:
+        check = subprocess.run(
+            [binary, "-w", "-C", "OUTPUT", *rule],
+            check=False,
+            capture_output=True,
+        )
+        if check.returncode != 0:
+            subprocess.run(
+                [binary, "-w", "-A", "OUTPUT", *rule],
+                check=True,
+                capture_output=True,
+            )
+
+
 def configure_egress_policy() -> dict:
-    """Enforces explicit egress policy for ALL employee UIDs (`>= 20000`, matching
-    `control.py`'s `20000 + ... % 1000000000` UID allocation!).
+    """Enforce configured employee-UID egress firewall rules across BOTH IPv4 (`iptables`) and
+    IPv6 (`ip6tables`, whenever IPv6 is enabled in the kernel), or fail closed when required.
 
     Supported `PETUNIA_SANDBOX_EGRESS_MODE` values:
-    - `none` (default): blocks outbound non-loopback traffic from employee UIDs when `iptables`
-      and `CAP_NET_ADMIN` are available; fails closed by default in production (unless
-      `PETUNIA_SANDBOX_ALLOW_EPHEMERAL=1` and `PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT` is not `"1"`).
-    - `allowlist`: allows only comma-separated CIDRs/IPs in `PETUNIA_SANDBOX_EGRESS_ALLOWLIST`
-      for employee UIDs and drops all other outbound traffic.
+    - `none` (default): blocks outbound non-loopback IPv4 & IPv6 traffic from employee UIDs when
+      `iptables`/`ip6tables` and `CAP_NET_ADMIN` are available; fails closed by default in
+      production (unless `PETUNIA_SANDBOX_ALLOW_EPHEMERAL=1` and
+      `PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT` is not `"1"`).
+    - `allowlist`: allows only comma-separated IPv4/IPv6 CIDRs/IPs in
+      `PETUNIA_SANDBOX_EGRESS_ALLOWLIST` for employee UIDs and rejects all other outbound traffic.
     - `unrestricted`: explicitly opts out of firewall rules (for isolated test networks).
     """
     mode = os.environ.get("PETUNIA_SANDBOX_EGRESS_MODE", "none").strip().lower()
@@ -83,40 +131,45 @@ def configure_egress_policy() -> dict:
         require = (not allow_ephemeral) and (mode in {"none", "allowlist"})
 
     uid_range = "20000-2147483647"
+    ipv6_enabled = _kernel_ipv6_enabled()
+    ipv4_enforced = False
+    ipv6_enforced = False
     enforced = False
     reason = "not_attempted"
 
     if mode == "unrestricted":
         reason = "unrestricted_mode"
     elif mode in {"none", "allowlist"}:
+        v4_cidrs: list[str] = []
+        v6_cidrs: list[str] = []
+        if mode == "allowlist":
+            raw_allow = os.environ.get("PETUNIA_SANDBOX_EGRESS_ALLOWLIST", "")
+            for entry in [c.strip() for c in raw_allow.split(",") if c.strip()]:
+                net = ipaddress.ip_network(entry, strict=False)
+                if net.version == 4:
+                    v4_cidrs.append(str(net))
+                else:
+                    v6_cidrs.append(str(net))
+
         iptables = shutil.which("iptables")
+        ip6tables = shutil.which("ip6tables")
         if not iptables:
             reason = "iptables_missing"
+        elif ipv6_enabled and not ip6tables:
+            reason = "ip6tables_missing"
         else:
             try:
-                # Apply rules strictly across the full employee UID range (20000..2147483647),
-                # leaving root/sshd control traffic unaffected.
-                subprocess.run(
-                    [iptables, "-w", "-C", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-o", "lo", "-j", "ACCEPT"],
-                    check=False, capture_output=True,
-                )
-                cmds = [
-                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-o", "lo", "-j", "ACCEPT"],
-                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
-                ]
-                if mode == "allowlist":
-                    raw_allow = os.environ.get("PETUNIA_SANDBOX_EGRESS_ALLOWLIST", "")
-                    for cidr in [c.strip() for c in raw_allow.split(",") if c.strip()]:
-                        cmds.append(
-                            [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-d", cidr, "-j", "ACCEPT"]
-                        )
-                cmds.append(
-                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", uid_range, "-j", "REJECT"]
-                )
-                for cmd in cmds:
-                    subprocess.run(cmd, check=True, capture_output=True)
-                enforced = True
-                reason = "iptables_enforced"
+                _ensure_firewall_rules(iptables, uid_range, v4_cidrs)
+                ipv4_enforced = True
+                if ipv6_enabled:
+                    assert ip6tables is not None
+                    _ensure_firewall_rules(ip6tables, uid_range, v6_cidrs)
+                    ipv6_enforced = True
+                    enforced = True
+                    reason = "iptables_and_ip6tables_enforced"
+                else:
+                    enforced = True
+                    reason = "iptables_enforced_ipv6_disabled"
             except subprocess.SubprocessError:
                 enforced = False
                 reason = "cap_net_admin_unavailable_rely_on_network_namespace"
@@ -133,6 +186,9 @@ def configure_egress_policy() -> dict:
         "event": "sandbox_egress_policy",
         "mode": mode,
         "uid_range": uid_range,
+        "ipv6_enabled": ipv6_enabled,
+        "ipv4_enforced": ipv4_enforced,
+        "ipv6_enforced": ipv6_enforced,
         "enforced_in_container": enforced,
         "detail": reason,
     }

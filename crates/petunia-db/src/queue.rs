@@ -77,9 +77,17 @@ pub struct PreWriteSignalCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinalReplyReservation {
-    Reserved { effect_claim_id: String },
-    AlreadyCompleted { effect_claim_id: String },
-    AmbiguousExisting { effect_claim_id: String },
+    Reserved {
+        effect_claim_id: String,
+    },
+    AlreadyCompleted {
+        effect_claim_id: String,
+        external_receipt_id: Option<String>,
+        safe_output: Option<Value>,
+    },
+    AmbiguousExisting {
+        effect_claim_id: String,
+    },
     AlreadyNotExecuted { effect_claim_id: String },
     PendingConfirmation { effect_claim_id: String },
     ActionMismatch { effect_claim_id: String },
@@ -343,6 +351,12 @@ impl PetuniaDb {
                                         orphan_turn,
                                         call_id
                                     );
+                                    let locked_keys = self.locked_argument_keys();
+                                    let effective_args =
+                                        petunia_types::strip_locked_arguments_from_value(
+                                            &arguments,
+                                            &locked_keys,
+                                        );
                                     sqlx::query(
                                         "INSERT INTO tool_calls (
                                             tool_call_id, run_id, turn_index, canonical_tool_id,
@@ -356,8 +370,8 @@ impl PetuniaDb {
                                     .bind(orphan_turn)
                                     .bind(&name)
                                     .bind(&name)
-                                    .bind(sanitize_safe_output(&arguments))
-                                    .bind(canonical_json_sha256(&arguments))
+                                    .bind(sanitize_safe_output(&effective_args))
+                                    .bind(canonical_json_sha256(&effective_args))
                                     .bind(EffectClass::Write.as_str())
                                     .bind(&safe_out)
                                     .bind(json!({"code": "cross_run_orphan_recovery"}))
@@ -1276,12 +1290,15 @@ impl PetuniaDb {
             None => None,
         };
 
-        let steer_text = payload
+        // Preserve leading horizontal indentation (spaces/tabs) so indented Markdown code blocks
+        // like `"    CONFIRM <64hex>"` are NEVER normalized into valid confirmation commands!
+        let raw_steer = payload
             .get("message")
             .or_else(|| payload.get("text"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
+            .unwrap_or("");
+        let steer_text = raw_steer
+            .trim_matches(|c| c == '\r' || c == '\n')
             .to_string();
 
         let Some((sender_is_owner, sender_authority)) = valid_sender else {
@@ -1298,7 +1315,7 @@ impl PetuniaDb {
             return Ok(SteerConsumeOutcome::RejectedStale);
         };
 
-        if steer_text.is_empty() {
+        if steer_text.trim().is_empty() {
             sqlx::query(
                 "UPDATE run_signals
                  SET status = 'rejected_stale', consumed_at = clock_timestamp(), consumed_turn_index = $2
@@ -1501,7 +1518,8 @@ impl PetuniaDb {
         // Lock ALL existing `is_final_reply = true` claims on this request so a completed,
         // ambiguous, pending, or mismatched claim can NEVER be bypassed across turns or edits!
         let existing_rows = sqlx::query(
-            "SELECT effect_claim_id, run_id, status, canonical_tool_id, arguments_sha256
+            "SELECT effect_claim_id, run_id, status, canonical_tool_id, arguments_sha256,
+                    external_receipt_id, safe_output
              FROM effect_claims
              WHERE request_id = $1 AND is_final_reply = true
              ORDER BY created_at ASC
@@ -1522,10 +1540,14 @@ impl PetuniaDb {
 
             match st.as_str() {
                 "completed" => {
+                    let external_receipt_id: Option<String> = ex.get("external_receipt_id");
+                    let safe_output: Option<Value> = ex.get("safe_output");
                     tx.commit().await?;
                     return Ok((
                         FinalReplyReservation::AlreadyCompleted {
                             effect_claim_id: cid,
+                            external_receipt_id,
+                            safe_output,
                         },
                         0,
                         0,
@@ -1662,12 +1684,27 @@ impl PetuniaDb {
             effect_key.to_string()
         };
 
+        // Fail closed if a daily limit is configured on an engine-mode final reply without a guard_key!
+        if ownership_mode == OwnershipMode::Engine
+            && let Some(gp) = guard_policy
+            && gp.daily_limit_units.is_some()
+            && gp
+                .guard_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(DbError::InvalidData(
+                "daily_limit_units requires a non-empty guard_key".into(),
+            ));
+        }
+
         // Check credential_lane_guards and reserve worst-case units (when in `engine` mode).
         let mut reserved_units = 0i32;
         let mut stored_guard_key: Option<String> = None;
         if ownership_mode == OwnershipMode::Engine
             && let Some(gp) = guard_policy
-            && let Some(guard_key) = gp.guard_key
+            && let Some(guard_key) = gp.guard_key.map(str::trim).filter(|s| !s.is_empty())
         {
             let units = gp.mutation_units.max(1);
             sqlx::query(

@@ -529,6 +529,30 @@ pub struct ConfirmationChallenge {
     pub approval_phrase: String,
 }
 
+/// Strips server-locked argument keys from a tool's runtime arguments object BEFORE hashing
+/// `arguments_sha256` or building `effect_key` so model-authored forged keys cannot mint
+/// distinct claims or inconsistent audit hashes for identical upstream operations.
+pub fn strip_locked_arguments_from_value(
+    arguments: &serde_json::Value,
+    locked_keys: &[String],
+) -> serde_json::Value {
+    if locked_keys.is_empty() {
+        return arguments.clone();
+    }
+    match arguments {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if !locked_keys.iter().any(|lk| lk == k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// Validates and sanitizes an external receipt identifier before persistence or promotion into
 /// authoritative compaction checkpoints (`SPEC.md` §10.3). Rejects secret-bearing values,
 /// whitespace/control characters, tag characters, or overlong strings.

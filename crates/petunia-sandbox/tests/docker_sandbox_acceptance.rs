@@ -659,5 +659,130 @@ finally:
     let (_meta, keep_bytes) = backend.get_bytes(profile_alice, "keep.txt").await.unwrap();
     assert_eq!(keep_bytes, b"KEEP_ME");
 
+    // 9. Round 4 live Docker regressions:
+    // 9a. 1,600 sibling directories (exceeding default 1024 RLIMIT_NOFILE) MUST be counted in full
+    //     by `_dir_usage_bytes_nofollow` without skipping trees on EMFILE!
+    let sib_setup = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(
+                concat!(
+                    "python3 -c 'import os; os.makedirs(\"sib_tree\", exist_ok=True)\n",
+                    "for i in range(1600):\n",
+                    "    d = f\"sib_tree/d_{i:04d}\"\n",
+                    "    os.makedirs(d, exist_ok=True)\n",
+                    "    with open(f\"{d}/x.bin\", \"wb\") as f:\n",
+                    "        f.write(b\"A\")\n",
+                    "print(\"SIB_READY\")'",
+                ),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sib_setup.exit_code, 0);
+    let quota_py = format!(
+        concat!(
+            "import importlib.machinery, importlib.util, os\n",
+            "loader = importlib.machinery.SourceFileLoader('ctl', '/usr/local/bin/petunia-sandbox-control')\n",
+            "spec = importlib.util.spec_from_loader('ctl', loader)\n",
+            "m = importlib.util.module_from_spec(spec); loader.exec_module(m)\n",
+            "fd = os.open('/opt/petunia/rootfs/workspaces/{profile_alice}/sib_tree', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)\n",
+            "try:\n",
+            "    print(m._dir_usage_bytes_nofollow(fd))\n",
+            "finally:\n",
+            "    os.close(fd)\n",
+        ),
+        profile_alice = profile_alice,
+    );
+    let quota_check = Command::new("docker")
+        .args([
+            "exec",
+            &guard.container_name,
+            "python3",
+            "-c",
+            &quota_py,
+        ])
+        .output()
+        .expect("docker exec quota check");
+    assert!(
+        quota_check.status.success(),
+        "quota check failed: {}",
+        String::from_utf8_lossy(&quota_check.stderr)
+    );
+    let measured_sib_bytes: u64 = String::from_utf8_lossy(&quota_check.stdout)
+        .trim()
+        .parse()
+        .expect("numeric byte count");
+    assert_eq!(
+        measured_sib_bytes, 1600,
+        "bounded-FD quota walk must count ALL 1,600 sibling directories (not truncate at ~1,019 on EMFILE)"
+    );
+
+    // 9b. 15-deep expired file under `inputs/` MUST be removed by `prune` (zero 8-level depth cap)!
+    let deep_in_path = "inputs/p1/p2/p3/p4/p5/p6/p7/p8/p9/p10/p11/p12/p13/p14/p15/expired.bin";
+    backend
+        .put_bytes(profile_alice, deep_in_path, b"OLD_DEEP_INPUT")
+        .await
+        .unwrap();
+    let age_res = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(format!(
+                "python3 -c 'import os, time; t = time.time() - 86400; os.utime(\"{deep_in_path}\", (t, t))'"
+            )),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(age_res.exit_code, 0);
+    let pruned_deep = backend
+        .prune(
+            profile_alice,
+            PrunePolicy {
+                token_ttl_secs: 3600,
+                tmp_ttl_secs: 3600,
+                inputs_ttl_secs: 3600,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        pruned_deep.removed_inputs >= 1,
+        "15-deep expired input must be pruned (removed_inputs={})",
+        pruned_deep.removed_inputs
+    );
+    assert!(
+        backend.get_bytes(profile_alice, deep_in_path).await.is_err(),
+        "15-deep expired input must no longer exist after prune"
+    );
+
+    // 9c. Verify `ip6tables` binary is installed in the image and `start.py` enforces BOTH IPv4 + IPv6!
+    let fw_check = Command::new("docker")
+        .args([
+            "exec",
+            &guard.container_name,
+            "python3",
+            "-c",
+            concat!(
+                "import importlib.machinery, importlib.util, shutil\n",
+                "assert shutil.which('iptables'), 'iptables missing'\n",
+                "assert shutil.which('ip6tables'), 'ip6tables missing'\n",
+                "loader = importlib.machinery.SourceFileLoader('st', '/usr/local/bin/petunia-sandbox-start')\n",
+                "spec = importlib.util.spec_from_loader('st', loader)\n",
+                "m = importlib.util.module_from_spec(spec); loader.exec_module(m)\n",
+                "assert hasattr(m, '_ensure_firewall_rules') and hasattr(m, '_kernel_ipv6_enabled')\n",
+                "print('DUAL_STACK_OK')\n",
+            ),
+        ])
+        .output()
+        .expect("docker exec ip6tables check");
+    assert!(
+        fw_check.status.success(),
+        "dual-stack firewall check failed: {}",
+        String::from_utf8_lossy(&fw_check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fw_check.stdout).contains("DUAL_STACK_OK"));
+
     let _ = std::fs::remove_dir_all(&key_dir);
 }

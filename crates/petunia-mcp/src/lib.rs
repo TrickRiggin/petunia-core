@@ -5,7 +5,9 @@ pub mod client;
 pub mod naming;
 
 pub use cache::{CacheLookup, CachedReadValue, ReadCache, ReadCacheKey};
-pub use client::{HttpBoundaryTrace, PetuniaHttpMcpClient, INTERNAL_META_IDEMPOTENCY_KEY};
+pub use client::{
+    HttpBoundaryTrace, PetuniaHttpMcpClient, INTERNAL_META_IDEMPOTENCY_KEY, INTERNAL_META_TRACE_ID,
+};
 pub use naming::{
     compute_catalog_pin_hash, detect_required_locked_keys, external_tool_name,
     strip_locked_arguments_from_schema, strip_locked_arguments_from_value,
@@ -418,7 +420,7 @@ impl McpRegistry {
                 effect_class,
                 min_authority,
                 ownership_mode: config.ownership_mode,
-                guard_key: config.guard_key.clone(),
+                guard_key: config.effective_guard_key(),
                 daily_limit_units: config.daily_limit_units,
                 conflict_suspend_threshold: config.conflict_suspend_threshold,
                 conflict_window_seconds: config.conflict_window_seconds,
@@ -572,7 +574,10 @@ impl McpRegistry {
             }
         }
 
-        let trace_key = req
+        // Per-attempt `trace_id` is ALWAYS unique (1:1 per invocation) so pre-send cancel/timeout
+        // tombstones NEVER collide with or poison retries sharing the stable `idempotency_key`!
+        let trace_id = format!("tr_{}", uuid::Uuid::now_v7().simple());
+        let idem_key = req
             .idempotency_key
             .clone()
             .unwrap_or_else(|| format!("mcp_{}", uuid::Uuid::now_v7().simple()));
@@ -580,8 +585,12 @@ impl McpRegistry {
         let mut params = CallToolRequestParams::new(tool.upstream_name.clone()).with_arguments(arg_map);
         let mut meta_map = Map::new();
         meta_map.insert(
+            INTERNAL_META_TRACE_ID.to_string(),
+            Value::String(trace_id.clone()),
+        );
+        meta_map.insert(
             INTERNAL_META_IDEMPOTENCY_KEY.to_string(),
-            Value::String(trace_key.clone()),
+            Value::String(idem_key),
         );
         params.meta = Some(RequestMetaObject(MetaObject(meta_map)));
 
@@ -591,9 +600,9 @@ impl McpRegistry {
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                // Atomically check trace OR plant `AbortedBeforeSend` tombstone so a queued
-                // `rmcp` worker task cannot fire an upstream POST after we classify `NotSent`!
-                let trace = pack.http_client.abort_or_take_trace(&trace_key);
+                // Atomically check trace OR plant per-attempt `AbortedBeforeSend` tombstone so a
+                // queued `rmcp` worker task cannot fire an upstream POST after `NotSent`!
+                let trace = pack.http_client.abort_or_take_trace(&trace_id);
                 let dispatch_outcome = match trace {
                     None | Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
                         DispatchOutcome::NotSent
@@ -614,7 +623,7 @@ impl McpRegistry {
             timed = tokio::time::timeout(timeout, call_fut) => {
                 match timed {
                     Ok(Ok(res)) => {
-                        let _ = pack.http_client.take_trace(&trace_key);
+                        let _ = pack.http_client.take_trace(&trace_id);
                         let (is_error, output) = normalize_call_tool_result(res);
                         McpCallOutcome {
                             pack_id: tool.pack_id.clone(),
@@ -628,7 +637,7 @@ impl McpRegistry {
                         }
                     }
                     Ok(Err(service_err)) => {
-                        let trace = pack.http_client.take_trace(&trace_key);
+                        let trace = pack.http_client.take_trace(&trace_id);
                         let err_str = service_err.to_string();
                         let (dispatch_outcome, http_status) = match &service_err {
                             // ONLY a real JSON-RPC `McpError` returned by the server proves the
@@ -670,8 +679,8 @@ impl McpRegistry {
                         }
                     }
                     Err(_) => {
-                        // Atomically plant `AbortedBeforeSend` tombstone if worker has not entered send!
-                        let trace = pack.http_client.abort_or_take_trace(&trace_key);
+                        // Atomically plant per-attempt `AbortedBeforeSend` tombstone if worker has not entered send!
+                        let trace = pack.http_client.abort_or_take_trace(&trace_id);
                         let dispatch_outcome = match trace {
                             None | Some(HttpBoundaryTrace::NotSent | HttpBoundaryTrace::AbortedBeforeSend) => {
                                 DispatchOutcome::NotSent

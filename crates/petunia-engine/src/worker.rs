@@ -36,6 +36,9 @@ impl WorkerPool {
         worker_prefix: impl Into<String>,
     ) -> Self {
         petunia_types::install_safe_panic_hook();
+        for pack in &config.mcp_packs {
+            db.register_locked_argument_keys(pack.locked_argument_keys.iter().cloned());
+        }
         Self {
             db,
             config,

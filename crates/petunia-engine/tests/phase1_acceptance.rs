@@ -3345,12 +3345,13 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
         )
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         r_after,
         petunia_db::FinalReplyReservation::AlreadyCompleted {
-            effect_claim_id: cid_new,
-        }
-    );
+            effect_claim_id,
+            ..
+        } if effect_claim_id == cid_new
+    ));
     db.complete_run_fenced(&lease_id, 2, "done", None, petunia_types::RequestStatus::Completed)
         .await
         .unwrap();

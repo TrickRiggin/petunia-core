@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import fcntl
 import hashlib
 import json
@@ -46,35 +47,56 @@ PROFILE_RE = re.compile(r"employee-[0-9a-f]{20}\Z")
 
 
 def _dir_usage_bytes_nofollow(root_fd: int) -> int:
-    """Iterative O_NOFOLLOW disk-usage walk with zero shallow depth cutoff (covers any valid
-    1024-byte relative path up to 512 nested directories without hitting Python recursion limits)."""
+    """Bounded-FD iterative O_NOFOLLOW disk-usage walk with zero shallow depth cutoff.
+    Holds strictly O(depth) open directory FDs simultaneously (never O(breadth) across siblings),
+    so thousands of sibling directories never exhaust RLIMIT_NOFILE. Propagates EMFILE/ENFILE
+    fail-closed rather than silently skipping trees."""
     total = 0
-    stack: list[tuple[int, bool]] = [(root_fd, False)]
-    while stack:
-        dir_fd, should_close = stack.pop()
-        try:
+    stack: list[tuple[int, object, bool]] = [(root_fd, iter(os.listdir(root_fd)), False)]
+    try:
+        while stack:
+            dir_fd, name_iter, should_close = stack[-1]
             try:
-                names = os.listdir(dir_fd)
-            except OSError:
+                name = next(name_iter)
+            except StopIteration:
+                stack.pop()
+                if should_close:
+                    os.close(dir_fd)
                 continue
-            for name in names:
+            if name in {".", ".."}:
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    raise
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+            elif stat.S_ISDIR(st.st_mode):
                 try:
-                    st = os.lstat(name, dir_fd=dir_fd)
-                except OSError:
+                    child_fd = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+                    )
+                except OSError as exc:
+                    if exc.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
                     continue
-                if stat.S_ISREG(st.st_mode):
-                    total += st.st_size
-                elif stat.S_ISDIR(st.st_mode):
-                    try:
-                        child_fd = os.open(
-                            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
-                        )
-                        stack.append((child_fd, True))
-                    except OSError:
-                        continue
-        finally:
+                try:
+                    child_names = os.listdir(child_fd)
+                except OSError as exc:
+                    os.close(child_fd)
+                    if exc.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    continue
+                stack.append((child_fd, iter(child_names), True))
+    finally:
+        for fd, _, should_close in stack:
             if should_close:
-                os.close(dir_fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     return total
 
 
@@ -511,50 +533,76 @@ def chunked_get(request: dict, profile: str) -> None:
         os.close(directory)
 
 
-def _prune_dir_tree_nofollow(parent_fd: int, subdir: str, cutoff_epoch: float, max_depth: int = 8) -> int:
+def _prune_dir_tree_nofollow(parent_fd: int, subdir: str, cutoff_epoch: float) -> int:
+    """Bounded-FD iterative O_NOFOLLOW TTL prune with zero shallow depth cutoff.
+    Removes expired regular files at any valid workspace depth and rmdirs emptied directories
+    post-order while holding strictly O(depth) file descriptors."""
     try:
         dir_fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except (FileNotFoundError, NotADirectoryError, OSError):
         return 0
     removed = 0
     try:
-        removed += _prune_open_dir_fd(dir_fd, cutoff_epoch, max_depth)
-    finally:
+        root_names = os.listdir(dir_fd)
+    except OSError:
         os.close(dir_fd)
-    return removed
-
-
-def _prune_open_dir_fd(dir_fd: int, cutoff_epoch: float, depth_left: int) -> int:
-    removed = 0
-    if depth_left <= 0:
         return 0
-    for name in os.listdir(dir_fd):
-        if name in {".", ".."}:
-            continue
-        try:
-            st = os.lstat(name, dir_fd=dir_fd)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        if stat.S_ISREG(st.st_mode):
-            if st.st_mtime <= cutoff_epoch:
-                try:
-                    os.unlink(name, dir_fd=dir_fd)
-                    removed += 1
-                except OSError:
-                    pass
-        elif stat.S_ISDIR(st.st_mode):
+    # Stack entries: (dir_fd, iterator_of_names, parent_fd_for_rmdir_or_None, dir_name_or_None)
+    stack: list[tuple[int, object, int | None, str | None]] = [
+        (dir_fd, iter(root_names), None, None)
+    ]
+    try:
+        while stack:
+            cur_fd, name_iter, rmdir_parent_fd, rmdir_name = stack[-1]
             try:
-                child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError:
+                name = next(name_iter)
+            except StopIteration:
+                stack.pop()
+                os.close(cur_fd)
+                if rmdir_parent_fd is not None and rmdir_name is not None:
+                    try:
+                        os.rmdir(rmdir_name, dir_fd=rmdir_parent_fd)
+                    except OSError:
+                        pass
+                continue
+            if name in {".", ".."}:
                 continue
             try:
-                removed += _prune_open_dir_fd(child_fd, cutoff_epoch, depth_left - 1)
-            finally:
-                os.close(child_fd)
+                st = os.lstat(name, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    raise
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISREG(st.st_mode):
+                if st.st_mtime <= cutoff_epoch:
+                    try:
+                        os.unlink(name, dir_fd=cur_fd)
+                        removed += 1
+                    except OSError:
+                        pass
+            elif stat.S_ISDIR(st.st_mode):
+                try:
+                    child_fd = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+                    )
+                except OSError as exc:
+                    if exc.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    continue
+                try:
+                    child_names = os.listdir(child_fd)
+                except OSError as exc:
+                    os.close(child_fd)
+                    if exc.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    continue
+                stack.append((child_fd, iter(child_names), cur_fd, name))
+    finally:
+        for fd, _, _, _ in stack:
             try:
-                os.rmdir(name, dir_fd=dir_fd)
+                os.close(fd)
             except OSError:
                 pass
     return removed

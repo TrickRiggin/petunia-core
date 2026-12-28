@@ -541,11 +541,25 @@ impl PetuniaDb {
             });
         }
 
+        // Fail closed if `daily_limit_units` is configured in `engine` mode without a `guard_key`!
+        if input.ownership_mode == OwnershipMode::Engine
+            && input.daily_limit_units.is_some()
+            && input
+                .guard_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(DbError::InvalidData(
+                "daily_limit_units requires a non-empty guard_key".into(),
+            ));
+        }
+
         // 4. Durable `credential_lane_guards` check & worst-case unit reservation (in `engine` mode).
         let mut reserved_units = 0i32;
         let mut stored_guard_key: Option<String> = None;
         if input.ownership_mode == OwnershipMode::Engine
-            && let Some(guard_key) = input.guard_key
+            && let Some(guard_key) = input.guard_key.map(str::trim).filter(|s| !s.is_empty())
         {
             let units = input.mutation_units.max(1);
             sqlx::query(
@@ -996,7 +1010,8 @@ impl PetuniaDb {
 
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT run_id, request_id, status, guard_key, reserved_units
+            "SELECT run_id, request_id, status, guard_key, reserved_units,
+                    provider_mutation_count, outbound_message_count
              FROM effect_claims
              WHERE effect_claim_id = $1
              FOR UPDATE",
@@ -1011,6 +1026,8 @@ impl PetuniaDb {
         let cur_status: String = row.get("status");
         let db_guard_key: Option<String> = row.get("guard_key");
         let db_reserved_units: i32 = row.get("reserved_units");
+        let db_mutation_count: Option<i32> = row.get("provider_mutation_count");
+        let db_outbound_count: Option<i32> = row.get("outbound_message_count");
         if cur_status != "reconciliation_required" {
             return Err(DbError::Conflict(format!(
                 "effect_claim {effect_claim_id} is '{cur_status}', not 'reconciliation_required'"
@@ -1074,24 +1091,33 @@ impl PetuniaDb {
             .await?;
 
             if let Some(guard_key) = db_guard_key.as_deref()
-                && db_reserved_units > 0
+                && (db_reserved_units > 0
+                    || db_mutation_count.unwrap_or(0) > 0
+                    || db_outbound_count.unwrap_or(0) > 0)
             {
-                let u = db_reserved_units.max(0);
+                let release_u = db_reserved_units.max(0);
+                // Charge the FULL reported mutation/outbound count when greater than initial
+                // reservation (e.g., partial batch reporting 3 mutations on a 1-unit reservation)!
+                let charged_u = release_u
+                    .max(db_mutation_count.unwrap_or(0))
+                    .max(db_outbound_count.unwrap_or(0))
+                    .max(0);
                 match action {
                     ReconciliationAction::ConfirmCompleted => {
                         sqlx::query(
                             "UPDATE credential_lane_guards
                              SET reserved_units = GREATEST(0, reserved_units - $2),
                                  consumed_units = CASE
-                                     WHEN budget_day IS DISTINCT FROM CURRENT_DATE THEN $2
-                                     ELSE consumed_units + $2
+                                     WHEN budget_day IS DISTINCT FROM CURRENT_DATE THEN $3
+                                     ELSE consumed_units + $3
                                  END,
                                  budget_day = CURRENT_DATE,
                                  updated_at = clock_timestamp()
                              WHERE guard_key = $1",
                         )
                         .bind(guard_key)
-                        .bind(u)
+                        .bind(release_u)
+                        .bind(charged_u)
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -1103,7 +1129,7 @@ impl PetuniaDb {
                              WHERE guard_key = $1",
                         )
                         .bind(guard_key)
-                        .bind(u)
+                        .bind(release_u)
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -1371,14 +1397,27 @@ impl PetuniaDb {
                     continue;
                 }
             }
+            // Evaluate confirmation grammar ONCE across the entire message (never per-block!),
+            // rejecting messages that contain non-text blocks or mix prose blocks with CONFIRM!
             let content: Value = row.get("content");
-            if let Some(arr) = content.as_array() {
+            if let Some(arr) = content.as_array()
+                && !arr.is_empty()
+            {
+                let mut text_parts: Vec<&str> = Vec::with_capacity(arr.len());
+                let mut all_text = true;
                 for blk in arr {
                     if blk.get("type").and_then(Value::as_str) == Some("text")
                         && let Some(text) = blk.get("text").and_then(Value::as_str)
                     {
-                        tokens.extend(extract_confirmation_tokens(text));
+                        text_parts.push(text);
+                    } else {
+                        all_text = false;
+                        break;
                     }
+                }
+                if all_text {
+                    let joined = text_parts.join("\n");
+                    tokens.extend(extract_confirmation_tokens(&joined));
                 }
             }
         }

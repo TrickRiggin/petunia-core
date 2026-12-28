@@ -17,7 +17,9 @@ pub use usage::*;
 use petunia_types::DatabaseConfig;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Row, Transaction};
+use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -55,6 +57,9 @@ pub struct PetuniaDb {
     /// can never starve `renew_lease`.
     heartbeat_pool: PgPool,
     database_url: String,
+    /// Server-locked argument keys (always includes `"context_handle"` plus any pack-configured
+    /// keys) stripped before hashing `tool_calls.arguments_sha256` during cross-run orphan recovery.
+    locked_argument_keys: Arc<RwLock<HashSet<String>>>,
 }
 
 impl PetuniaDb {
@@ -74,11 +79,37 @@ impl PetuniaDb {
             .connect(database_url)
             .await?;
 
+        let mut defaults = HashSet::new();
+        defaults.insert("context_handle".to_string());
+
         Ok(Self {
             pool,
             heartbeat_pool,
             database_url: database_url.to_string(),
+            locked_argument_keys: Arc::new(RwLock::new(defaults)),
         })
+    }
+
+    pub fn register_locked_argument_keys<I, S>(&self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if let Ok(mut set) = self.locked_argument_keys.write() {
+            for k in keys {
+                let s = k.into();
+                if !s.trim().is_empty() {
+                    set.insert(s);
+                }
+            }
+        }
+    }
+
+    pub fn locked_argument_keys(&self) -> Vec<String> {
+        self.locked_argument_keys
+            .read()
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_else(|_| vec!["context_handle".to_string()])
     }
 
     pub fn pool(&self) -> &PgPool {

@@ -110,6 +110,9 @@ impl CompositeToolExecutor {
         mcp: Arc<McpRegistry>,
         subagents: Option<Arc<SubagentRunner>>,
     ) -> Self {
+        for pack in &config.mcp_packs {
+            db.register_locked_argument_keys(pack.locked_argument_keys.iter().cloned());
+        }
         Self {
             db,
             config,
@@ -783,10 +786,32 @@ finally:
             };
         }
 
-        // 2. FinalReply MCP tool: uses the `reserved_effect_claim_id` already atomically acquired
-        // under the run lock by `RunExecutor`, sending stable `Idempotency-Key`!
+        // 2. FinalReply MCP tool: MUST carry the `reserved_effect_claim_id` atomically acquired
+        // under the run lock by `RunExecutor`; fail closed without touching MCP if absent!
         if tool.effect_class == EffectClass::FinalReply {
-            let claim_id = ctx.reserved_effect_claim_id.clone();
+            let Some(claim_id) = ctx
+                .reserved_effect_claim_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return ToolCallOutcome {
+                    mcp_server: Some(tool.pack_id),
+                    canonical_tool_id: tool.canonical_tool_id,
+                    effect_class: EffectClass::FinalReply,
+                    status: "denied".into(),
+                    is_error: true,
+                    output: json!({
+                        "denied": true,
+                        "error": "final_reply requires a pre-reserved effect_claim_id under the active run lock",
+                    }),
+                    safe_error: Some(json!({"code": "missing_final_reply_reservation"})),
+                    effect_claim_id: None,
+                    duration_ms: 0,
+                    park_run_status: None,
+                };
+            };
             return match self
                 .mcp
                 .call_tool(
@@ -794,7 +819,7 @@ finally:
                         external_name: call.external_name.clone(),
                         user_email: ctx.user_email.clone(),
                         arguments: call.arguments.clone(),
-                        idempotency_key: claim_id.clone(),
+                        idempotency_key: Some(claim_id.clone()),
                         locked_arguments: ctx.locked_arguments.clone(),
                     },
                     cancel,
@@ -847,7 +872,7 @@ finally:
                                 "http_status": res.http_status,
                             })
                         }),
-                        effect_claim_id: claim_id,
+                        effect_claim_id: Some(claim_id),
                         duration_ms: started.elapsed().as_millis() as i32,
                         park_run_status: ambiguous.then_some(RunStatus::ReconciliationRequired),
                     }
@@ -872,7 +897,7 @@ finally:
                             "code": if not_sent { "mcp_final_reply_not_sent" } else { "mcp_final_reply_ambiguous" },
                             "dispatch_outcome": if not_sent { "not_sent" } else { "sent_no_response" },
                         })),
-                        effect_claim_id: claim_id,
+                        effect_claim_id: Some(claim_id),
                         duration_ms: started.elapsed().as_millis() as i32,
                         park_run_status: (!not_sent).then_some(RunStatus::ReconciliationRequired),
                     }

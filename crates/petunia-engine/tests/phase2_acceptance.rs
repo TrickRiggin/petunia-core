@@ -2788,3 +2788,613 @@ async fn test_p2_5_round3_final_regressions() {
         "one of the two concurrent fanouts must hit shared budget reservation cap (statuses={statuses:?})"
     );
 }
+
+#[tokio::test]
+async fn test_p2_6_round4_signoff_regressions() {
+    let db = setup_isolated_db().await;
+
+    db.upsert_user("alice@example.com", Some("Alice"), Authority::Employee, UserStatus::Active, None)
+        .await
+        .unwrap();
+    db.upsert_user("admin@example.com", Some("Admin"), Authority::Admin, UserStatus::Active, None)
+        .await
+        .unwrap();
+    let admin_scope = AdminScope::try_new("admin@example.com", Authority::Admin).unwrap();
+
+    let (mcp_url, mcp_state) = spawn_mock_mcp_server("tok_r4").await;
+    let reg = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+
+    // 1. P1-4: Validated engine pack with `daily_limit_units = Some(1)` and OMITTED `guard_key`
+    //    MUST derive `pack:<id>` and strictly enforce the daily limit in Postgres!
+    let mut cap_cfg = base_p2_config();
+    let auto_guard_pack = McpPackConfig {
+        id: "autog".into(),
+        url: mcp_url.clone(),
+        bearer_token_env: None,
+        ownership_mode: OwnershipMode::Engine,
+        guard_key: None,
+        daily_limit_units: Some(1),
+        conflict_suspend_threshold: 2,
+        conflict_window_seconds: 600,
+        timeout_seconds: 5,
+        max_json_response_bytes: 16 * 1024 * 1024,
+        locked_argument_keys: vec!["context_handle".into()],
+        tool_overrides: BTreeMap::new(),
+    };
+    cap_cfg.mcp_packs = vec![auto_guard_pack.clone()];
+    cap_cfg.validate().expect("daily_limit_units with omitted guard_key is valid and auto-guarded");
+    reg.connect_pack(auto_guard_pack, Some("tok_r4".into()))
+        .await
+        .unwrap();
+
+    // Connect a second pack with irreversible delete + FinalReply tool (`final_send` override).
+    let mut fr_overrides = BTreeMap::new();
+    fr_overrides.insert(
+        "update_record".to_string(),
+        McpToolPolicyOverride {
+            effect_class: Some(EffectClass::FinalReply),
+            min_authority: Some(Authority::Employee),
+            read_cache_ttl_seconds: None,
+            mutation_units: Some(1),
+            confirmation_ttl_seconds: None,
+        },
+    );
+    reg.connect_pack(
+        McpPackConfig {
+            id: "erp".into(),
+            url: mcp_url.clone(),
+            bearer_token_env: None,
+            ownership_mode: OwnershipMode::Engine,
+            guard_key: Some("pack:erp_r4".into()),
+            daily_limit_units: Some(10),
+            conflict_suspend_threshold: 2,
+            conflict_window_seconds: 600,
+            timeout_seconds: 5,
+            max_json_response_bytes: 16 * 1024 * 1024,
+            locked_argument_keys: vec!["context_handle".into()],
+            tool_overrides: fr_overrides,
+        },
+        Some("tok_r4".into()),
+    )
+    .await
+    .unwrap();
+
+    let cfg = Arc::new(cap_cfg);
+    let composite = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        reg.clone(),
+        None,
+    ));
+
+    // Verify P1-4 live: write #1 succeeds, distinct write #2 denied with `daily_mutation_cap_exceeded`!
+    let enq_g = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r4-autog".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r4-autog".into(),
+            external_conversation_key: "conv-r4-autog".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "auto guard".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_g = db.claim_next_primary_run("w-r4-g", 60).await.unwrap().unwrap();
+    let ctx_g = ToolExecutionContext {
+        run_id: lease_g.run_id,
+        request_id: lease_g.request_id.clone(),
+        conversation_id: lease_g.conversation_id,
+        user_email: lease_g.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: lease_g.lease_owner.clone(),
+        lease_epoch: lease_g.lease_epoch,
+        lease: Some(lease_g.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::from([(
+            "context_handle".into(),
+            json!("petunia_ctx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )]),
+        reserved_effect_claim_id: None,
+    };
+    let w1 = composite
+        .execute_tool(
+            &ctx_g,
+            &ToolCallRequest {
+                tool_call_id: "tc_ag1".into(),
+                external_name: "autog_update_record".into(),
+                arguments: json!({"record_id": "AG-1", "value": "v1"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(w1.status, "succeeded");
+    let w2 = composite
+        .execute_tool(
+            &ctx_g,
+            &ToolCallRequest {
+                tool_call_id: "tc_ag2".into(),
+                external_name: "autog_update_record".into(),
+                arguments: json!({"record_id": "AG-2", "value": "v2"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(w2.status, "denied");
+    assert_eq!(w2.output["code"], "daily_mutation_cap_exceeded");
+    let ag_row = db
+        .get_credential_lane_guard("pack:autog")
+        .await
+        .unwrap()
+        .expect("pack:autog guard row MUST exist in Postgres");
+    assert_eq!(ag_row.consumed_units, 1);
+    assert_eq!(ag_row.daily_limit_units, Some(1));
+
+    // 2. P1-5: Direct `CompositeToolExecutor::execute_tool` on a `FinalReply` tool with
+    //    `reserved_effect_claim_id: None` MUST fail closed with zero upstream MCP sends!
+    let calls_before_missing_res = mcp_state.calls.lock().unwrap().len();
+    let missing_res = composite
+        .execute_tool(
+            &ctx_g,
+            &ToolCallRequest {
+                tool_call_id: "tc_fr_no_res".into(),
+                external_name: "erp_update_record".into(),
+                arguments: json!({"record_id": "NO-RES", "value": "v"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(missing_res.status, "denied");
+    assert_eq!(
+        missing_res.safe_error.as_ref().unwrap()["code"],
+        "missing_final_reply_reservation"
+    );
+    assert_eq!(
+        mcp_state.calls.lock().unwrap().len(),
+        calls_before_missing_res,
+        "unreserved FinalReply MUST NOT touch upstream MCP"
+    );
+    db.complete_run_fenced(&lease_g, 1, "done", None, petunia_types::RequestStatus::Completed)
+        .await
+        .unwrap();
+    let _ = enq_g;
+
+    // 3. P0: End-to-end indented owner steer (`    CONFIRM <tok>` and `\tCONFIRM <tok>`) AND
+    //    multi-block prose+CONFIRM MUST NOT authorize an irreversible delete!
+    let enq_ind = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r4-indent".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r4-indent".into(),
+            external_conversation_key: "conv-r4-indent".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "delete DEL-IND".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_ind1 = db.claim_next_primary_run("w-ind1", 60).await.unwrap().unwrap();
+    let (oai_ind_url, _) = spawn_scripted_openai(vec![
+        sse_openai_tool_calls(
+            "r_ind1",
+            &[("tc_ind1", "erp_delete_record", json!({"record_id": "DEL-IND"}))],
+        ),
+        sse_openai_tool_calls(
+            "r_ind2",
+            &[("tc_ind2", "erp_delete_record", json!({"record_id": "DEL-IND"}))],
+        ),
+        sse_openai_tool_calls(
+            "r_ind3",
+            &[("tc_ind3", "erp_delete_record", json!({"record_id": "DEL-IND"}))],
+        ),
+    ])
+    .await;
+    let mut prov_ind = ProviderRegistry::new();
+    prov_ind.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_ind_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let exec_ind = RunExecutor::new(db.clone(), cfg.clone(), Arc::new(prov_ind), composite.clone());
+    assert_eq!(
+        exec_ind
+            .execute_claimed_run(lease_ind1, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::WaitingConfirmation
+    );
+    let ch_val: Value = sqlx::query_scalar(
+        "SELECT confirmation_challenge FROM effect_claims WHERE run_id = $1",
+    )
+    .bind(enq_ind.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let confirm_tok = ch_val["token"].as_str().unwrap().to_string();
+    let calls_before_indent = mcp_state.calls.lock().unwrap().len();
+
+    // 4 leading spaces (indented Markdown code block) delivered via real `resume_waiting_confirmation_run`!
+    db.resume_waiting_confirmation_run(
+        enq_ind.run_id,
+        "alice@example.com",
+        &format!("    CONFIRM {confirm_tok}"),
+    )
+    .await
+    .unwrap();
+    let lease_ind2 = db.claim_next_primary_run("w-ind2", 60).await.unwrap().unwrap();
+    assert_eq!(
+        exec_ind
+            .execute_claimed_run(lease_ind2, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::WaitingConfirmation,
+        "4-space indented CONFIRM owner steer MUST stay WaitingConfirmation"
+    );
+    assert_eq!(
+        mcp_state.calls.lock().unwrap().len(),
+        calls_before_indent,
+        "4-space indented CONFIRM MUST trigger ZERO upstream delete dispatches"
+    );
+
+    // Tab-indented CONFIRM + multi-block prose+CONFIRM row in transcripts MUST ALSO fail closed!
+    sqlx::query(
+        "INSERT INTO transcripts (conversation_id, run_id, run_kind, turn_index, role, content, provider_metadata, token_estimate)
+         VALUES ($1, $2, 'primary', 99, 'user', $3, '{\"ingested_untrusted_external\":false}'::jsonb, 10)",
+    )
+    .bind(enq_ind.conversation_id)
+    .bind(enq_ind.run_id)
+    .bind(json!([
+        {"type": "text", "text": "Example usage:"},
+        {"type": "text", "text": format!("CONFIRM {confirm_tok}")}
+    ]))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    db.resume_waiting_confirmation_run(
+        enq_ind.run_id,
+        "alice@example.com",
+        &format!("\tCONFIRM {confirm_tok}"),
+    )
+    .await
+    .unwrap();
+    let lease_ind3 = db.claim_next_primary_run("w-ind3", 60).await.unwrap().unwrap();
+    assert_eq!(
+        exec_ind
+            .execute_claimed_run(lease_ind3, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::WaitingConfirmation,
+        "tab-indented and multi-block prose+CONFIRM MUST stay WaitingConfirmation"
+    );
+    assert_eq!(
+        mcp_state.calls.lock().unwrap().len(),
+        calls_before_indent,
+        "indented/multi-block CONFIRM MUST trigger ZERO upstream dispatches"
+    );
+    assert!(
+        db.get_credential_lane_guard("pack:erp_r4").await.unwrap().is_none(),
+        "zero mutation units may be consumed for rejected indented confirmations"
+    );
+
+    // 4. P1-2 & P1-3: Reconciled `FinalReply` (`ConfirmCompleted` with `r4_verified_delivery`) on
+    //    a 3-mutation partial-reply claim MUST:
+    //    (a) charge 3 consumed_units (not 1!) to `credential_lane_guards`, AND
+    //    (b) surface `r4_verified_delivery` to the model on replay!
+    let enq_rc = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r4-fr-reconcile".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r4-fr-reconcile".into(),
+            external_conversation_key: "conv-r4-fr-reconcile".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "send partial final reply".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    // Mark prior waiting_confirmation run cancelled so FIFO picks up `enq_rc`.
+    sqlx::query("UPDATE runs SET status = 'cancelled' WHERE run_id = $1")
+        .bind(enq_ind.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let lease_rc1 = db.claim_next_primary_run("w-rc1", 60).await.unwrap().unwrap();
+    assert_eq!(lease_rc1.run_id, enq_rc.run_id);
+    mcp_state
+        .scripted_write_faults
+        .lock()
+        .unwrap()
+        .push_back(MockMcpFault::Ok(json!({
+            "ok": true,
+            "partial_failure": true,
+            "provider_mutation_count": 3,
+            "outbound_message_count": 1
+        })));
+    let (oai_rc_url, captured_rc_reqs) = spawn_scripted_openai(vec![
+        sse_openai_tool_calls(
+            "r_rc1",
+            &[("tc_rc1", "erp_update_record", json!({"record_id": "RC-1", "value": "v"}))],
+        ),
+        sse_openai_tool_calls(
+            "r_rc2",
+            &[("tc_rc2", "erp_update_record", json!({"record_id": "RC-1", "value": "v"}))],
+        ),
+        sse_openai_text("r_rc3", "Acknowledged verified delivery.", 100),
+    ])
+    .await;
+    let mut prov_rc = ProviderRegistry::new();
+    prov_rc.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_rc_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let exec_rc = RunExecutor::new(db.clone(), cfg.clone(), Arc::new(prov_rc), composite.clone());
+    assert_eq!(
+        exec_rc
+            .execute_claimed_run(lease_rc1, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::ReconciliationRequired
+    );
+    let rc_cid: String = sqlx::query_scalar(
+        "SELECT effect_claim_id FROM effect_claims WHERE run_id = $1 AND is_final_reply = true",
+    )
+    .bind(enq_rc.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    db.reconcile_claim_admin(
+        &admin_scope,
+        &rc_cid,
+        ReconciliationAction::ConfirmCompleted,
+        Some("r4_verified_delivery"),
+        "operator verified all 3 mutations and outbound delivery",
+        true,
+    )
+    .await
+    .unwrap();
+
+    // (a) Daily ledger MUST charge 3 mutations (not 1!) and release reserved_units to 0!
+    let guard_after_rc = db
+        .get_credential_lane_guard("pack:erp_r4")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(guard_after_rc.reserved_units, 0);
+    assert_eq!(
+        guard_after_rc.consumed_units, 3,
+        "ConfirmCompleted reconciliation MUST charge full reported provider_mutation_count=3"
+    );
+
+    // (b) Re-queued replay MUST return `r4_verified_delivery` directly to the model!
+    let lease_rc2 = db.claim_next_primary_run("w-rc2", 60).await.unwrap().unwrap();
+    assert_eq!(
+        exec_rc
+            .execute_claimed_run(lease_rc2, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::Completed
+    );
+    let reqs_snapshot = captured_rc_reqs.lock().unwrap().clone();
+    assert!(
+        reqs_snapshot
+            .iter()
+            .any(|body| body.to_string().contains("r4_verified_delivery")),
+        "replayed reconciled FinalReply MUST pass verified receipt_id to the model! captured={reqs_snapshot:?}"
+    );
+
+    // 5. P1-1: Saturate all 16 `rmcp` transport slots, cancel TWO queued attempts sharing the SAME
+    //    stable `idempotency_key` -> BOTH must return `NotSent`, NEITHER may fire on the wire once
+    //    the queue drains, AND the subsequent legitimate retry #3 with the SAME `idempotency_key`
+    //    must succeed cleanly (`Responded`, NEVER poisoned into `SentNoResponse`)!
+    let stable_idem = "ec_r4_stable_retry_01";
+    let release_gate = Arc::new(Notify::new());
+    let calls_before_sat = mcp_state.calls.lock().unwrap().len();
+    {
+        let mut faults = mcp_state.scripted_write_faults.lock().unwrap();
+        for _ in 0..16 {
+            faults.push_back(MockMcpFault::HangUntilNotify(release_gate.clone()));
+        }
+    }
+    let mut sat_handles = Vec::with_capacity(16);
+    for i in 0..16 {
+        let reg_c = reg.clone();
+        sat_handles.push(tokio::spawn(async move {
+            reg_c
+                .call_tool(
+                    McpCallRequest {
+                        external_name: "erp_update_record".into(),
+                        user_email: "alice@example.com".into(),
+                        arguments: json!({"record_id": format!("SAT-{i}"), "value": "v"}),
+                        idempotency_key: Some(format!("ec_sat_{i}")),
+                        locked_arguments: HashMap::from([(
+                            "context_handle".into(),
+                            json!("petunia_ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                        )]),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        }));
+    }
+    // Wait deterministically until all 16 saturating calls reach the mock server.
+    for _ in 0..200 {
+        if mcp_state.calls.lock().unwrap().len() >= calls_before_sat + 16 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(mcp_state.calls.lock().unwrap().len(), calls_before_sat + 16);
+
+    // Queue Attempt #1 and Attempt #2 with the SAME stable `idempotency_key` behind the 16
+    // saturated slots, cancelling each while still queued!
+    for attempt in 1..=2 {
+        let ctok = CancellationToken::new();
+        let ctok_bg = ctok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ctok_bg.cancel();
+        });
+        let res = reg
+            .call_tool(
+                McpCallRequest {
+                    external_name: "erp_update_record".into(),
+                    user_email: "alice@example.com".into(),
+                    arguments: json!({"record_id": "RETRY-OK", "value": "v"}),
+                    idempotency_key: Some(stable_idem.into()),
+                    locked_arguments: HashMap::from([(
+                        "context_handle".into(),
+                        json!("petunia_ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                    )]),
+                },
+                ctok,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.dispatch_outcome,
+            petunia_mcp::DispatchOutcome::NotSent,
+            "queued attempt #{attempt} cancelled before send must classify NotSent"
+        );
+    }
+
+    // Release all 16 saturated slots and allow the worker queue to drain completely.
+    release_gate.notify_waiters();
+    for h in sat_handles {
+        let _ = h.await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let fired_before_retry = mcp_state
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.idempotency_key.as_deref() == Some(stable_idem))
+        .count();
+    assert_eq!(
+        fired_before_retry, 0,
+        "NEITHER cancelled queued attempt may fire upstream once the transport queue drains"
+    );
+
+    // Legitimate retry #3 sharing the EXACT SAME `stable_idem` MUST succeed cleanly!
+    let retry_ok = reg
+        .call_tool(
+            McpCallRequest {
+                external_name: "erp_update_record".into(),
+                user_email: "alice@example.com".into(),
+                arguments: json!({"record_id": "RETRY-OK", "value": "v"}),
+                idempotency_key: Some(stable_idem.into()),
+                locked_arguments: HashMap::from([(
+                    "context_handle".into(),
+                    json!("petunia_ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                )]),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retry_ok.dispatch_outcome,
+        petunia_mcp::DispatchOutcome::Responded,
+        "legitimate retry sharing stable idempotency_key MUST NOT be poisoned by prior pre-send abort tombstones"
+    );
+    assert!(!retry_ok.is_error);
+    let fired_after_retry = mcp_state
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.idempotency_key.as_deref() == Some(stable_idem))
+        .count();
+    assert_eq!(fired_after_retry, 1);
+
+    // 6. P1-6: Subagent cost cap MUST fail closed with zero provider calls when model pricing is missing!
+    let mut unpriced_cfg = base_p2_config();
+    unpriced_cfg.roles.employee.model = "unpriced-custom-model-v9".into();
+    unpriced_cfg.roles.executive.model = "unpriced-custom-model-v9".into();
+    unpriced_cfg.subagents.max_run_subagent_cost_usd = Some(rust_decimal::Decimal::new(1, 6));
+    let unpriced_cfg = Arc::new(unpriced_cfg);
+    let (oai_up_url, captured_up_reqs) = spawn_scripted_openai(vec![
+        sse_openai_text("up1", "should never be called", 10),
+    ])
+    .await;
+    let mut prov_up = ProviderRegistry::new();
+    prov_up.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_up_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let sub_up = SubagentRunner::new(db.clone(), unpriced_cfg.clone(), Arc::new(prov_up));
+    let enq_up = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r4-unpriced".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r4-unpriced".into(),
+            external_conversation_key: "conv-r4-unpriced".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "unpriced subagent".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_up = db.claim_next_primary_run("w-r4-up", 60).await.unwrap().unwrap();
+    let up_ctx = ToolExecutionContext {
+        run_id: lease_up.run_id,
+        request_id: lease_up.request_id.clone(),
+        conversation_id: lease_up.conversation_id,
+        user_email: lease_up.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: lease_up.lease_owner.clone(),
+        lease_epoch: lease_up.lease_epoch,
+        lease: Some(lease_up.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::new(),
+        reserved_effect_claim_id: None,
+    };
+    let up_out = sub_up
+        .run_fanout(
+            &up_ctx,
+            &lease_up,
+            composite.clone(),
+            petunia_engine::DelegateReadInput {
+                tasks: vec![petunia_engine::DelegateReadTaskInput {
+                    label: "unpriced_child".into(),
+                    prompt: "check".into(),
+                    max_turns: Some(1),
+                }],
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_out["results"][0]["status"], "failed");
+    assert_eq!(up_out["results"][0]["error"], "subagent_cost_pricing_missing");
+    assert!(
+        captured_up_reqs.lock().unwrap().is_empty(),
+        "unpriced subagent under active USD cap MUST fail closed with ZERO provider calls"
+    );
+    let _ = enq_up;
+}

@@ -169,7 +169,7 @@ impl SharedSubagentBudget {
     fn try_reserve(
         self: &Arc<Self>,
         est_tokens: u64,
-        est_cost: Decimal,
+        est_cost: Option<Decimal>,
     ) -> Result<BudgetReservation, &'static str> {
         let mut st = self.inner.lock().unwrap();
         let req_toks = est_tokens.max(1);
@@ -184,18 +184,27 @@ impl SharedSubagentBudget {
         {
             return Err("subagent_token_budget_exceeded");
         }
-        if let Some(max_c) = st.max_cost {
-            let projected = st.spent_cost + st.reserved_cost + est_cost;
+        let reserved_cost = if let Some(max_c) = st.max_cost {
+            // Fail closed whenever a USD budget cap is active but pricing for the child model is
+            // missing — NEVER substitute $0.00!
+            let Some(est_c) = est_cost else {
+                return Err("subagent_cost_pricing_missing");
+            };
+            let est_c = est_c.max(Decimal::ZERO);
+            let projected = st.spent_cost + st.reserved_cost + est_c;
             if st.spent_cost + st.reserved_cost >= max_c || projected > max_c {
                 return Err("subagent_cost_budget_exceeded");
             }
-        }
+            est_c
+        } else {
+            est_cost.unwrap_or(Decimal::ZERO).max(Decimal::ZERO)
+        };
         st.reserved_tokens = st.reserved_tokens.saturating_add(req_toks);
-        st.reserved_cost += est_cost;
+        st.reserved_cost += reserved_cost;
         Ok(BudgetReservation {
             budget: self.clone(),
             reserved_tokens: req_toks,
-            reserved_cost: est_cost,
+            reserved_cost,
             settled: false,
         })
     }
@@ -535,29 +544,31 @@ async fn run_single_subagent(
         Authority::Employee => config.roles.employee.clone(),
     };
     let Ok(provider) = providers.resolve(&model_spec) else {
-        let _ = db
-            .finish_subagent_run_fenced(
-                &child_lease,
-                RunStatus::Failed,
-                0,
-                None,
-                Some(&json!({"error": "provider not registered"})),
-            )
-            .await;
-        return SubagentTaskResult {
-            child_run_id: child_run_id_str,
-            label,
-            status: "failed".into(),
-            summary: String::new(),
-            findings: Vec::new(),
-            usage: SubagentUsageRollup {
-                call_count: 0,
-                total_tokens: 0,
-                cost_usd: None,
+        return finalize_child_result(
+            &db,
+            &child_lease,
+            RunStatus::Failed,
+            0,
+            None,
+            Some(&json!({"error": "provider not registered"})),
+            &secret_refs,
+            config.subagents.max_output_bytes,
+            SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "failed".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count: 0,
+                    total_tokens: 0,
+                    cost_usd: None,
+                },
+                error: Some("configured provider not registered".into()),
+                truncated: false,
             },
-            error: Some("configured provider not registered".into()),
-            truncated: false,
-        };
+        )
+        .await;
     };
 
     let safe_prompt = redact_sensitive_text_with_secrets(&task.prompt, &secret_refs);
@@ -574,29 +585,31 @@ async fn run_single_subagent(
         .await
     {
         let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-        let _ = db
-            .finish_subagent_run_fenced(
-                &child_lease,
-                RunStatus::Failed,
-                0,
-                None,
-                Some(&json!({"error": err_msg})),
-            )
-            .await;
-        return SubagentTaskResult {
-            child_run_id: child_run_id_str,
-            label,
-            status: "failed".into(),
-            summary: String::new(),
-            findings: Vec::new(),
-            usage: SubagentUsageRollup {
-                call_count: 0,
-                total_tokens: 0,
-                cost_usd: None,
+        return finalize_child_result(
+            &db,
+            &child_lease,
+            RunStatus::Failed,
+            0,
+            None,
+            Some(&json!({"error": err_msg})),
+            &secret_refs,
+            config.subagents.max_output_bytes,
+            SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "failed".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count: 0,
+                    total_tokens: 0,
+                    cost_usd: None,
+                },
+                error: Some(format!("failed to persist child prompt: {err_msg}")),
+                truncated: false,
             },
-            error: Some(format!("failed to persist child prompt: {err_msg}")),
-            truncated: false,
-        };
+        )
+        .await;
     }
 
     let mut messages = vec![CanonicalMessage {
@@ -629,6 +642,7 @@ async fn run_single_subagent(
                 None,
                 None,
                 &secret_refs,
+                config.subagents.max_output_bytes,
                 SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
@@ -663,6 +677,7 @@ async fn run_single_subagent(
                     None,
                     Some(&json!({"code": "user_disabled"})),
                     &secret_refs,
+                    config.subagents.max_output_bytes,
                     SubagentTaskResult {
                         child_run_id: child_run_id_str,
                         label,
@@ -690,6 +705,7 @@ async fn run_single_subagent(
                     None,
                     Some(&json!({"code": "user_lookup_failed", "error": msg})),
                     &secret_refs,
+                    config.subagents.max_output_bytes,
                     SubagentTaskResult {
                         child_run_id: child_run_id_str,
                         label,
@@ -719,6 +735,7 @@ async fn run_single_subagent(
                 None,
                 Some(&json!({"code": "subagent_timeout"})),
                 &secret_refs,
+                config.subagents.max_output_bytes,
                 SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
@@ -756,52 +773,48 @@ async fn run_single_subagent(
             raw_usage: None,
         };
         let (est_cost_opt, _) = config.pricing.compute_cost(&model_spec.model, &est_usage);
-        let reservation = match shared_budget.try_reserve(
-            est_turn_toks,
-            est_cost_opt.unwrap_or(Decimal::ZERO),
-        ) {
+        let reservation = match shared_budget.try_reserve(est_turn_toks, est_cost_opt) {
             Ok(r) => r,
             Err(code) => {
-                if let Err(db_err) = db
-                    .finish_subagent_run_fenced(
-                        &child_lease,
-                        RunStatus::Completed,
-                        turn_index,
-                        Some("stopped: shared subagent budget reached"),
-                        None,
-                    )
-                    .await
-                {
-                    let msg = redact_sensitive_text_with_secrets(&db_err.to_string(), &secret_refs);
-                    return SubagentTaskResult {
+                let is_pricing_missing = code == "subagent_cost_pricing_missing";
+                return finalize_child_result(
+                    &db,
+                    &child_lease,
+                    if is_pricing_missing {
+                        RunStatus::Failed
+                    } else {
+                        RunStatus::Completed
+                    },
+                    turn_index,
+                    (!is_pricing_missing).then_some("stopped: shared subagent budget reached"),
+                    is_pricing_missing.then(|| json!({"code": code})).as_ref(),
+                    &secret_refs,
+                    config.subagents.max_output_bytes,
+                    SubagentTaskResult {
                         child_run_id: child_run_id_str,
                         label,
-                        status: "failed".into(),
-                        summary: String::new(),
+                        status: if is_pricing_missing {
+                            "failed"
+                        } else {
+                            "budget_exceeded"
+                        }
+                        .into(),
+                        summary: if is_pricing_missing {
+                            String::new()
+                        } else {
+                            "Shared subagent budget reached before completion.".into()
+                        },
                         findings: Vec::new(),
                         usage: SubagentUsageRollup {
                             call_count,
                             total_tokens: local_tokens,
                             cost_usd: has_cost.then_some(local_cost),
                         },
-                        error: Some(format!("failed to finalize budget-stopped child run: {msg}")),
-                        truncated: true,
-                    };
-                }
-                return SubagentTaskResult {
-                    child_run_id: child_run_id_str,
-                    label,
-                    status: "budget_exceeded".into(),
-                    summary: "Shared subagent budget reached before completion.".into(),
-                    findings: Vec::new(),
-                    usage: SubagentUsageRollup {
-                        call_count,
-                        total_tokens: local_tokens,
-                        cost_usd: has_cost.then_some(local_cost),
+                        error: Some(code.into()),
+                        truncated: !is_pricing_missing,
                     },
-                    error: Some(code.into()),
-                    truncated: true,
-                };
+                )
+                .await;
             }
         };
 
@@ -1019,29 +1032,31 @@ async fn run_single_subagent(
             .await
         {
             let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-            let _ = db
-                .finish_subagent_run_fenced(
-                    &child_lease,
-                    RunStatus::Failed,
-                    turn_index,
-                    None,
-                    Some(&json!({"code": "usage_persist_failed", "error": err_msg})),
-                )
-                .await;
-            return SubagentTaskResult {
-                child_run_id: child_run_id_str,
-                label,
-                status: "failed".into(),
-                summary: String::new(),
-                findings: Vec::new(),
-                usage: SubagentUsageRollup {
-                    call_count,
-                    total_tokens: local_tokens,
-                    cost_usd: has_cost.then_some(local_cost),
+            return finalize_child_result(
+                &db,
+                &child_lease,
+                RunStatus::Failed,
+                turn_index,
+                None,
+                Some(&json!({"code": "usage_persist_failed", "error": err_msg})),
+                &secret_refs,
+                config.subagents.max_output_bytes,
+                SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "failed".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(format!("failed to persist child ai_usage: {err_msg}")),
+                    truncated: false,
                 },
-                error: Some(format!("failed to persist child ai_usage: {err_msg}")),
-                truncated: false,
-            };
+            )
+            .await;
         }
 
         if collected.cancelled {
@@ -1053,6 +1068,7 @@ async fn run_single_subagent(
                 None,
                 None,
                 &secret_refs,
+                config.subagents.max_output_bytes,
                 SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
@@ -1080,6 +1096,7 @@ async fn run_single_subagent(
                 None,
                 Some(&json!({"error": safe_err})),
                 &secret_refs,
+                config.subagents.max_output_bytes,
                 SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
@@ -1166,50 +1183,16 @@ async fn run_single_subagent(
             .await
         {
             let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-            let _ = db
-                .finish_subagent_run_fenced(
-                    &child_lease,
-                    RunStatus::Failed,
-                    turn_index,
-                    None,
-                    Some(&json!({"code": "transcript_persist_failed", "error": err_msg})),
-                )
-                .await;
-            return SubagentTaskResult {
-                child_run_id: child_run_id_str,
-                label,
-                status: "failed".into(),
-                summary: String::new(),
-                findings: Vec::new(),
-                usage: SubagentUsageRollup {
-                    call_count,
-                    total_tokens: local_tokens,
-                    cost_usd: has_cost.then_some(local_cost),
-                },
-                error: Some(format!("failed to persist child transcript: {err_msg}")),
-                truncated: false,
-            };
-        }
-
-        if tool_calls.is_empty() {
-            let (summary, findings, truncated) = parse_subagent_final_output(
-                &safe_text,
-                &recorded_tool_ids,
-                config.subagents.max_output_bytes,
+            return finalize_child_result(
+                &db,
+                &child_lease,
+                RunStatus::Failed,
+                turn_index,
+                None,
+                Some(&json!({"code": "transcript_persist_failed", "error": err_msg})),
                 &secret_refs,
-            );
-            if let Err(e) = db
-                .finish_subagent_run_fenced(
-                    &child_lease,
-                    RunStatus::Completed,
-                    turn_index + 1,
-                    Some(&summary),
-                    None,
-                )
-                .await
-            {
-                let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-                return SubagentTaskResult {
+                config.subagents.max_output_bytes,
+                SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
                     status: "failed".into(),
@@ -1220,24 +1203,46 @@ async fn run_single_subagent(
                         total_tokens: local_tokens,
                         cost_usd: has_cost.then_some(local_cost),
                     },
-                    error: Some(format!("failed to finalize child run: {err_msg}")),
+                    error: Some(format!("failed to persist child transcript: {err_msg}")),
                     truncated: false,
-                };
-            }
-            return SubagentTaskResult {
-                child_run_id: child_run_id_str,
-                label,
-                status: "completed".into(),
-                summary,
-                findings,
-                usage: SubagentUsageRollup {
-                    call_count,
-                    total_tokens: local_tokens,
-                    cost_usd: has_cost.then_some(local_cost),
                 },
-                error: None,
-                truncated,
-            };
+            )
+            .await;
+        }
+
+        if tool_calls.is_empty() {
+            let (summary, findings, truncated) = parse_subagent_final_output(
+                &safe_text,
+                &recorded_tool_ids,
+                config.subagents.max_output_bytes,
+                &secret_refs,
+            );
+            let summary_for_db = summary.clone();
+            return finalize_child_result(
+                &db,
+                &child_lease,
+                RunStatus::Completed,
+                turn_index + 1,
+                Some(&summary_for_db),
+                None,
+                &secret_refs,
+                config.subagents.max_output_bytes,
+                SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "completed".into(),
+                    summary,
+                    findings,
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: None,
+                    truncated,
+                },
+            )
+            .await;
         }
 
         messages.push(CanonicalMessage {
@@ -1391,14 +1396,22 @@ async fn run_single_subagent(
                 recorded_tool_ids.push(unique_tc_id.clone());
             }
 
+            let locked_keys = tools
+                .tool_guard_info(&name)
+                .await
+                .map(|g| g.locked_argument_keys)
+                .unwrap_or_else(|| db.locked_argument_keys());
+            let effective_args =
+                petunia_types::strip_locked_arguments_from_value(&args, &locked_keys);
+
             audits.push(ToolCallAuditRecord {
                 tool_call_id: unique_tc_id,
                 turn_index,
                 mcp_server: outcome.mcp_server,
                 canonical_tool_id: outcome.canonical_tool_id,
                 external_tool_name: name.clone(),
-                arguments: sanitize_safe_output_with_secrets(&args, &secret_refs),
-                arguments_sha256: canonical_json_sha256(&args),
+                arguments: sanitize_safe_output_with_secrets(&effective_args, &secret_refs),
+                arguments_sha256: canonical_json_sha256(&effective_args),
                 effect_class: outcome.effect_class,
                 status: outcome.status,
                 safe_output: Some(projected.safe_output.clone()),
@@ -1436,29 +1449,31 @@ async fn run_single_subagent(
             .await
         {
             let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-            let _ = db
-                .finish_subagent_run_fenced(
-                    &child_lease,
-                    RunStatus::Failed,
-                    turn_index + 1,
-                    None,
-                    Some(&json!({"code": "tool_batch_persist_failed", "error": err_msg})),
-                )
-                .await;
-            return SubagentTaskResult {
-                child_run_id: child_run_id_str,
-                label,
-                status: "failed".into(),
-                summary: String::new(),
-                findings: Vec::new(),
-                usage: SubagentUsageRollup {
-                    call_count,
-                    total_tokens: local_tokens,
-                    cost_usd: has_cost.then_some(local_cost),
+            return finalize_child_result(
+                &db,
+                &child_lease,
+                RunStatus::Failed,
+                turn_index + 1,
+                None,
+                Some(&json!({"code": "tool_batch_persist_failed", "error": err_msg})),
+                &secret_refs,
+                config.subagents.max_output_bytes,
+                SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "failed".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(format!("failed to persist child tool batch: {err_msg}")),
+                    truncated: false,
                 },
-                error: Some(format!("failed to persist child tool batch: {err_msg}")),
-                truncated: false,
-            };
+            )
+            .await;
         }
 
         // Abort immediately if the user was disabled mid-subagent (never burn remaining LLM turns!).
@@ -1471,6 +1486,7 @@ async fn run_single_subagent(
                 None,
                 Some(&json!({"code": "user_disabled"})),
                 &secret_refs,
+                config.subagents.max_output_bytes,
                 SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
@@ -1497,6 +1513,7 @@ async fn run_single_subagent(
                 None,
                 Some(&json!({"code": "subagent_timeout"})),
                 &secret_refs,
+                config.subagents.max_output_bytes,
                 SubagentTaskResult {
                     child_run_id: child_run_id_str,
                     label,
@@ -1524,46 +1541,31 @@ async fn run_single_subagent(
         turn_index += 1;
     }
 
-    if let Err(e) = db
-        .finish_subagent_run_fenced(
-            &child_lease,
-            RunStatus::Completed,
-            turn_index,
-            Some("subagent reached max_turns"),
-            None,
-        )
-        .await
-    {
-        let msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
-        return SubagentTaskResult {
+    finalize_child_result(
+        &db,
+        &child_lease,
+        RunStatus::Completed,
+        turn_index,
+        Some("subagent reached max_turns"),
+        None,
+        &secret_refs,
+        config.subagents.max_output_bytes,
+        SubagentTaskResult {
             child_run_id: child_run_id_str,
             label,
-            status: "failed".into(),
-            summary: String::new(),
+            status: "completed".into(),
+            summary: "Subagent reached max_turns before emitting a final summary.".into(),
             findings: Vec::new(),
             usage: SubagentUsageRollup {
                 call_count,
                 total_tokens: local_tokens,
                 cost_usd: has_cost.then_some(local_cost),
             },
-            error: Some(format!("failed to finalize max_turns child run: {msg}")),
+            error: Some("max_turns_reached".into()),
             truncated: true,
-        };
-    }
-    SubagentTaskResult {
-        child_run_id: child_run_id_str,
-        label,
-        status: "completed".into(),
-        summary: "Subagent reached max_turns before emitting a final summary.".into(),
-        findings: Vec::new(),
-        usage: SubagentUsageRollup {
-            call_count,
-            total_tokens: local_tokens,
-            cost_usd: has_cost.then_some(local_cost),
         },
-        error: Some("max_turns_reached".into()),
-        truncated: true,
-    }
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1575,8 +1577,10 @@ async fn finalize_child_result(
     final_output: Option<&str>,
     db_error: Option<&Value>,
     secret_refs: &[&str],
+    max_output_bytes: usize,
     mut result: SubagentTaskResult,
 ) -> SubagentTaskResult {
+    enforce_subagent_output_cap(&mut result, max_output_bytes);
     if let Err(e) = db
         .finish_subagent_run_fenced(child_lease, db_status, turn_count, final_output, db_error)
         .await
@@ -1589,6 +1593,69 @@ async fn finalize_child_result(
         });
     }
     result
+}
+
+fn measure_summary_findings(summary: &str, findings: &[SubagentFinding]) -> usize {
+    serde_json::to_string(&json!({"summary": summary, "findings": findings}))
+        .map(|j| j.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Enforces `measure_summary_findings(summary, findings) <= max_bytes` on ANY `SubagentTaskResult`
+/// (including `budget_exceeded`, `max_turns`, `timeout`, and small `max_bytes < 64`).
+fn enforce_subagent_output_cap(result: &mut SubagentTaskResult, max_bytes: usize) {
+    let (s, f, trunc) = cap_summary_and_findings(
+        std::mem::take(&mut result.summary),
+        std::mem::take(&mut result.findings),
+        max_bytes,
+    );
+    result.summary = s;
+    result.findings = f;
+    if trunc {
+        result.truncated = true;
+    }
+}
+
+fn cap_summary_and_findings(
+    mut summary: String,
+    mut findings: Vec<SubagentFinding>,
+    max_bytes: usize,
+) -> (String, Vec<SubagentFinding>, bool) {
+    if measure_summary_findings(&summary, &findings) <= max_bytes {
+        return (summary, findings, false);
+    }
+
+    // 1. Cap summary first so findings retain space when `max_bytes` allows.
+    let summary_share = max_bytes / 3;
+    if summary.len() > summary_share {
+        summary.truncate(floor_char_boundary(&summary, summary_share));
+    }
+
+    // 2. Progressively trim or drop findings from the tail until combined serialized size <= max_bytes.
+    while measure_summary_findings(&summary, &findings) > max_bytes && !findings.is_empty() {
+        let over = measure_summary_findings(&summary, &findings) - max_bytes;
+        let last = findings.last_mut().unwrap();
+        if last.claim.len() > over + 8 {
+            let target = last.claim.len() - over;
+            last.claim.truncate(floor_char_boundary(&last.claim, target));
+        } else if !last.source_refs.is_empty() {
+            last.source_refs.pop();
+        } else if !last.tool_call_ids.is_empty() {
+            last.tool_call_ids.pop();
+        } else {
+            findings.pop();
+        }
+    }
+
+    // 3. Trim summary down to exact fit (or empty if `max_bytes` is smaller than the JSON envelope).
+    while measure_summary_findings(&summary, &findings) > max_bytes && !summary.is_empty() {
+        let over = measure_summary_findings(&summary, &findings) - max_bytes;
+        let shrink = over.max(1).min(summary.len());
+        let target = summary.len() - shrink;
+        summary.truncate(floor_char_boundary(&summary, target));
+    }
+
+    (summary, findings, true)
 }
 
 fn estimate_turn_input_tokens(system_blocks: &[String], messages: &[CanonicalMessage]) -> u64 {
@@ -1608,10 +1675,9 @@ fn parse_subagent_final_output(
     max_bytes: usize,
     secret_refs: &[&str],
 ) -> (String, Vec<SubagentFinding>, bool) {
-    let max_bytes = max_bytes.max(64);
     let trimmed = raw_text.trim();
 
-    let (mut summary, mut findings) = if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    let (summary, findings) = if let Ok(val) = serde_json::from_str::<Value>(trimmed)
         && let Some(obj) = val.as_object()
         && let Some(summary_s) = obj.get("summary").and_then(Value::as_str)
     {
@@ -1672,47 +1738,7 @@ fn parse_subagent_final_output(
         (summary, findings)
     };
 
-    let measure = |s: &str, f: &[SubagentFinding]| -> usize {
-        serde_json::to_string(&json!({"summary": s, "findings": f}))
-            .map(|j| j.len())
-            .unwrap_or(usize::MAX)
-    };
-
-    if measure(&summary, &findings) <= max_bytes {
-        return (summary, findings, false);
-    }
-
-    // 1. First cap summary so findings still have room when possible.
-    let summary_half = (max_bytes / 3).max(16);
-    if summary.len() > summary_half {
-        summary.truncate(floor_char_boundary(&summary, summary_half));
-    }
-
-    // 2. Progressively trim or drop findings from the tail until combined serialized size <= max_bytes.
-    while measure(&summary, &findings) > max_bytes && !findings.is_empty() {
-        let over = measure(&summary, &findings) - max_bytes;
-        let last = findings.last_mut().unwrap();
-        if last.claim.len() > over + 8 {
-            let target = last.claim.len() - over;
-            last.claim.truncate(floor_char_boundary(&last.claim, target));
-        } else if !last.source_refs.is_empty() {
-            last.source_refs.pop();
-        } else if !last.tool_call_ids.is_empty() {
-            last.tool_call_ids.pop();
-        } else {
-            findings.pop();
-        }
-    }
-
-    // 3. Finally trim summary itself if even with empty findings it exceeds `max_bytes`.
-    while measure(&summary, &findings) > max_bytes && !summary.is_empty() {
-        let over = measure(&summary, &findings) - max_bytes;
-        let shrink = over.max(1).min(summary.len());
-        let target = summary.len() - shrink;
-        summary.truncate(floor_char_boundary(&summary, target));
-    }
-
-    (summary, findings, true)
+    cap_summary_and_findings(summary, findings, max_bytes)
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -1759,43 +1785,72 @@ mod tests {
         let (summary, findings, truncated) =
             parse_subagent_final_output(&huge_findings, &[], 512, &[]);
         assert!(truncated);
-        let serialized_len =
-            serde_json::to_string(&json!({"summary": summary, "findings": findings}))
-                .unwrap()
-                .len();
+        let serialized_len = measure_summary_findings(&summary, &findings);
         assert!(
             serialized_len <= 512,
             "combined summary + findings must strictly fit <= max_bytes (got {serialized_len})"
         );
 
-        // Even a tight 128-byte cap with tool_call_ids fallback MUST strictly stay <= 128 bytes!
-        let (s128, f128, t128) = parse_subagent_final_output(
-            &"X".repeat(400),
-            &["tool_call_very_long_id_0001".into(), "tool_call_very_long_id_0002".into()],
-            128,
+        // Even a tight 40-byte cap (< 64) MUST strictly stay <= 40 bytes!
+        let (s40, f40, t40) = parse_subagent_final_output(
+            &"X".repeat(200),
+            &["tool_call_very_long_id_0001".into()],
+            40,
             &[],
         );
-        assert!(t128);
-        let len128 = serde_json::to_string(&json!({"summary": s128, "findings": f128}))
-            .unwrap()
-            .len();
+        assert!(t40);
+        let len40 = measure_summary_findings(&s40, &f40);
         assert!(
-            len128 <= 128,
-            "128-byte cap must strictly bound summary + findings + tool_call_ids (got {len128})"
+            len40 <= 40,
+            "40-byte cap must strictly bound summary + findings (got {len40})"
+        );
+
+        // Budget-exceeded fallback results MUST ALSO obey `max_bytes = 64`!
+        let mut budget_res = SubagentTaskResult {
+            child_run_id: "r1".into(),
+            label: "b1".into(),
+            status: "budget_exceeded".into(),
+            summary: "Shared subagent budget reached before completion.".into(),
+            findings: Vec::new(),
+            usage: SubagentUsageRollup {
+                call_count: 0,
+                total_tokens: 0,
+                cost_usd: None,
+            },
+            error: Some("subagent_token_budget_exceeded".into()),
+            truncated: true,
+        };
+        enforce_subagent_output_cap(&mut budget_res, 64);
+        assert!(
+            measure_summary_findings(&budget_res.summary, &budget_res.findings) <= 64,
+            "budget_exceeded result must strictly fit <= 64 bytes"
         );
     }
 
     #[test]
     fn concurrent_budget_reservation_prevents_overcommit_and_releases_on_drop() {
         let budget = Arc::new(SharedSubagentBudget::new(0, 1000, Decimal::ZERO, None));
-        let r1 = budget.try_reserve(600, Decimal::ZERO).unwrap();
+        let r1 = budget.try_reserve(600, None).unwrap();
         // Second concurrent sibling reserving 600 MUST be blocked before call starts!
-        assert!(budget.try_reserve(600, Decimal::ZERO).is_err());
+        assert!(budget.try_reserve(600, None).is_err());
         // Dropping r1 without settling (e.g. timeout/cancel) releases its reservation cleanly!
         drop(r1);
-        let r2 = budget.try_reserve(600, Decimal::ZERO).unwrap();
+        let r2 = budget.try_reserve(600, None).unwrap();
         r2.settle(200, None);
         // After settling 200 spent, 800 remains!
-        assert!(budget.try_reserve(700, Decimal::ZERO).is_ok());
+        assert!(budget.try_reserve(700, None).is_ok());
+
+        // Active USD cost cap MUST fail closed when model pricing is missing (`None`)!
+        let capped = Arc::new(SharedSubagentBudget::new(
+            0,
+            100_000,
+            Decimal::ZERO,
+            Some(Decimal::new(1, 6)),
+        ));
+        assert_eq!(
+            capped.try_reserve(100, None).err(),
+            Some("subagent_cost_pricing_missing")
+        );
+        assert!(capped.try_reserve(100, Some(Decimal::new(1, 7))).is_ok());
     }
 }

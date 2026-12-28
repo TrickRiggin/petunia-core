@@ -55,26 +55,7 @@ pub fn external_tool_name(pack_id: &str, upstream_name: &str) -> String {
     }
 }
 
-/// Strips server-locked argument keys from a tool's runtime arguments object BEFORE hashing
-/// `arguments_sha256` or building `effect_key` so model-authored forged keys cannot mint
-/// distinct claims for identical upstream operations.
-pub fn strip_locked_arguments_from_value(arguments: &Value, locked_keys: &[String]) -> Value {
-    if locked_keys.is_empty() {
-        return arguments.clone();
-    }
-    match arguments {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                if !locked_keys.iter().any(|lk| lk == k) {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
+pub use petunia_types::strip_locked_arguments_from_value;
 
 /// Extracts the subset of `locked_keys` that the upstream tool's original input schema actually
 /// declares in `properties` or `required`.

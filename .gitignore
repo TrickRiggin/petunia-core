@@ -2,6 +2,8 @@
 /target
 **/*.rs.bk
 *.pdb
+__pycache__/
+*.py[cod]
 
 # Local private notes, company context, and secrets (NEVER commit)
 /local-notes/
