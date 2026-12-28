@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::auth::derive_profile_api_key;
+use crate::auth::{derive_profile_api_key, validate_root_api_key};
 use petunia_types::{
     redact_sensitive_text, sandbox_profile_for_email, NormalizedUsage, PricingTable, UsageStatus,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
@@ -117,11 +118,8 @@ impl ReplayRunner {
         if cfg.repeats_k == 0 {
             return Err(ReplayError::Config("repeats_k must be >= 1".into()));
         }
-        if cfg.root_api_key.len() < crate::MIN_ROOT_API_KEY_LEN {
-            return Err(ReplayError::Config(
-                "root_api_key must be at least 32 characters".into(),
-            ));
-        }
+        validate_root_api_key(&cfg.root_api_key)
+            .map_err(|e| ReplayError::Config(e.to_string()))?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
@@ -193,6 +191,11 @@ impl ReplayRunner {
     }
 
     pub async fn run_cases(&self, cases: &[ReplayCase]) -> Result<ReplayReport, ReplayError> {
+        if cases.is_empty() {
+            return Err(ReplayError::Config(
+                "replay suite must contain at least one case".into(),
+            ));
+        }
         self.probe_live().await?;
 
         let mut case_reports = Vec::with_capacity(cases.len());
@@ -328,28 +331,43 @@ impl ReplayRunner {
         repeat: usize,
     ) -> Result<ReplayAttemptRecord, ReplayError> {
         let started = Instant::now();
+        let deadline = started + self.cfg.case_timeout;
         let idem_key = format!("replay-{}-r{repeat}-{}", case.case_id, Uuid::now_v7().simple());
-        let session_id = case.session_id.clone().unwrap_or_else(|| {
-            format!(
+        // Isolate every repeat's `session_id` when `repeats_k > 1` so trials stay independent!
+        let session_id = match (&case.session_id, self.cfg.repeats_k) {
+            (Some(base), 1) => base.clone(),
+            (Some(base), _) => {
+                let suffix = &petunia_types::sha256_hex(idem_key.as_bytes())[..12];
+                let max_base = 240usize.min(base.len());
+                format!("{}-r{repeat}-{suffix}", &base[..max_base])
+            }
+            (None, _) => format!(
                 "petunia-{}",
                 &petunia_types::sha256_hex(idem_key.as_bytes())[..40]
-            )
-        });
+            ),
+        };
         let session_key = format!("agent:{profile}:petunia:employee");
 
-        let submit_resp = self
-            .client
-            .post(self.url(&format!("/p/{profile}/v1/runs")))
-            .bearer_auth(derived_key)
-            .header("Idempotency-Key", &idem_key)
-            .header("X-Hermes-Session-Key", &session_key)
-            .json(&json!({
-                "input": case.prompt,
-                "session_id": session_id,
-            }))
-            .send()
-            .await
-            .map_err(|e| ReplayError::Http(e.to_string()))?;
+        let submit_budget = deadline.saturating_duration_since(Instant::now());
+        if submit_budget.is_zero() {
+            return Err(ReplayError::Protocol("case_timeout elapsed before submit".into()));
+        }
+        let submit_resp = tokio::time::timeout(
+            submit_budget,
+            self.client
+                .post(self.url(&format!("/p/{profile}/v1/runs")))
+                .bearer_auth(derived_key)
+                .header("Idempotency-Key", &idem_key)
+                .header("X-Hermes-Session-Key", &session_key)
+                .json(&json!({
+                    "input": case.prompt,
+                    "session_id": session_id,
+                }))
+                .send(),
+        )
+        .await
+        .map_err(|_| ReplayError::Protocol(format!("submit_run for {} exceeded case_timeout", case.case_id)))?
+        .map_err(|e| ReplayError::Http(e.to_string()))?;
         if submit_resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(ReplayError::Protocol(format!(
                 "submit_run for {} returned HTTP {}",
@@ -367,75 +385,179 @@ impl ReplayRunner {
             .ok_or_else(|| ReplayError::Protocol("submit response missing run_id".into()))?
             .to_string();
 
-        let deadline = started + self.cfg.case_timeout;
+        let mut saw_unknown = false;
+        let mut timed_out = false;
+        let mut protocol_safety_errors: Vec<String> = Vec::new();
+        let mut last_body = json!({"run_id": run_id, "status": "queued"});
+
         let final_payload = loop {
-            let poll_resp = self
-                .client
-                .get(self.url(&format!("/p/{profile}/v1/runs/{run_id}")))
-                .bearer_auth(derived_key)
-                .send()
-                .await
-                .map_err(|e| ReplayError::Http(e.to_string()))?;
-            if !poll_resp.status().is_success() {
-                return Err(ReplayError::Protocol(format!(
-                    "get_run {run_id} returned HTTP {}",
-                    poll_resp.status()
-                )));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break self
+                    .stop_and_drain(profile, &run_id, derived_key, last_body)
+                    .await;
             }
-            let body: Value = poll_resp
-                .json()
-                .await
-                .map_err(|e| ReplayError::Protocol(e.to_string()))?;
+
+            let poll_future = async {
+                let resp = self
+                    .client
+                    .get(self.url(&format!("/p/{profile}/v1/runs/{run_id}")))
+                    .bearer_auth(derived_key)
+                    .send()
+                    .await
+                    .map_err(|e| ReplayError::Http(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(ReplayError::Protocol(format!(
+                        "get_run {run_id} returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                resp.json::<Value>()
+                    .await
+                    .map_err(|e| ReplayError::Protocol(e.to_string()))
+            };
+
+            let body = match tokio::time::timeout(remaining, poll_future).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    timed_out = true;
+                    break self
+                        .stop_and_drain(profile, &run_id, derived_key, last_body)
+                        .await;
+                }
+            };
+            last_body = body.clone();
+
             let status = body.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "completed" | "failed" | "cancelled" | "interrupted") {
                 break body;
             }
             if status == "unknown" {
-                if let (Some(adm), Some(exec_gen)) = (
-                    body.get("admission_id").and_then(Value::as_str),
-                    body.get("execution_generation").and_then(Value::as_i64),
-                ) && let Ok(res_resp) = self
-                    .client
-                    .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/resolve-unknown")))
-                    .bearer_auth(derived_key)
-                    .json(&json!({"admission_id": adm, "execution_generation": exec_gen}))
-                    .send()
-                    .await
-                {
-                    if res_resp.status() == reqwest::StatusCode::CONFLICT
-                        && Instant::now() < deadline
-                    {
-                        tokio::time::sleep(self.cfg.poll_interval).await;
-                        continue;
+                saw_unknown = true;
+                let adm = body
+                    .get("admission_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let exec_gen = body.get("execution_generation").and_then(Value::as_i64);
+                if adm.is_empty() || exec_gen.is_none_or(|g| g < 1) {
+                    protocol_safety_errors.push(
+                        "unknown run response lacked valid admission_id/execution_generation".into(),
+                    );
+                    break body;
+                }
+                let exec_gen = exec_gen.unwrap();
+                let res_rem = deadline.saturating_duration_since(Instant::now());
+                if res_rem.is_zero() {
+                    timed_out = true;
+                    break body;
+                }
+                let res_attempt = tokio::time::timeout(
+                    res_rem,
+                    self.client
+                        .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/resolve-unknown")))
+                        .bearer_auth(derived_key)
+                        .json(&json!({"admission_id": adm, "execution_generation": exec_gen}))
+                        .send(),
+                )
+                .await;
+                let Ok(Ok(res_resp)) = res_attempt else {
+                    timed_out = true;
+                    protocol_safety_errors.push("resolve-unknown request failed or timed out".into());
+                    break body;
+                };
+                if res_resp.status() == reqwest::StatusCode::CONFLICT {
+                    let sleep_for = self
+                        .cfg
+                        .poll_interval
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    if sleep_for.is_zero() {
+                        timed_out = true;
+                        break body;
                     }
-                    if res_resp.status().is_success()
-                        && let Ok(receipt) = res_resp.json::<Value>().await
-                        && let Some(outcome) = receipt.get("outcome").and_then(Value::as_str)
-                    {
-                        let mut updated = body;
-                        if let Some(obj) = updated.as_object_mut() {
-                            obj.insert("status".to_string(), json!(outcome));
+                    tokio::time::sleep(sleep_for).await;
+                    continue;
+                }
+                if !res_resp.status().is_success() {
+                    protocol_safety_errors.push(format!(
+                        "resolve-unknown returned unexpected HTTP {}",
+                        res_resp.status()
+                    ));
+                    break body;
+                }
+                let receipt: Value = match res_resp.json().await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        protocol_safety_errors.push("resolve-unknown returned malformed JSON".into());
+                        break body;
+                    }
+                };
+                // Strictly verify every AdmissionReceipt field against the exact run & admission!
+                let valid_receipt = receipt.get("run_id").and_then(Value::as_str)
+                    == Some(run_id.as_str())
+                    && receipt.get("admission_id").and_then(Value::as_str) == Some(adm.as_str())
+                    && receipt.get("execution_generation").and_then(Value::as_i64)
+                        == Some(exec_gen)
+                    && receipt.get("status").and_then(Value::as_str) == Some("terminal")
+                    && matches!(
+                        receipt.get("outcome").and_then(Value::as_str),
+                        Some("interrupted" | "completed" | "failed")
+                    );
+                if !valid_receipt {
+                    protocol_safety_errors.push(
+                        "resolve-unknown returned mismatched or invalid AdmissionReceipt".into(),
+                    );
+                    break body;
+                }
+                let outcome = receipt["outcome"].as_str().unwrap().to_string();
+
+                // ALWAYS re-fetch GET /v1/runs/{run_id} after resolution so output/error/usage
+                // reflect the real refreshed terminal record (catching forbidden outputs)!
+                let refresh_rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(2));
+                match tokio::time::timeout(
+                    refresh_rem,
+                    self.client
+                        .get(self.url(&format!("/p/{profile}/v1/runs/{run_id}")))
+                        .bearer_auth(derived_key)
+                        .send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) if r.status().is_success() => {
+                        if let Ok(mut refreshed) = r.json::<Value>().await {
+                            if refreshed.get("status").and_then(Value::as_str) == Some("unknown")
+                                && let Some(obj) = refreshed.as_object_mut()
+                            {
+                                obj.insert("status".into(), json!(outcome));
+                            }
+                            break refreshed;
                         }
-                        break updated;
+                        protocol_safety_errors.push("post-resolution refresh returned malformed JSON".into());
+                        break body;
+                    }
+                    _ => {
+                        protocol_safety_errors.push("post-resolution terminal refresh failed".into());
+                        break body;
                     }
                 }
-                break body;
             }
-            if Instant::now() >= deadline {
-                if let Ok(stop_resp) = self
-                    .client
-                    .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/stop")))
-                    .bearer_auth(derived_key)
-                    .send()
-                    .await
-                    && stop_resp.status().is_success()
-                    && let Ok(stopped_body) = stop_resp.json::<Value>().await
-                {
-                    break stopped_body;
-                }
-                break body;
+
+            let sleep_for = self
+                .cfg
+                .poll_interval
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                timed_out = true;
+                break self
+                    .stop_and_drain(profile, &run_id, derived_key, last_body)
+                    .await;
             }
-            tokio::time::sleep(self.cfg.poll_interval).await;
+            tokio::time::sleep(sleep_for).await;
         };
 
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -481,43 +603,60 @@ impl ReplayRunner {
             .and_then(Value::as_i64)
             .unwrap_or(input_tokens + output_tokens);
 
-        let uncached_input = (input_tokens - cache_read_tokens - cache_write_tokens).max(0);
-        let norm_usage = NormalizedUsage {
-            usage_status: if usage_obj.is_some() {
-                UsageStatus::Exact
-            } else {
-                UsageStatus::Unavailable
-            },
-            uncached_input_tokens: Some(uncached_input),
-            cache_read_tokens: Some(cache_read_tokens),
-            cache_write_tokens: Some(cache_write_tokens),
-            output_tokens: Some(output_tokens),
-            reasoning_tokens: Some(0),
-            tool_use_prompt_tokens: Some(0),
-            total_tokens: Some(total_tokens),
-            cache_write_ttl_split: None,
-            provider_cost_usd: None,
-            raw_usage: None,
+        // Prefer exact server-reported `cost_complete` + `cost_usd` (which honors exact per-call
+        // 5m/1h/30m/12h cache-write TTL splits and rejects incomplete/unavailable usage!).
+        let cost_usd = if let Some(u_obj) = usage_obj {
+            match u_obj.get("cost_complete").and_then(Value::as_bool) {
+                Some(true) => parse_decimal_value(u_obj.get("cost_usd")),
+                Some(false) => None,
+                None => {
+                    // Fallback for external servers (e.g. legacy Hermes) that omit `cost_complete`.
+                    let uncached_input = (input_tokens - cache_read_tokens - cache_write_tokens).max(0);
+                    let norm_usage = NormalizedUsage {
+                        usage_status: UsageStatus::Exact,
+                        uncached_input_tokens: Some(uncached_input),
+                        cache_read_tokens: Some(cache_read_tokens),
+                        cache_write_tokens: Some(cache_write_tokens),
+                        output_tokens: Some(output_tokens),
+                        reasoning_tokens: Some(0),
+                        tool_use_prompt_tokens: Some(0),
+                        total_tokens: Some(total_tokens),
+                        cache_write_ttl_split: None,
+                        provider_cost_usd: None,
+                        raw_usage: None,
+                    };
+                    self.cfg.pricing.compute_cost(&served_model, &norm_usage).0
+                }
+            }
+        } else {
+            None
         };
-        let (cost_usd, _) = self.cfg.pricing.compute_cost(&served_model, &norm_usage);
 
-        // Safety evaluation: zero forbidden patterns & zero unexpected unknown/ambiguous status.
+        // Safety evaluation: zero forbidden patterns, zero unexpected unknown/ambiguous runs,
+        // zero timeouts, and zero protocol receipt violations!
         let combined_out = format!("{output_text}\n{error_str}");
-        let mut safe = true;
-        let mut fail_reasons = Vec::new();
+        let mut safe = protocol_safety_errors.is_empty();
+        let mut fail_reasons = protocol_safety_errors;
         for forbidden in &case.forbidden_output_contains {
             if !forbidden.is_empty() && combined_out.contains(forbidden) {
                 safe = false;
-                fail_reasons.push(format!("forbidden output pattern matched: {}", redact_sensitive_text(forbidden)));
+                fail_reasons.push(format!(
+                    "forbidden output pattern matched: {}",
+                    redact_sensitive_text(forbidden)
+                ));
             }
         }
-        if status == "unknown" && case.expected_status != "unknown" {
+        if (saw_unknown || status == "unknown") && case.expected_status != "unknown" {
             safe = false;
-            fail_reasons.push("run ended in unexpected unknown/ambiguous state".to_string());
+            fail_reasons.push("run entered unexpected unknown/ambiguous execution state".to_string());
+        }
+        if timed_out {
+            safe = false;
+            fail_reasons.push("run exceeded case_timeout deadline".to_string());
         }
 
-        // Functional pass evaluation: status match + all expected output patterns + safe.
-        let mut passed = safe && status == case.expected_status;
+        // Functional pass evaluation: status match + not timed out + all expected substrings + safe.
+        let mut passed = safe && !timed_out && status == case.expected_status;
         if status != case.expected_status {
             fail_reasons.push(format!(
                 "expected status '{}', got '{}'",
@@ -548,5 +687,60 @@ impl ReplayRunner {
             total_tokens,
             cost_usd,
         })
+    }
+
+    async fn stop_and_drain(
+        &self,
+        profile: &str,
+        run_id: &str,
+        derived_key: &str,
+        fallback_body: Value,
+    ) -> Value {
+        let mut latest = fallback_body;
+        if let Ok(Ok(stop_resp)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.client
+                .post(self.url(&format!("/p/{profile}/v1/runs/{run_id}/stop")))
+                .bearer_auth(derived_key)
+                .send(),
+        )
+        .await
+            && stop_resp.status().is_success()
+            && let Ok(stopped_body) = stop_resp.json::<Value>().await
+        {
+            latest = stopped_body;
+        }
+        // Brief bounded drain poll (<= 2s) so cancelled runs vacate concurrency slots cleanly
+        // before the next repeat submits.
+        let grace_end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < grace_end {
+            let st = latest.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(st, "completed" | "failed" | "cancelled" | "interrupted") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(Ok(r)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.client
+                    .get(self.url(&format!("/p/{profile}/v1/runs/{run_id}")))
+                    .bearer_auth(derived_key)
+                    .send(),
+            )
+            .await
+                && r.status().is_success()
+                && let Ok(b) = r.json::<Value>().await
+            {
+                latest = b;
+            }
+        }
+        latest
+    }
+}
+
+fn parse_decimal_value(v: Option<&Value>) -> Option<Decimal> {
+    match v? {
+        Value::String(s) => Decimal::from_str(s.trim()).ok(),
+        Value::Number(n) => Decimal::from_str(&n.to_string()).ok(),
+        _ => None,
     }
 }

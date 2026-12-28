@@ -745,7 +745,8 @@ finally:
             };
         }
 
-        let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+        let mut locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+        locked_secrets.extend(self.mcp.secret_values().await);
         let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
 
         // 1. Read-only MCP tool: direct dispatch with principal-scoped read cache & coalescing.
@@ -848,31 +849,26 @@ finally:
                         obj.entry("receipt_id".to_string())
                             .or_insert_with(|| Value::String(first_rcpt.clone()));
                     }
-                    let partial_batch = safe_out
-                        .get("partial_failure")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || matches!(
-                            safe_out
-                                .get("work_outcome")
-                                .and_then(|w| w.get("status"))
-                                .and_then(Value::as_str),
-                            Some("partial" | "reconciliation_required" | "ambiguous")
-                        )
-                        || matches!(
-                            safe_out
-                                .get("delivery")
-                                .and_then(|d| d.get("status"))
-                                .and_then(Value::as_str),
-                            Some("partial" | "reconciliation_required" | "ambiguous")
-                        );
+                    let envelope = classify_broker_envelope(&safe_out);
+                    let partial_batch = envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
+                    let envelope_failed = envelope == BrokerEnvelopeVerdict::UpstreamFailed;
                     let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse
                         || (res.dispatch_outcome == DispatchOutcome::Responded && partial_batch);
                     let not_sent = res.dispatch_outcome == DispatchOutcome::NotSent;
+                    let failed_cleanly = !ambiguous && (res.is_error || envelope_failed || not_sent);
                     let dispatch_tag = if partial_batch && res.dispatch_outcome == DispatchOutcome::Responded {
                         json!("partial_batch")
                     } else {
                         json!(res.dispatch_outcome)
+                    };
+                    let embedded_status = safe_out
+                        .get("http_status")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|&c| (400..=599).contains(&c));
+                    let detected_status = match res.http_status {
+                        Some(200) | None => embedded_status.or(res.http_status),
+                        other => other,
                     };
                     ToolCallOutcome {
                         mcp_server: Some(res.pack_id),
@@ -880,18 +876,18 @@ finally:
                         effect_class: EffectClass::FinalReply,
                         status: if ambiguous {
                             "reconciliation_required"
-                        } else if res.is_error || not_sent {
+                        } else if failed_cleanly {
                             "failed"
                         } else {
                             "succeeded"
                         }
                         .into(),
-                        is_error: res.is_error || ambiguous || not_sent,
+                        is_error: ambiguous || failed_cleanly,
                         output: safe_out,
-                        safe_error: (res.is_error || ambiguous || not_sent).then(|| {
+                        safe_error: (ambiguous || failed_cleanly).then(|| {
                             json!({
                                 "dispatch_outcome": dispatch_tag,
-                                "http_status": res.http_status,
+                                "http_status": detected_status,
                             })
                         }),
                         effect_claim_id: Some(claim_id),
@@ -1149,24 +1145,11 @@ finally:
                         Ok(res) => {
                             let mut cleaned =
                                 sanitize_safe_output_with_secrets(&res.output, &secret_refs);
-                            let partial_batch = cleaned
-                                .get("partial_failure")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                                || matches!(
-                                    cleaned
-                                        .get("work_outcome")
-                                        .and_then(|w| w.get("status"))
-                                        .and_then(Value::as_str),
-                                    Some("partial" | "reconciliation_required" | "ambiguous")
-                                )
-                                || matches!(
-                                    cleaned
-                                        .get("delivery")
-                                        .and_then(|d| d.get("status"))
-                                        .and_then(Value::as_str),
-                                    Some("partial" | "reconciliation_required" | "ambiguous")
-                                );
+                            let envelope = classify_broker_envelope(&cleaned);
+                            let partial_batch =
+                                envelope == BrokerEnvelopeVerdict::AmbiguousOrPartial;
+                            let envelope_failed =
+                                envelope == BrokerEnvelopeVerdict::UpstreamFailed;
                             match res.dispatch_outcome {
                                 DispatchOutcome::NotSent => (
                                     ClaimAttemptOutcome::NotSent,
@@ -1192,7 +1175,7 @@ finally:
                                     true,
                                     Some(RunStatus::ReconciliationRequired),
                                 ),
-                                DispatchOutcome::Responded if !res.is_error => (
+                                DispatchOutcome::Responded if !res.is_error && !envelope_failed => (
                                     ClaimAttemptOutcome::RespondedSuccess,
                                     cleaned,
                                     None,
@@ -1201,7 +1184,7 @@ finally:
                                     None,
                                 ),
                                 DispatchOutcome::Responded => {
-                                    // Check if upstream returned an embedded 4xx/5xx status inside an MCP isError payload too!
+                                    // Check if upstream returned an embedded 4xx/5xx status inside an MCP error payload too!
                                     let embedded_status = cleaned
                                         .get("http_status")
                                         .and_then(Value::as_u64)
@@ -1257,34 +1240,8 @@ finally:
                     };
 
                 let receipts = extract_and_scrub_receipts(&mut safe_out);
-                let actual_mutations = safe_out
-                    .get("provider_mutation_count")
-                    .or_else(|| {
-                        safe_out
-                            .get("work_outcome")
-                            .and_then(|w| w.get("provider_mutation_count").or_else(|| w.get("mutation_count")))
-                    })
-                    .and_then(Value::as_i64)
-                    .map(|n| n as i32);
-                let outbound_count = safe_out
-                    .get("outbound_message_count")
-                    .or_else(|| {
-                        safe_out
-                            .get("delivery")
-                            .and_then(|d| d.get("outbound_message_count"))
-                    })
-                    .and_then(Value::as_i64)
-                    .map(|n| n as i32)
-                    .or_else(|| {
-                        matches!(
-                            safe_out
-                                .get("delivery")
-                                .and_then(|d| d.get("status"))
-                                .and_then(Value::as_str),
-                            Some("delivered" | "sent")
-                        )
-                        .then_some(1)
-                    });
+                let actual_mutations = extract_broker_mutation_count(&safe_out);
+                let outbound_count = extract_broker_outbound_count(&safe_out);
 
                 let guard_key_for_finalize = if tool.ownership_mode == OwnershipMode::Engine {
                     tool.guard_key.as_deref()
@@ -1490,6 +1447,10 @@ impl ToolExecutor for CompositeToolExecutor {
         }
     }
 
+    async fn redaction_secrets(&self) -> Vec<String> {
+        self.mcp.secret_values().await
+    }
+
     async fn offload_large_output(
         &self,
         ctx: &ToolExecutionContext,
@@ -1525,9 +1486,132 @@ fn fail_closed_sandbox(tool: &str, eff: EffectClass) -> ToolCallOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerEnvelopeVerdict {
+    Ok,
+    AmbiguousOrPartial,
+    UpstreamFailed,
+}
+
+/// Parses a non-negative integer JSON count safely without allowing top-level `null` to mask
+/// nested counts or allowing large integers to wrap negative/zero via `i64 as i32`.
+pub fn parse_nonneg_i32_json(val: Option<&Value>) -> Option<i32> {
+    let n = val?.as_number()?;
+    if let Some(u) = n.as_u64() {
+        Some(i32::try_from(u).unwrap_or(i32::MAX))
+    } else if let Some(i) = n.as_i64() {
+        (i >= 0).then(|| i32::try_from(i).unwrap_or(i32::MAX))
+    } else {
+        None
+    }
+}
+
+pub fn extract_broker_mutation_count(safe_out: &Value) -> Option<i32> {
+    parse_nonneg_i32_json(safe_out.get("provider_mutation_count"))
+        .or_else(|| {
+            parse_nonneg_i32_json(
+                safe_out
+                    .get("work_outcome")
+                    .and_then(|w| w.get("provider_mutation_count")),
+            )
+        })
+        .or_else(|| {
+            parse_nonneg_i32_json(
+                safe_out
+                    .get("work_outcome")
+                    .and_then(|w| w.get("mutation_count")),
+            )
+        })
+}
+
+pub fn extract_broker_outbound_count(safe_out: &Value) -> Option<i32> {
+    parse_nonneg_i32_json(safe_out.get("outbound_message_count"))
+        .or_else(|| {
+            parse_nonneg_i32_json(
+                safe_out
+                    .get("delivery")
+                    .and_then(|d| d.get("outbound_message_count")),
+            )
+        })
+        .or_else(|| {
+            matches!(
+                safe_out
+                    .get("delivery")
+                    .and_then(|d| d.get("status"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("delivered" | "sent")
+            )
+            .then_some(1)
+        })
+}
+
+/// Classifies structured smart-broker (`broker_passthrough`) envelopes so failed or unknown
+/// nested delivery/work outcomes NEVER masquerade as `RespondedSuccess`.
+pub fn classify_broker_envelope(safe_out: &Value) -> BrokerEnvelopeVerdict {
+    let norm = |opt: Option<&Value>| -> Option<String> {
+        opt.and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    let work_status = norm(safe_out.get("work_outcome").and_then(|w| w.get("status")));
+    let deliv_status = norm(safe_out.get("delivery").and_then(|d| d.get("status")));
+    let top_status = norm(safe_out.get("status"));
+
+    let is_ambig = |s: &Option<String>| {
+        matches!(
+            s.as_deref(),
+            Some("partial" | "reconciliation_required" | "ambiguous" | "unknown" | "pending" | "in_progress")
+        )
+    };
+    let is_failed = |s: &Option<String>| {
+        matches!(
+            s.as_deref(),
+            Some("failed" | "error" | "rejected" | "denied" | "cancelled" | "canceled" | "not_executed")
+        )
+    };
+    let is_mutated = |s: &Option<String>| {
+        matches!(
+            s.as_deref(),
+            Some("completed" | "succeeded" | "success" | "delivered" | "sent")
+        )
+    };
+
+    if safe_out
+        .get("partial_failure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || is_ambig(&work_status)
+        || is_ambig(&deliv_status)
+        || is_ambig(&top_status)
+    {
+        return BrokerEnvelopeVerdict::AmbiguousOrPartial;
+    }
+
+    let any_failed = is_failed(&work_status)
+        || is_failed(&deliv_status)
+        || is_failed(&top_status)
+        || safe_out.get("ok").and_then(Value::as_bool) == Some(false);
+    if any_failed {
+        let partial_effect = is_mutated(&work_status)
+            || is_mutated(&deliv_status)
+            || extract_broker_mutation_count(safe_out).unwrap_or(0) > 0
+            || extract_broker_outbound_count(safe_out).unwrap_or(0) > 0;
+        return if partial_effect {
+            BrokerEnvelopeVerdict::AmbiguousOrPartial
+        } else {
+            BrokerEnvelopeVerdict::UpstreamFailed
+        };
+    }
+
+    BrokerEnvelopeVerdict::Ok
+}
+
 /// Extracts and validates upstream receipt IDs from either direct engine responses or
 /// `broker_passthrough` envelopes (`receipt_id`, `delivery.delivery_id`, `delivery.message_id`,
-/// `work_outcome.receipt_ids`), scrubbing any invalid/secret-bearing receipt field in place!
+/// `work_outcome.receipt_ids`), scrubbing any invalid/secret-bearing receipt field in place while
+/// preserving benign JSON `null` optional fields.
 pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
     let mut receipts = Vec::new();
     let mut push_checked = |raw: &str| -> bool {
@@ -1551,6 +1635,9 @@ pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
             "correlation_id",
         ] {
             if let Some(val) = obj.get(key) {
+                if val.is_null() {
+                    continue;
+                }
                 let ok = val.as_str().is_some_and(&mut push_checked);
                 if !ok {
                     obj.insert(key.to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
@@ -1566,6 +1653,9 @@ pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
                 "workflow_run_id",
             ] {
                 if let Some(val) = del.get(key) {
+                    if val.is_null() {
+                        continue;
+                    }
                     let ok = val.as_str().is_some_and(&mut push_checked);
                     if !ok {
                         del.insert(key.to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
@@ -1574,18 +1664,27 @@ pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
             }
         }
         if let Some(wo) = obj.get_mut("work_outcome").and_then(Value::as_object_mut) {
-            if let Some(val) = wo.get("receipt_id") {
+            if let Some(val) = wo.get("receipt_id")
+                && !val.is_null()
+            {
                 let ok = val.as_str().is_some_and(&mut push_checked);
                 if !ok {
                     wo.insert("receipt_id".to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
                 }
             }
-            if let Some(arr) = wo.get_mut("receipt_ids").and_then(Value::as_array_mut) {
-                for item in arr.iter_mut() {
-                    let ok = item.as_str().is_some_and(&mut push_checked);
-                    if !ok {
-                        *item = json!("[REDACTED_INVALID_RECEIPT]");
+            if let Some(val) = wo.get_mut("receipt_ids") {
+                if val.is_null() {
+                    // Benign unset optional array.
+                } else if let Some(arr) = val.as_array_mut() {
+                    for item in arr.iter_mut() {
+                        let ok = item.as_str().is_some_and(&mut push_checked);
+                        if !ok {
+                            *item = json!("[REDACTED_INVALID_RECEIPT]");
+                        }
                     }
+                } else {
+                    // Non-array `receipt_ids` (e.g. secret string/object) must fail closed!
+                    *val = json!("[REDACTED_INVALID_RECEIPT]");
                 }
             }
         }

@@ -84,8 +84,24 @@ impl PetuniaDb {
         email: &str,
         authority: Authority,
     ) -> Result<UserRow, DbError> {
+        self.enroll_compat_user_with_ssh_key(email, authority, None)
+            .await
+    }
+
+    /// Atomically enrolls or updates an active compat user and optionally persists a newly
+    /// provisioned encrypted SSH keypair (`COALESCE` preserves any already-stored keypair).
+    /// Called strictly AFTER `SandboxBackend::provision` succeeds so failed provisioning never
+    /// commits an unprovisioned user or an unauthorized authority change.
+    pub async fn enroll_compat_user_with_ssh_key(
+        &self,
+        email: &str,
+        authority: Authority,
+        pending_ssh_key: Option<&(Vec<u8>, String)>,
+    ) -> Result<UserRow, DbError> {
         let email = normalize_email(email);
         let profile = sandbox_profile_for_email(&email);
+        let enc_priv_opt: Option<&[u8]> = pending_ssh_key.map(|(enc, _)| enc.as_slice());
+        let pub_key_opt: Option<&str> = pending_ssh_key.map(|(_, pk)| pk.as_str());
         let mut tx = self.pool.begin().await?;
 
         let existing = sqlx::query(
@@ -104,47 +120,57 @@ impl PetuniaDb {
                 tx.commit().await?;
                 return Err(DbError::Conflict("user_disabled".into()));
             }
-            if user.authority == authority {
+            if user.authority == authority && pending_ssh_key.is_none() {
                 tx.commit().await?;
                 return Ok(user);
             }
             let updated = sqlx::query(
                 "UPDATE users
-                 SET authority = $2, authority_rank = $3, updated_at = now()
+                 SET authority = $2,
+                     authority_rank = $3,
+                     sandbox_ssh_private_key_enc = COALESCE(sandbox_ssh_private_key_enc, $4),
+                     sandbox_ssh_public_key = COALESCE(sandbox_ssh_public_key, $5),
+                     updated_at = now()
                  WHERE email = $1
                  RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
             )
             .bind(&email)
             .bind(authority.as_str())
             .bind(authority.rank())
+            .bind(enc_priv_opt)
+            .bind(pub_key_opt)
             .fetch_one(&mut *tx)
             .await?;
 
-            // Invalidate frozen prefixes / skills snapshots on authority change.
-            sqlx::query(
-                "UPDATE conversations
-                 SET prompt_epoch = prompt_epoch + 1,
-                     frozen_system_hash = NULL,
-                     frozen_request_shape = NULL,
-                     frozen_tool_contract_hash = NULL,
-                     frozen_memory_snapshot = NULL,
-                     frozen_skills_index = NULL,
-                     last_prompt_tokens = NULL,
-                     last_usage_epoch = NULL,
-                     updated_at = now()
-                 WHERE user_email = $1",
-            )
-            .bind(&email)
-            .execute(&mut *tx)
-            .await?;
+            if user.authority != authority {
+                // Invalidate frozen prefixes / skills snapshots on authority change.
+                sqlx::query(
+                    "UPDATE conversations
+                     SET prompt_epoch = prompt_epoch + 1,
+                         frozen_system_hash = NULL,
+                         frozen_request_shape = NULL,
+                         frozen_tool_contract_hash = NULL,
+                         frozen_memory_snapshot = NULL,
+                         frozen_skills_index = NULL,
+                         last_prompt_tokens = NULL,
+                         last_usage_epoch = NULL,
+                         updated_at = now()
+                     WHERE user_email = $1",
+                )
+                .bind(&email)
+                .execute(&mut *tx)
+                .await?;
+            }
 
             tx.commit().await?;
             return parse_user_row(&updated);
         }
 
         let inserted = sqlx::query(
-            "INSERT INTO users (email, display_name, authority, authority_rank, status, sandbox_profile)
-             VALUES ($1, NULL, $2, $3, 'active', $4)
+            "INSERT INTO users (
+                email, display_name, authority, authority_rank, status, sandbox_profile,
+                sandbox_ssh_private_key_enc, sandbox_ssh_public_key
+             ) VALUES ($1, NULL, $2, $3, 'active', $4, $5, $6)
              ON CONFLICT (email) DO NOTHING
              RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
         )
@@ -152,6 +178,8 @@ impl PetuniaDb {
         .bind(authority.as_str())
         .bind(authority.rank())
         .bind(&profile)
+        .bind(enc_priv_opt)
+        .bind(pub_key_opt)
         .fetch_optional(&mut *tx)
         .await?;
 
@@ -173,37 +201,45 @@ impl PetuniaDb {
             tx.commit().await?;
             return Err(DbError::Conflict("user_disabled".into()));
         }
-        if user.authority == authority {
+        if user.authority == authority && pending_ssh_key.is_none() {
             tx.commit().await?;
             return Ok(user);
         }
         let updated = sqlx::query(
             "UPDATE users
-             SET authority = $2, authority_rank = $3, updated_at = now()
+             SET authority = $2,
+                 authority_rank = $3,
+                 sandbox_ssh_private_key_enc = COALESCE(sandbox_ssh_private_key_enc, $4),
+                 sandbox_ssh_public_key = COALESCE(sandbox_ssh_public_key, $5),
+                 updated_at = now()
              WHERE email = $1
              RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
         )
         .bind(&email)
         .bind(authority.as_str())
         .bind(authority.rank())
+        .bind(enc_priv_opt)
+        .bind(pub_key_opt)
         .fetch_one(&mut *tx)
         .await?;
-        sqlx::query(
-            "UPDATE conversations
-             SET prompt_epoch = prompt_epoch + 1,
-                 frozen_system_hash = NULL,
-                 frozen_request_shape = NULL,
-                 frozen_tool_contract_hash = NULL,
-                 frozen_memory_snapshot = NULL,
-                 frozen_skills_index = NULL,
-                 last_prompt_tokens = NULL,
-                 last_usage_epoch = NULL,
-                 updated_at = now()
-             WHERE user_email = $1",
-        )
-        .bind(&email)
-        .execute(&mut *tx)
-        .await?;
+        if user.authority != authority {
+            sqlx::query(
+                "UPDATE conversations
+                 SET prompt_epoch = prompt_epoch + 1,
+                     frozen_system_hash = NULL,
+                     frozen_request_shape = NULL,
+                     frozen_tool_contract_hash = NULL,
+                     frozen_memory_snapshot = NULL,
+                     frozen_skills_index = NULL,
+                     last_prompt_tokens = NULL,
+                     last_usage_epoch = NULL,
+                     updated_at = now()
+                 WHERE user_email = $1",
+            )
+            .bind(&email)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         parse_user_row(&updated)
     }

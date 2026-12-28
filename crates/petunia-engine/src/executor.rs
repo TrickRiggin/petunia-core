@@ -1047,7 +1047,8 @@ impl RunExecutor {
                 locked_arguments,
                 reserved_effect_claim_id: None,
             };
-            let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+            let mut locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+            locked_secrets.extend(self.tools.redaction_secrets().await);
             let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
 
             let mut classified = Vec::with_capacity(tool_calls.len());
@@ -1564,35 +1565,33 @@ impl RunExecutor {
                                     .and_then(|e| e.get("dispatch_outcome"))
                                     .and_then(Value::as_str);
                                 let not_sent = dispatch_tag == Some("not_sent");
+                                let envelope =
+                                    crate::composite_tools::classify_broker_envelope(&safe_out_val);
                                 let partial_batch = dispatch_tag == Some("partial_batch")
-                                    || safe_out_val
-                                        .get("partial_failure")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false)
-                                    || matches!(
-                                        safe_out_val
-                                            .get("work_outcome")
-                                            .and_then(|w| w.get("status"))
-                                            .and_then(Value::as_str),
-                                        Some("partial" | "reconciliation_required" | "ambiguous")
-                                    )
-                                    || matches!(
-                                        safe_out_val
-                                            .get("delivery")
-                                            .and_then(|d| d.get("status"))
-                                            .and_then(Value::as_str),
-                                        Some("partial" | "reconciliation_required" | "ambiguous")
-                                    );
+                                    || envelope
+                                        == crate::composite_tools::BrokerEnvelopeVerdict::AmbiguousOrPartial;
+                                let envelope_failed = envelope
+                                    == crate::composite_tools::BrokerEnvelopeVerdict::UpstreamFailed;
                                 if partial_batch && out.park_run_status.is_none() {
                                     out.park_run_status = Some(RunStatus::ReconciliationRequired);
                                     out.status = "reconciliation_required".to_string();
+                                    out.is_error = true;
+                                } else if envelope_failed && !out.is_error && out.park_run_status.is_none() {
+                                    out.status = "failed".to_string();
                                     out.is_error = true;
                                 }
                                 let detected_http = safe_err_val
                                     .as_ref()
                                     .and_then(|e| e.get("http_status"))
                                     .and_then(Value::as_u64)
-                                    .and_then(|n| u16::try_from(n).ok());
+                                    .and_then(|n| u16::try_from(n).ok())
+                                    .or_else(|| {
+                                        safe_out_val
+                                            .get("http_status")
+                                            .and_then(Value::as_u64)
+                                            .and_then(|n| u16::try_from(n).ok())
+                                            .filter(|&c| (400..=599).contains(&c))
+                                    });
                                 let attempt_outcome = if partial_batch {
                                     ClaimAttemptOutcome::PartialBatch
                                 } else if out.park_run_status
@@ -1601,7 +1600,7 @@ impl RunExecutor {
                                     ClaimAttemptOutcome::SentNoResponse
                                 } else if not_sent {
                                     ClaimAttemptOutcome::NotSent
-                                } else if out.is_error {
+                                } else if out.is_error || envelope_failed {
                                     ClaimAttemptOutcome::RespondedError {
                                         http_status: detected_http,
                                     }
@@ -1609,38 +1608,13 @@ impl RunExecutor {
                                     ClaimAttemptOutcome::RespondedSuccess
                                 };
                                 let succeeded_cleanly =
-                                    !out.is_error && out.park_run_status.is_none();
-                                let actual_mutations = safe_out_val
-                                    .get("provider_mutation_count")
-                                    .or_else(|| {
-                                        safe_out_val.get("work_outcome").and_then(|w| {
-                                            w.get("provider_mutation_count")
-                                                .or_else(|| w.get("mutation_count"))
-                                        })
-                                    })
-                                    .and_then(Value::as_i64)
-                                    .map(|n| n as i32)
-                                    .or_else(|| succeeded_cleanly.then_some(1));
-                                let outbound_cnt = safe_out_val
-                                    .get("outbound_message_count")
-                                    .or_else(|| {
-                                        safe_out_val
-                                            .get("delivery")
-                                            .and_then(|d| d.get("outbound_message_count"))
-                                    })
-                                    .and_then(Value::as_i64)
-                                    .map(|n| n as i32)
-                                    .or_else(|| {
-                                        matches!(
-                                            safe_out_val
-                                                .get("delivery")
-                                                .and_then(|d| d.get("status"))
-                                                .and_then(Value::as_str),
-                                            Some("delivered" | "sent")
-                                        )
-                                        .then_some(1)
-                                    })
-                                    .or_else(|| succeeded_cleanly.then_some(1));
+                                    attempt_outcome == ClaimAttemptOutcome::RespondedSuccess;
+                                let actual_mutations =
+                                    crate::composite_tools::extract_broker_mutation_count(&safe_out_val)
+                                        .or_else(|| succeeded_cleanly.then_some(1));
+                                let outbound_cnt =
+                                    crate::composite_tools::extract_broker_outbound_count(&safe_out_val)
+                                        .or_else(|| succeeded_cleanly.then_some(1));
                                 let gk = if ownership_mode == OwnershipMode::Engine {
                                     guard_info.as_ref().and_then(|g| g.guard_key.as_deref())
                                 } else {

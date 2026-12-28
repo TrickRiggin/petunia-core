@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use petunia_db::PetuniaDb;
 use petunia_sandbox::{
     decrypt_profile_private_key, encrypt_profile_private_key, parse_ed25519_private_key,
-    Ed25519Keypair, ProfileKeyProvider, SandboxError, SshPrivateKey,
+    Ed25519Keypair, PreparedEnrollmentKey, ProfileKeyProvider, SandboxError, SshPrivateKey,
 };
 use std::sync::Arc;
 
@@ -66,5 +66,41 @@ impl ProfileKeyProvider for DbProfileKeyProvider {
             })?;
         let pem = decrypt_profile_private_key(&self.master_secret, profile, &winning_enc)?;
         parse_ed25519_private_key(&pem)
+    }
+
+    async fn prepare_enrollment_key(
+        &self,
+        profile: &str,
+    ) -> Result<PreparedEnrollmentKey, SandboxError> {
+        if let Some(existing) = self
+            .db
+            .get_user_by_sandbox_profile(profile)
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("DB lookup for sandbox profile failed: {e}")))?
+        {
+            if existing.status != petunia_types::UserStatus::Active {
+                return Err(SandboxError::AuthFailed("user_disabled".into()));
+            }
+            if let Some((_, Some(_enc_priv), Some(pub_k))) = self
+                .db
+                .get_user_ssh_key_by_profile(profile)
+                .await
+                .map_err(|e| SandboxError::Unavailable(format!("DB lookup for sandbox key failed: {e}")))?
+            {
+                return Ok(PreparedEnrollmentKey {
+                    public_key_openssh: pub_k,
+                    pending_encrypted_key: None,
+                });
+            }
+        }
+        // Generate and encrypt strictly in memory without mutating `users`; the caller persists
+        // `(enc_priv, pub_openssh)` atomically ONLY AFTER `SandboxBackend::provision` succeeds!
+        let kp = Ed25519Keypair::generate()?;
+        let enc_priv =
+            encrypt_profile_private_key(&self.master_secret, profile, &kp.private_key_openssh)?;
+        Ok(PreparedEnrollmentKey {
+            public_key_openssh: kp.public_key_openssh.clone(),
+            pending_encrypted_key: Some((enc_priv, kp.public_key_openssh)),
+        })
     }
 }

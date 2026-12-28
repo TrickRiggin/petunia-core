@@ -20,7 +20,10 @@ CREATE TABLE compat_hermes_runs (
     ),
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    UNIQUE (profile, idempotency_key)
+    UNIQUE (profile, idempotency_key),
+    CONSTRAINT compat_hermes_resolved_pair_check CHECK (
+        (resolved_outcome IS NULL) = (resolved_unknown_at IS NULL)
+    )
 );
 
 CREATE INDEX idx_compat_hermes_runs_profile_session

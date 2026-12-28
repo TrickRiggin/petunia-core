@@ -88,6 +88,12 @@ pub trait ToolExecutor: Send + Sync {
         cancel: CancellationToken,
     ) -> ToolCallOutcome;
 
+    /// Optional secret strings (e.g. configured MCP pack bearer credentials) that must be scrubbed
+    /// verbatim from all persisted tool outputs, claims, receipts, and transcripts (`SPEC.md` §10.3).
+    async fn redaction_secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Optional artifact sink for offloading oversized tool output before replacing it with a
     /// retrievable stub (wired to sandbox workspace `/outputs/` in Phase 2).
     async fn offload_large_output(

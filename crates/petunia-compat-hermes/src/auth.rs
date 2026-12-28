@@ -12,10 +12,21 @@ pub const PROFILE_KEY_DOMAIN_PREFIX: &str = "petunia-native-profile-v1\n";
 
 #[derive(Debug, Error)]
 pub enum CompatAuthError {
-    #[error("root API key must be at least {MIN_ROOT_API_KEY_LEN} characters")]
+    #[error("root API key must be at least {MIN_ROOT_API_KEY_LEN} visible ASCII characters")]
     RootKeyTooShort,
     #[error("invalid requester email address")]
     InvalidEmail,
+}
+
+/// Validates that the root API key has at least `MIN_ROOT_API_KEY_LEN` visible ASCII characters
+/// (preventing multi-byte UTF-8 characters from inflating byte length or breaking HTTP Bearer headers).
+pub fn validate_root_api_key(root_key: &str) -> Result<(), CompatAuthError> {
+    if root_key.chars().count() < MIN_ROOT_API_KEY_LEN
+        || !root_key.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err(CompatAuthError::RootKeyTooShort);
+    }
+    Ok(())
 }
 
 /// Validates a normalized email address (`[^\s/@]+@[^\s/@]+\.[^\s/@]+`), matching Hermes native profiles.
@@ -50,9 +61,7 @@ pub fn validate_requester_email(raw: &str) -> Result<String, CompatAuthError> {
 /// `HMAC-SHA256(root_api_key, "petunia-native-profile-v1\n" + normalized_email)` as lowercase hex.
 /// Possessing one employee's derived key cannot derive any other employee's key or the root key.
 pub fn derive_profile_api_key(root_key: &str, email: &str) -> Result<String, CompatAuthError> {
-    if root_key.len() < MIN_ROOT_API_KEY_LEN {
-        return Err(CompatAuthError::RootKeyTooShort);
-    }
+    validate_root_api_key(root_key)?;
     let normalized = validate_requester_email(email)?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, root_key.as_bytes());
     let message = format!("{PROFILE_KEY_DOMAIN_PREFIX}{normalized}");

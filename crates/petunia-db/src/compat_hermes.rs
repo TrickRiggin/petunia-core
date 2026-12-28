@@ -5,6 +5,7 @@ use petunia_types::{
     canonical_json_sha256, normalize_email, redact_sensitive_text, sanitize_safe_output,
     sandbox_profile_for_email, Authority, RequestStatus, RunStatus, SignalType, UserStatus,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -51,6 +52,13 @@ pub struct CompatRunUsage {
     pub total_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    /// Exact server-computed USD cost summed from `ai_usage` (preserving exact 5m/1h/30m/12h
+    /// cache-write TTL splits) ONLY when every `ai_usage` row on the run is priced and available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<Decimal>,
+    /// True iff at least one `ai_usage` row exists and zero rows have `usage_status = 'unavailable'`
+    /// or `cost_usd IS NULL`.
+    pub cost_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,9 +104,8 @@ fn map_hermes_status(
     has_pending_cancel: bool,
     resolved_outcome: Option<&str>,
 ) -> String {
-    if let Some(res) = resolved_outcome {
-        return res.to_string();
-    }
+    // Never let an earlier `resolved_outcome` mask an operator-reopened run (`queued`, `running`,
+    // `waiting_confirmation`) or its subsequent `completed` outcome!
     match run_status {
         "queued" => {
             if has_pending_cancel {
@@ -116,12 +123,12 @@ fn map_hermes_status(
                 "running".to_string()
             }
         }
-        "reconciliation_required" => "unknown".to_string(),
         "waiting_confirmation" => "waiting_for_approval".to_string(),
         "completed" => "completed".to_string(),
-        "failed" => "failed".to_string(),
         "cancelled" => "cancelled".to_string(),
-        _ => "failed".to_string(),
+        "reconciliation_required" => resolved_outcome.unwrap_or("unknown").to_string(),
+        "failed" => resolved_outcome.unwrap_or("failed").to_string(),
+        _ => resolved_outcome.unwrap_or("failed").to_string(),
     }
 }
 
@@ -157,26 +164,7 @@ impl PetuniaDb {
             .execute(&mut *tx)
             .await?;
 
-        let user_row = sqlx::query(
-            "SELECT status, authority, authority_rank
-             FROM users
-             WHERE email = $1 AND sandbox_profile = $2",
-        )
-        .bind(&email)
-        .bind(input.profile)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| DbError::Forbidden(format!("user {email} is not enrolled")))?;
-
-        let u_status: String = user_row.get("status");
-        if u_status != UserStatus::Active.as_str() {
-            return Err(DbError::Forbidden(format!("user {email} is disabled")));
-        }
-        let u_auth_rank: i16 = user_row.get("authority_rank");
-        let authority = Authority::from_rank(u_auth_rank)
-            .map_err(|e| DbError::InvalidData(e.to_string()))?;
-
-        // 1. Idempotency check FIRST!
+        // 1. Idempotency check FIRST (before taking global concurrency gate so replays never 429).
         let existing = sqlx::query(
             "SELECT c.compat_run_id, c.run_id, c.request_id, c.payload_sha256,
                     c.session_id, c.admission_id, c.execution_generation, c.resolved_outcome,
@@ -200,6 +188,18 @@ impl PetuniaDb {
         .await?;
 
         if let Some(row) = existing {
+            // Re-verify active user status under lock before honoring replay.
+            let u_status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM users WHERE email = $1 AND sandbox_profile = $2 FOR SHARE",
+            )
+            .bind(&email)
+            .bind(input.profile)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if u_status.as_deref() != Some(UserStatus::Active.as_str()) {
+                tx.commit().await?;
+                return Err(DbError::Forbidden(format!("user {email} is disabled")));
+            }
             let existing_sha: String = row.get("payload_sha256");
             if existing_sha != input.payload_sha256 {
                 tx.commit().await?;
@@ -228,17 +228,20 @@ impl PetuniaDb {
             }));
         }
 
-        // 2. Optional max concurrent compat runs gate (serialized via transaction advisory lock).
+        // 2. Acquire global concurrency gate BEFORE locking `users FOR SHARE` (fixed lock order
+        // `idempotency_key -> conc_gate -> users`), eliminating the admission-vs-disablement race!
         if let Some(max_conc) = input.max_concurrent_runs {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('compat_hermes_conc_gate', 0))")
                 .execute(&mut *tx)
                 .await?;
+            // Count ALL live runs belonging to active users (including operator-reopened runs,
+            // while excluding unclaimable runs of disabled users so disablement never poisons slots).
             let active_cnt: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*)
                  FROM compat_hermes_runs c
                  JOIN runs r ON r.run_id = c.run_id
-                 WHERE c.resolved_unknown_at IS NULL
-                   AND r.status IN ('queued', 'running', 'waiting_confirmation')",
+                 JOIN users u ON u.email = r.user_email AND u.status = 'active'
+                 WHERE r.status IN ('queued', 'running', 'waiting_confirmation')",
             )
             .fetch_one(&mut *tx)
             .await?;
@@ -247,6 +250,28 @@ impl PetuniaDb {
                 return Ok(CompatSubmitOutcome::RateLimited);
             }
         }
+
+        // Lock `users FOR SHARE` strictly AFTER `compat_hermes_conc_gate` so a concurrent
+        // disable cannot slip past admission and consume a global concurrency slot!
+        let user_row = sqlx::query(
+            "SELECT status, authority, authority_rank
+             FROM users
+             WHERE email = $1 AND sandbox_profile = $2
+             FOR SHARE",
+        )
+        .bind(&email)
+        .bind(input.profile)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::Forbidden(format!("user {email} is not enrolled")))?;
+
+        let u_status: String = user_row.get("status");
+        if u_status != UserStatus::Active.as_str() {
+            return Err(DbError::Forbidden(format!("user {email} is disabled")));
+        }
+        let u_auth_rank: i16 = user_row.get("authority_rank");
+        let authority = Authority::from_rank(u_auth_rank)
+            .map_err(|e| DbError::InvalidData(e.to_string()))?;
 
         // 3. Create or fetch scoped conversation for `(channel='compat_hermes', external_key=session_id, user_email)`.
         let conv_id_new = Uuid::now_v7();
@@ -409,21 +434,25 @@ impl PetuniaDb {
             resolved_outcome.as_deref(),
         );
 
+        // Aggregate ONLY non-unavailable `ai_usage` rows so `usage_status = 'unavailable'` never
+        // fabricates 0 counters (`SPEC.md` §§1, 5), and never double-count `reasoning_tokens` /
+        // `tool_use_prompt_tokens` (already normalized into `output_tokens` / `uncached_input_tokens`).
         let usage_row = sqlx::query(
-            "SELECT COUNT(*)::BIGINT AS cnt,
-                    COALESCE(SUM(COALESCE(uncached_input_tokens, 0)), 0)::BIGINT AS uncached_in,
-                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0)::BIGINT AS cache_read,
-                    COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0)::BIGINT AS cache_write,
-                    COALESCE(SUM(COALESCE(output_tokens, 0)), 0)::BIGINT AS out_toks,
+            "SELECT COUNT(*)::BIGINT AS total_rows,
+                    COUNT(*) FILTER (WHERE usage_status <> 'unavailable')::BIGINT AS available_rows,
+                    COUNT(*) FILTER (WHERE usage_status = 'unavailable' OR cost_usd IS NULL OR cost_completeness <> 'exact')::BIGINT AS incomplete_cost_rows,
+                    COALESCE(SUM(COALESCE(uncached_input_tokens, 0)) FILTER (WHERE usage_status <> 'unavailable'), 0)::BIGINT AS uncached_in,
+                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)) FILTER (WHERE usage_status <> 'unavailable'), 0)::BIGINT AS cache_read,
+                    COALESCE(SUM(COALESCE(cache_write_tokens, 0)) FILTER (WHERE usage_status <> 'unavailable'), 0)::BIGINT AS cache_write,
+                    COALESCE(SUM(COALESCE(output_tokens, 0)) FILTER (WHERE usage_status <> 'unavailable'), 0)::BIGINT AS out_toks,
                     COALESCE(SUM(COALESCE(
                         total_tokens,
                         COALESCE(uncached_input_tokens, 0)
                             + COALESCE(cache_read_tokens, 0)
                             + COALESCE(cache_write_tokens, 0)
                             + COALESCE(output_tokens, 0)
-                            + COALESCE(reasoning_tokens, 0)
-                            + COALESCE(tool_use_prompt_tokens, 0)
-                    )), 0)::BIGINT AS tot_toks
+                    )) FILTER (WHERE usage_status <> 'unavailable'), 0)::BIGINT AS tot_toks,
+                    SUM(cost_usd) FILTER (WHERE usage_status <> 'unavailable') AS sum_cost_usd
              FROM ai_usage
              WHERE run_id = $1 OR parent_run_id = $1",
         )
@@ -431,13 +460,18 @@ impl PetuniaDb {
         .fetch_one(&self.pool)
         .await?;
 
-        let cnt: i64 = usage_row.get("cnt");
-        let usage = if cnt > 0 {
+        let total_rows: i64 = usage_row.get("total_rows");
+        let available_rows: i64 = usage_row.get("available_rows");
+        let incomplete_cost_rows: i64 = usage_row.get("incomplete_cost_rows");
+        let usage = if available_rows > 0 {
             let uncached_in: i64 = usage_row.get("uncached_in");
             let cache_read: i64 = usage_row.get("cache_read");
             let cache_write: i64 = usage_row.get("cache_write");
             let out_toks: i64 = usage_row.get("out_toks");
             let tot_toks: i64 = usage_row.get("tot_toks");
+            let cost_complete = total_rows > 0 && incomplete_cost_rows == 0;
+            let sum_cost_usd: Option<Decimal> = usage_row.get("sum_cost_usd");
+            let cost_usd = if cost_complete { sum_cost_usd } else { None };
             // Hermes v1.1.1 convention: `usage.input_tokens` includes cache reads and writes.
             let prompt_total = uncached_in + cache_read + cache_write;
             let total = tot_toks.max(prompt_total + out_toks);
@@ -447,6 +481,8 @@ impl PetuniaDb {
                 total_tokens: total,
                 cache_read_tokens: cache_read,
                 cache_write_tokens: cache_write,
+                cost_usd,
+                cost_complete,
             })
         } else {
             None
@@ -515,11 +551,12 @@ impl PetuniaDb {
         let run_id: Uuid = row.get("run_id");
         let request_id: String = row.get("request_id");
         let user_email: String = row.get("user_email");
-        let resolved_outcome: Option<String> = row.get("resolved_outcome");
         let run_status: String = row.get("run_status");
 
-        // Evaluate lease expiry strictly AFTER acquiring `FOR UPDATE OF r`.
-        let lease_expired: bool = sqlx::query_scalar(
+        // Evaluate lease expiry strictly AFTER acquiring `FOR UPDATE OF r` (preserved for audit
+        // consistency; `/stop` records cancel unconditionally on `'running'` so expired runs cannot
+        // be resurrected and executed by `reap_expired_leases()`).
+        let _lease_expired: bool = sqlx::query_scalar(
             "SELECT (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp()))
              FROM runs WHERE run_id = $1",
         )
@@ -527,62 +564,70 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        if resolved_outcome.is_none() {
-            match run_status.as_str() {
-                "queued" | "waiting_confirmation" => {
-                    sqlx::query(
-                        "UPDATE runs
-                         SET status = 'cancelled',
-                             completed_at = clock_timestamp(),
-                             updated_at = clock_timestamp()
-                         WHERE run_id = $1",
-                    )
-                    .bind(run_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE requests
-                         SET status = 'cancelled', updated_at = clock_timestamp()
-                         WHERE request_id = $1 AND status IN ('queued', 'running')",
-                    )
-                    .bind(&request_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                "running" if !lease_expired => {
-                    let already_pending: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (
-                            SELECT 1 FROM run_signals
-                            WHERE run_id = $1
-                              AND signal_type = 'cancel'
-                              AND status = 'pending'
-                              AND sender_email = $2
-                        )",
-                    )
-                    .bind(run_id)
-                    .bind(&user_email)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    if !already_pending {
-                        sqlx::query(
-                            "INSERT INTO run_signals (run_id, expected_run_id, signal_type, sender_email, payload)
-                             VALUES ($1, $1, $2, $3, '{}'::jsonb)",
-                        )
-                        .bind(run_id)
-                        .bind(SignalType::Cancel.as_str())
-                        .bind(&user_email)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-
-                    sqlx::query("SELECT pg_notify($1, $2)")
-                        .bind(CHANNEL_SIGNALS)
-                        .bind(run_id.to_string())
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                _ => {}
+        // Always honor `/stop` on active/queued/waiting runs even if the run was previously resolved
+        // and later reopened via operator reconciliation!
+        match run_status.as_str() {
+            "queued" | "waiting_confirmation" => {
+                sqlx::query(
+                    "UPDATE runs
+                     SET status = 'cancelled',
+                         completed_at = clock_timestamp(),
+                         updated_at = clock_timestamp()
+                     WHERE run_id = $1",
+                )
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE requests
+                     SET status = 'cancelled', updated_at = clock_timestamp()
+                     WHERE request_id = $1 AND status IN ('queued', 'running', 'waiting_confirmation')",
+                )
+                .bind(&request_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE run_signals
+                     SET status = 'superseded_by_cancel', consumed_at = clock_timestamp()
+                     WHERE run_id = $1 AND status = 'pending' AND signal_type = 'steer'",
+                )
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
             }
+            "running" => {
+                let already_pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM run_signals
+                        WHERE run_id = $1
+                          AND signal_type = 'cancel'
+                          AND status = 'pending'
+                          AND sender_email = $2
+                    )",
+                )
+                .bind(run_id)
+                .bind(&user_email)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !already_pending {
+                    sqlx::query(
+                        "INSERT INTO run_signals (run_id, expected_run_id, signal_type, sender_email, payload)
+                         VALUES ($1, $1, $2, $3, '{}'::jsonb)",
+                    )
+                    .bind(run_id)
+                    .bind(SignalType::Cancel.as_str())
+                    .bind(&user_email)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                sqlx::query("SELECT pg_notify($1, $2)")
+                    .bind(CHANNEL_SIGNALS)
+                    .bind(run_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            _ => {}
         }
 
         tx.commit().await?;
@@ -628,16 +673,6 @@ impl PetuniaDb {
             return Err(DbError::Conflict("admission_mismatch".into()));
         }
 
-        if let Some(existing_outcome) = row.get::<Option<String>, _>("resolved_outcome") {
-            tx.commit().await?;
-            return Ok(CompatResolveReceipt {
-                compat_run_id: compat_run_id.to_string(),
-                admission_id: db_admission,
-                execution_generation: db_gen,
-                outcome: existing_outcome,
-            });
-        }
-
         let run_id: Uuid = row.get("run_id");
         let request_id: String = row.get("request_id");
         let run_status: String = row.get("run_status");
@@ -652,11 +687,13 @@ impl PetuniaDb {
         .await?;
 
         if lease_active || matches!(run_status.as_str(), "queued" | "waiting_confirmation") {
-            // Detached/live worker has not expired yet, or run is still queued/awaiting approval —
-            // never bypass an active or healthy non-unknown execution!
+            // Detached/live worker has not expired yet, or run is actively queued/awaiting approval
+            // (including runs reopened by operator reconciliation!) — never bypass!
             tx.commit().await?;
             return Err(DbError::Conflict("unknown_execution".into()));
         }
+
+        let existing_outcome: Option<String> = row.get("resolved_outcome");
 
         let outcome = match run_status.as_str() {
             "completed" => "completed",
@@ -675,53 +712,96 @@ impl PetuniaDb {
                 .execute(&mut *tx)
                 .await?;
 
-                if run_status == "running" {
-                    sqlx::query(
-                        "UPDATE runs
-                         SET status = 'failed',
-                             lease_owner = NULL,
-                             lease_expires_at = NULL,
-                             lease_epoch = lease_epoch + 1,
-                             error = COALESCE(error, '{\"code\":\"hermes_unknown_resolved\"}'::jsonb),
-                             completed_at = COALESCE(completed_at, clock_timestamp()),
-                             updated_at = clock_timestamp()
-                         WHERE run_id = $1",
-                    )
-                    .bind(run_id)
-                    .execute(&mut *tx)
-                    .await?;
+                let has_reconciliation_claim: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM effect_claims
+                        WHERE run_id = $1 AND status = 'reconciliation_required'
+                    )",
+                )
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await?;
 
-                    sqlx::query(
-                        "UPDATE requests
-                         SET status = 'failed', updated_at = clock_timestamp()
-                         WHERE request_id = $1 AND status IN ('queued', 'running')",
-                    )
-                    .bind(&request_id)
-                    .execute(&mut *tx)
-                    .await?;
+                if run_status == "running" {
+                    if has_reconciliation_claim {
+                        // Preserve `SPEC.md` §6.3 invariant: any run with an ambiguous/stranded
+                        // claim MUST settle to `reconciliation_required` so operator reconciliation
+                        // (`reconcile_claim_admin`) can resume or close it cleanly!
+                        sqlx::query(
+                            "UPDATE runs
+                             SET status = 'reconciliation_required',
+                                 lease_owner = NULL,
+                                 lease_expires_at = NULL,
+                                 lease_epoch = lease_epoch + 1,
+                                 completed_at = NULL,
+                                 updated_at = clock_timestamp()
+                             WHERE run_id = $1",
+                        )
+                        .bind(run_id)
+                        .execute(&mut *tx)
+                        .await?;
+
+                        sqlx::query(
+                            "UPDATE requests
+                             SET status = 'reconciliation_required', updated_at = clock_timestamp()
+                             WHERE request_id = $1 AND status IN ('queued', 'running')",
+                        )
+                        .bind(&request_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE runs
+                             SET status = 'failed',
+                                 lease_owner = NULL,
+                                 lease_expires_at = NULL,
+                                 lease_epoch = lease_epoch + 1,
+                                 error = COALESCE(error, '{\"code\":\"hermes_unknown_resolved\"}'::jsonb),
+                                 completed_at = COALESCE(completed_at, clock_timestamp()),
+                                 updated_at = clock_timestamp()
+                             WHERE run_id = $1",
+                        )
+                        .bind(run_id)
+                        .execute(&mut *tx)
+                        .await?;
+
+                        sqlx::query(
+                            "UPDATE requests
+                             SET status = 'failed', updated_at = clock_timestamp()
+                             WHERE request_id = $1 AND status IN ('queued', 'running')",
+                        )
+                        .bind(&request_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                 }
                 "interrupted"
             }
         };
 
-        sqlx::query(
-            "UPDATE compat_hermes_runs
-             SET resolved_unknown_at = clock_timestamp(),
-                 resolved_outcome = $2,
-                 updated_at = clock_timestamp()
-             WHERE compat_run_id = $1",
-        )
-        .bind(compat_run_id)
-        .bind(outcome)
-        .execute(&mut *tx)
-        .await?;
+        let final_outcome = if let Some(prev) = existing_outcome {
+            prev
+        } else {
+            sqlx::query(
+                "UPDATE compat_hermes_runs
+                 SET resolved_unknown_at = clock_timestamp(),
+                     resolved_outcome = $2,
+                     updated_at = clock_timestamp()
+                 WHERE compat_run_id = $1",
+            )
+            .bind(compat_run_id)
+            .bind(outcome)
+            .execute(&mut *tx)
+            .await?;
+            outcome.to_string()
+        };
 
         tx.commit().await?;
         Ok(CompatResolveReceipt {
             compat_run_id: compat_run_id.to_string(),
             admission_id: db_admission,
             execution_generation: db_gen,
-            outcome: outcome.to_string(),
+            outcome: final_outcome,
         })
     }
 
@@ -752,14 +832,17 @@ impl PetuniaDb {
                     COALESCE(SUM(COALESCE(u.cache_write_tokens, 0)), 0)::BIGINT AS cache_write,
                     COALESCE(SUM(COALESCE(u.output_tokens, 0)), 0)::BIGINT AS out_toks
              FROM ai_usage u
-             WHERE u.run_id IN (
-                 SELECT run_id FROM compat_hermes_runs
-                 WHERE profile = $1 AND session_id = $2
-             )
-             OR u.parent_run_id IN (
-                 SELECT run_id FROM compat_hermes_runs
-                 WHERE profile = $1 AND session_id = $2
-             )",
+             WHERE u.usage_status <> 'unavailable'
+               AND (
+                   u.run_id IN (
+                       SELECT run_id FROM compat_hermes_runs
+                       WHERE profile = $1 AND session_id = $2
+                   )
+                   OR u.parent_run_id IN (
+                       SELECT run_id FROM compat_hermes_runs
+                       WHERE profile = $1 AND session_id = $2
+                   )
+               )",
         )
         .bind(profile)
         .bind(session_id)
@@ -837,18 +920,54 @@ impl PetuniaDb {
 
         let messages = rows
             .into_iter()
-            .map(|r| {
+            .filter_map(|r| {
                 let role: String = r.get("role");
                 let content: Value = r.get("content");
                 let turn_index: i32 = r.get("turn_index");
-                json!({
+                let visible = project_visible_message_content(&content)?;
+                Some(json!({
                     "role": role,
-                    "content": sanitize_safe_output(&content),
+                    "content": visible,
                     "turn_index": turn_index,
-                })
+                }))
             })
             .collect();
 
         Ok(Some(messages))
+    }
+}
+
+/// Projects ONLY visible user/assistant text blocks for `/api/sessions/<id>/messages`, strictly
+/// excluding opaque reasoning blobs (`opaque_reasoning`, `thinking`, `redacted_thinking`,
+/// `encrypted_content`, `thought_signature`, `signature`) and redacting sensitive text.
+fn project_visible_message_content(content: &Value) -> Option<Value> {
+    match content {
+        Value::String(s) => Some(Value::String(redact_sensitive_text(s))),
+        Value::Array(blocks) => {
+            let visible: Vec<Value> = blocks
+                .iter()
+                .filter_map(|b| {
+                    let obj = b.as_object()?;
+                    if obj.get("type").and_then(Value::as_str) != Some("text") {
+                        return None;
+                    }
+                    let text = obj.get("text").and_then(Value::as_str)?;
+                    Some(json!({
+                        "type": "text",
+                        "text": redact_sensitive_text(text),
+                    }))
+                })
+                .collect();
+            if visible.is_empty() {
+                None
+            } else {
+                Some(Value::Array(visible))
+            }
+        }
+        Value::Object(obj) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| Value::String(redact_sensitive_text(text))),
+        _ => None,
     }
 }

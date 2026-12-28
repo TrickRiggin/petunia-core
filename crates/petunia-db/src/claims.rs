@@ -772,9 +772,9 @@ impl PetuniaDb {
             ClaimAttemptOutcome::PartialBatch => ("partial_batch", "reconciliation_required", true),
         };
 
-        // Load durable DB-owned guard attribution & reservation units from the locked claim row.
+        // Load durable DB-owned guard attribution, ownership mode & reservation units from the locked claim row.
         let claim_guard_row = sqlx::query(
-            "SELECT guard_key, reserved_units
+            "SELECT guard_key, reserved_units, ownership_mode
              FROM effect_claims
              WHERE effect_claim_id = $1 AND run_id = $2
              FOR UPDATE",
@@ -793,6 +793,10 @@ impl PetuniaDb {
             .map(|r| r.get::<i32, _>("reserved_units"))
             .filter(|&u| u > 0)
             .unwrap_or(input.reserved_units);
+        let db_ownership_mode: String = claim_guard_row
+            .as_ref()
+            .map(|r| r.get::<String, _>("ownership_mode"))
+            .unwrap_or_else(|| "engine".to_string());
 
         sqlx::query(
             "UPDATE effect_claim_attempts
@@ -896,11 +900,18 @@ impl PetuniaDb {
                     }
                     ClaimAttemptOutcome::RespondedSuccess => {
                         reserved = (reserved - db_reserved_units).max(0);
-                        let actual = input
+                        let raw_actual = input
                             .actual_mutation_units
                             .unwrap_or(db_reserved_units)
                             .max(0);
-                        consumed += actual;
+                        // In `engine` mode a completed mutation must consume at least its reserved
+                        // lane units (never zeroed by a malformed or zero upstream count).
+                        let actual = if db_ownership_mode == "engine" {
+                            raw_actual.max(db_reserved_units.max(1))
+                        } else {
+                            raw_actual
+                        };
+                        consumed = consumed.saturating_add(actual);
                     }
                     ClaimAttemptOutcome::RespondedError { http_status } => {
                         reserved = (reserved - db_reserved_units).max(0);

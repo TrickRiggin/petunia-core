@@ -5,8 +5,8 @@ pub mod replay;
 
 pub use auth::{
     derive_profile_api_key, extract_bearer_token, validate_idempotency_key, validate_profile_slug,
-    validate_requester_email, validate_run_id, validate_session_id, verify_constant_time,
-    CompatAuthError, MIN_ROOT_API_KEY_LEN,
+    validate_requester_email, validate_root_api_key, validate_run_id, validate_session_id,
+    verify_constant_time, CompatAuthError, MIN_ROOT_API_KEY_LEN,
 };
 pub use replay::{
     ReplayAttemptRecord, ReplayCase, ReplayCaseReport, ReplayConfig, ReplayError, ReplayReport,
@@ -23,13 +23,14 @@ use petunia_db::{
 };
 use petunia_sandbox::{ProfileKeyProvider, SandboxBackend};
 use petunia_types::{
-    canonical_json_sha256, redact_sensitive_text, sanitize_safe_output, sha256_hex, Authority,
-    PetuniaConfig, UserStatus,
+    canonical_json_sha256, redact_sensitive_text, sanitize_safe_output, sandbox_profile_for_email,
+    sha256_hex, Authority, PetuniaConfig, UserStatus,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
 /// Allowed JSON fields on `POST /p/<profile>/v1/runs`.
@@ -44,6 +45,7 @@ pub struct CompatHermesState {
     pub key_provider: Option<Arc<dyn ProfileKeyProvider>>,
     root_api_key: String,
     pub max_concurrent_runs: Option<usize>,
+    enroll_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl fmt::Debug for CompatHermesState {
@@ -65,9 +67,7 @@ impl CompatHermesState {
         key_provider: Option<Arc<dyn ProfileKeyProvider>>,
         root_api_key: String,
     ) -> Result<Self, CompatAuthError> {
-        if root_api_key.len() < MIN_ROOT_API_KEY_LEN {
-            return Err(CompatAuthError::RootKeyTooShort);
-        }
+        validate_root_api_key(&root_api_key)?;
         let max_concurrent_runs = config.compat.hermes_runs.max_concurrent_runs;
         Ok(Self {
             db,
@@ -76,7 +76,15 @@ impl CompatHermesState {
             key_provider,
             root_api_key,
             max_concurrent_runs,
+            enroll_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn enroll_lock_for_profile(&self, profile: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.enroll_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(profile.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn verify_root_auth(&self, headers: &HeaderMap) -> bool {
@@ -377,7 +385,90 @@ async fn ensure_profile_enroll(
         }
     };
 
-    let user = match state.db.enroll_compat_user(&email, authority).await {
+    let profile = sandbox_profile_for_email(&email);
+    let profile_lock = state.enroll_lock_for_profile(&profile);
+    let _enroll_guard = profile_lock.lock().await;
+
+    // 1. Pre-check disabled status read-only so disabled accounts fail immediately without
+    // touching the sandbox!
+    match state.db.get_user(&email).await {
+        Ok(Some(existing)) if existing.status == UserStatus::Disabled => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "user_disabled",
+                "user is disabled and cannot be enrolled",
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(error = %redact_sensitive_text(&e.to_string()), "compat pre-enroll user lookup failed");
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "enrollment_failed",
+                "failed to verify user enrollment state",
+            );
+        }
+    }
+
+    // 2. Provision the deterministic isolated chroot profile on the SSH sandbox STRICTLY BEFORE
+    // committing user creation or authority mutations in Postgres! If provisioning fails (503),
+    // zero rows are inserted or modified in `users`.
+    let mut pending_ssh_key: Option<(Vec<u8>, String)> = None;
+    if let Some(ref sandbox) = state.sandbox {
+        let Some(ref kp) = state.key_provider else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sandbox_key_provider_missing",
+                "sandbox enabled without profile key provider",
+            );
+        };
+        let prepared = match kp.prepare_enrollment_key(&profile).await {
+            Ok(p) => p,
+            Err(petunia_sandbox::SandboxError::AuthFailed(msg)) if msg == "user_disabled" => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "user_disabled",
+                    "user is disabled and cannot be enrolled",
+                );
+            }
+            Err(e) => {
+                warn!(
+                    profile = %profile,
+                    error = %redact_sensitive_text(&e.to_string()),
+                    "failed to prepare profile SSH key during compat enrollment"
+                );
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sandbox_key_error",
+                    "failed to prepare profile SSH identity",
+                );
+            }
+        };
+        if let Err(e) = sandbox
+            .provision(&profile, &prepared.public_key_openssh)
+            .await
+        {
+            warn!(
+                profile = %profile,
+                error = %redact_sensitive_text(&e.to_string()),
+                "sandbox provision failed during compat enrollment; zero DB changes committed"
+            );
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sandbox_provision_failed",
+                "sandbox profile provisioning failed",
+            );
+        }
+        pending_ssh_key = prepared.pending_encrypted_key;
+    }
+
+    // 3. Commit enrollment (new user OR authority change + prefix invalidation + SSH keypair)
+    // atomically under `FOR UPDATE` ONLY AFTER sandbox provisioning succeeded!
+    let user = match state
+        .db
+        .enroll_compat_user_with_ssh_key(&email, authority, pending_ssh_key.as_ref())
+        .await
+    {
         Ok(u) => u,
         Err(DbError::Conflict(code)) if code == "user_disabled" => {
             return json_error(
@@ -395,58 +486,6 @@ async fn ensure_profile_enroll(
             );
         }
     };
-
-    // Provision deterministic isolated chroot profile on the SSH sandbox when configured (fail-closed!).
-    if let Some(ref sandbox) = state.sandbox {
-        let Some(ref kp) = state.key_provider else {
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sandbox_key_provider_missing",
-                "sandbox enabled without profile key provider",
-            );
-        };
-        let private_key = match kp.private_key_for_profile(&user.sandbox_profile).await {
-            Ok(k) => k,
-            Err(e) => {
-                warn!(
-                    profile = %user.sandbox_profile,
-                    error = %redact_sensitive_text(&e.to_string()),
-                    "failed to obtain profile SSH key during compat enrollment"
-                );
-                return json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sandbox_key_error",
-                    "failed to provision profile SSH identity",
-                );
-            }
-        };
-        let pub_openssh = match private_key.public_key().to_openssh() {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(error = %e, "failed to format profile public key");
-                return json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sandbox_key_error",
-                    "failed to serialize profile public key",
-                );
-            }
-        };
-        if let Err(e) = sandbox
-            .provision(&user.sandbox_profile, &pub_openssh)
-            .await
-        {
-            warn!(
-                profile = %user.sandbox_profile,
-                error = %redact_sensitive_text(&e.to_string()),
-                "sandbox provision failed during compat enrollment"
-            );
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sandbox_provision_failed",
-                "sandbox profile provisioning failed",
-            );
-        }
-    }
 
     info!(
         profile = %user.sandbox_profile,
@@ -837,29 +876,37 @@ async fn get_profile_session_usage(
     Path((profile, session_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = state.authenticate_profile(&profile, &headers).await {
-        return resp;
-    }
+    let user = match state.authenticate_profile(&profile, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let session_id = match validate_session_id(&session_id) {
         Ok(s) => s,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_session_id", msg),
     };
     match state.db.get_compat_session_counters(&profile, session_id).await {
-        Ok(Some(c)) => (
-            StatusCode::OK,
-            Json(json!({
-                "session": {
-                    "session_id": c.session_id,
-                    "input_tokens": c.input_tokens,
-                    "cache_read_tokens": c.cache_read_tokens,
-                    "cache_write_tokens": c.cache_write_tokens,
-                    "output_tokens": c.output_tokens,
-                    "model": c.model,
-                    "parent_session_id": Value::Null,
-                }
-            })),
-        )
-            .into_response(),
+        Ok(Some(c)) => {
+            let model = if c.model.trim().is_empty() {
+                state.default_model_for_authority(user.authority)
+            } else {
+                c.model.as_str()
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session": {
+                        "session_id": c.session_id,
+                        "input_tokens": c.input_tokens,
+                        "cache_read_tokens": c.cache_read_tokens,
+                        "cache_write_tokens": c.cache_write_tokens,
+                        "output_tokens": c.output_tokens,
+                        "model": model,
+                        "parent_session_id": Value::Null,
+                    }
+                })),
+            )
+                .into_response()
+        }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "session_not_found", "session not found"),
         Err(e) => {
             warn!(error = %redact_sensitive_text(&e.to_string()), "compat session usage failed");

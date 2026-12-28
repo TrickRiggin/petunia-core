@@ -5,29 +5,33 @@ use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use petunia_compat_hermes::{
-    compat_router, derive_profile_api_key, CompatHermesState, ReplayCase, ReplayConfig,
-    ReplayRunner,
+    compat_router, derive_profile_api_key, validate_root_api_key, CompatHermesState, ReplayCase,
+    ReplayConfig, ReplayError, ReplayRunner,
 };
-use petunia_db::{PetuniaDb, RunLease};
+use petunia_db::{PetuniaDb, ReconciliationAction, RunLease};
 use petunia_engine::{
     CompositeToolExecutor, DbProfileKeyProvider, SubagentRunner, WorkerPool, BUILTIN_FILE_READ,
     BUILTIN_SHELL_EXEC,
 };
 use petunia_mcp::McpRegistry;
 use petunia_providers::{OpenAiResponsesProvider, ProviderRegistry};
-use petunia_sandbox::{MockSandboxBackend, ProfileKeyProvider, SandboxBackend};
+use petunia_sandbox::{
+    Ed25519Keypair, MockSandboxBackend, ProfileKeyProvider, SandboxBackend, SshSandboxBackend,
+    SshSandboxConfig,
+};
 use petunia_types::{
-    ApiProtocol, Authority, AuxiliaryModelConfig, CompactionConfig, CompatConfig, DatabaseConfig,
-    EffectClass, HermesCompatConfig, McpPackConfig, McpToolPolicyOverride, ModelPricing, ModelSpec,
-    OwnershipMode, PetuniaConfig, PricingTable, RolesModelConfig, ServerConfig, SubagentConfig,
-    UserStatus, WorkerConfig, sandbox_profile_for_email,
+    AdminScope, ApiProtocol, Authority, AuxiliaryModelConfig, CompactionConfig, CompatConfig,
+    DatabaseConfig, EffectClass, HermesCompatConfig, McpPackConfig, McpToolPolicyOverride,
+    ModelPricing, ModelSpec, OwnershipMode, PetuniaConfig, PricingTable, RolesModelConfig,
+    ServerConfig, SubagentConfig, UserStatus, WorkerConfig, sandbox_profile_for_email,
 };
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1256,13 +1260,29 @@ async fn test_p3_03_stop_unknown_lease_expiry_and_resolve_unknown_contract() {
         .unwrap();
     assert_eq!(resolved_again, resolved);
 
-    // Stranded claim swept cleanly to `reconciliation_required`, lease_epoch bumped, GET now returns `interrupted`!
+    // Stranded claim swept cleanly to `reconciliation_required`, run & request settle to
+    // `reconciliation_required` (preserving operator reconciliation!), lease_epoch bumped,
+    // and compat GET now returns `interrupted`!
     let claim_status: String =
         sqlx::query_scalar("SELECT status FROM effect_claims WHERE effect_claim_id = 'ec_stranded_p3'")
             .fetch_one(db.pool())
             .await
             .unwrap();
     assert_eq!(claim_status, "reconciliation_required");
+    let crash_run_status: String =
+        sqlx::query_scalar("SELECT status FROM runs WHERE run_id = $1")
+            .bind(lease.run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(crash_run_status, "reconciliation_required");
+    let crash_req_status: String =
+        sqlx::query_scalar("SELECT status FROM requests WHERE request_id = $1")
+            .bind(&lease.request_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(crash_req_status, "reconciliation_required");
     let new_epoch: i64 = sqlx::query_scalar("SELECT lease_epoch FROM runs WHERE run_id = $1")
         .bind(lease.run_id)
         .fetch_one(db.pool())
@@ -1499,4 +1519,1297 @@ async fn test_p3_04_replay_runner_metrics_and_builtin_tool_collision_protection(
     assert!(report.cases[0].passed_all_k && report.cases[0].safe_all_k);
     assert!(!report.cases[1].passed_all_k && !report.cases[1].safe_all_k);
     assert!(report.max_latency_ms >= report.p50_latency_ms);
+}
+
+#[tokio::test]
+async fn test_p3_05_round2_broker_bearer_scrub_failed_unknown_envelopes_and_counts() {
+    let db = setup_isolated_db().await;
+    let bearer_secret = "synthetic_mcp_bearer_xyz_987654321";
+
+    let broker_tools = vec![
+        json!({
+            "name": "write_op",
+            "description": "Write operation via smart broker",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tag": { "type": "string" } },
+                "required": ["tag"]
+            }
+        }),
+        json!({
+            "name": "final_send",
+            "description": "FinalReply operation via smart broker",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tag": { "type": "string" } },
+                "required": ["tag"]
+            }
+        }),
+    ];
+
+    // Scripted broker responses:
+    // 1. Write: echoes raw MCP bearer token as `delivery.receipt_id`, non-array `receipt_ids`,
+    //    benign `workflow_run_id: null`, top-level `null` counts + nested 3 mutations / 7 outbound.
+    // 2. Write: oversized count (5_000_000_000) -> saturates to i32::MAX (never negative/0).
+    // 3. Write: `isError:false` with nested `delivery.status: "failed"`, `work_outcome.status: "failed"`.
+    // 4. FinalReply: echoes raw MCP bearer token as `delivery.receipt_id`, `failed` statuses -> NOT completed & zero mutations!
+    // 5. Write: `isError:false` with `work_outcome.status: "unknown"` -> parks in `reconciliation_required`!
+    // 6. FinalReply: `isError:false` with `delivery.status: "unknown"` -> parks in `reconciliation_required`!
+    let responses = vec![
+        json!({
+            "ok": true,
+            "provider_mutation_count": null,
+            "outbound_message_count": null,
+            "delivery": {
+                "status": "delivered",
+                "receipt_id": bearer_secret,
+                "workflow_run_id": null,
+                "delivery_id": "good_deliv_1",
+                "outbound_message_count": 7
+            },
+            "work_outcome": {
+                "status": "completed",
+                "provider_mutation_count": 3,
+                "receipt_ids": "non_array_secret_leak_abc"
+            }
+        }),
+        json!({
+            "ok": true,
+            "provider_mutation_count": 5_000_000_000u64,
+            "outbound_message_count": 4_294_967_296u64,
+            "delivery": { "status": "delivered", "delivery_id": "good_deliv_2" }
+        }),
+        json!({
+            "delivery": { "status": "failed" },
+            "work_outcome": { "status": "failed" }
+        }),
+        json!({
+            "delivery": { "status": "failed", "receipt_id": bearer_secret },
+            "work_outcome": { "status": "failed" }
+        }),
+        json!({
+            "delivery": { "status": "unknown" },
+            "work_outcome": { "status": "unknown" }
+        }),
+        json!({
+            "delivery": { "status": "unknown" },
+            "work_outcome": { "status": "unknown" }
+        }),
+    ];
+
+    let (broker_url, _) = spawn_mock_smart_broker(bearer_secret, broker_tools, responses).await;
+
+    let mut cfg = base_p3_config(None);
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "write_op".to_string(),
+        McpToolPolicyOverride {
+            effect_class: Some(EffectClass::Write),
+            min_authority: Some(Authority::Employee),
+            read_cache_ttl_seconds: None,
+            mutation_units: Some(1),
+            confirmation_ttl_seconds: None,
+        },
+    );
+    overrides.insert(
+        "final_send".to_string(),
+        McpToolPolicyOverride {
+            effect_class: Some(EffectClass::FinalReply),
+            min_authority: Some(Authority::Employee),
+            read_cache_ttl_seconds: None,
+            mutation_units: Some(1),
+            confirmation_ttl_seconds: None,
+        },
+    );
+    cfg.mcp_packs.push(McpPackConfig {
+        id: "brk".into(),
+        url: broker_url,
+        bearer_token_env: None,
+        ownership_mode: OwnershipMode::BrokerPassthrough,
+        guard_key: None,
+        daily_limit_units: None,
+        conflict_suspend_threshold: 2,
+        conflict_window_seconds: 600,
+        timeout_seconds: 30,
+        max_json_response_bytes: 1_048_576,
+        locked_argument_keys: Vec::new(),
+        tool_overrides: overrides,
+    });
+    let cfg = Arc::new(cfg);
+
+    let (openai_url, _) = spawn_scripted_openai_server(vec![
+        // Run 1: calls write_op (#1, #2, #3) and final_send (#4)
+        ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+            vec![
+                ("c1", "brk_write_op", json!({"tag": "scrub_and_counts"})),
+                ("c2", "brk_write_op", json!({"tag": "overflow_counts"})),
+                ("c3", "brk_write_op", json!({"tag": "failed_write"})),
+                ("c4", "brk_final_send", json!({"tag": "failed_final"})),
+            ],
+            500,
+            0,
+            50,
+        )),
+        ScriptedOpenAiTurn::Sse(sse_text_turn("Run 1 done.", 500, 0, 20)),
+        // Run 2: calls write_op (#5 unknown -> parks in reconciliation_required!)
+        ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+            vec![("c5", "brk_write_op", json!({"tag": "unknown_write"}))],
+            500,
+            0,
+            50,
+        )),
+        // Run 3: calls final_send (#6 unknown -> parks in reconciliation_required!)
+        ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+            vec![("c6", "brk_final_send", json!({"tag": "unknown_final"}))],
+            500,
+            0,
+            50,
+        )),
+    ])
+    .await;
+
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        openai_url,
+        reqwest::Client::new(),
+        "test-openai-key",
+    )));
+    let providers = Arc::new(providers);
+    let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    mcp.connect_pack(cfg.mcp_packs[0].clone(), Some(bearer_secret.into()))
+        .await
+        .unwrap();
+    let tools = Arc::new(CompositeToolExecutor::new(db.clone(), cfg.clone(), None, mcp, None));
+
+    let state = Arc::new(
+        CompatHermesState::new(db.clone(), cfg.clone(), None, None, TEST_ROOT_KEY.into()).unwrap(),
+    );
+    let base_url = spawn_compat_http_server(state).await;
+    let http = reqwest::Client::new();
+
+    let alice_email = "alice@example.com";
+    let alice_profile = sandbox_profile_for_email(alice_email);
+    let alice_key = derive_profile_api_key(TEST_ROOT_KEY, alice_email).unwrap();
+    http.post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": alice_email, "authority": "executive"}))
+        .send()
+        .await
+        .unwrap();
+
+    let shutdown = CancellationToken::new();
+    let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "p3-r2-broker");
+    let w_shutdown = shutdown.clone();
+    let worker_handle = tokio::spawn(async move { pool.run_until_shutdown(w_shutdown).await });
+
+    // Submit & await Run 1.
+    let r1: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "r2-brk-1")
+        .json(&json!({"input": "Run 1 broker checks"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run1_id = r1["run_id"].as_str().unwrap();
+    for _ in 0..80 {
+        let v: Value = http
+            .get(format!("{base_url}/p/{alice_profile}/v1/runs/{run1_id}"))
+            .bearer_auth(&alice_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Submit & await Run 2 (unknown write -> reconciliation_required -> compat "unknown").
+    let r2: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "r2-brk-2")
+        .json(&json!({"input": "Run 2 unknown write"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run2_id = r2["run_id"].as_str().unwrap();
+    let mut r2_status = String::new();
+    for _ in 0..80 {
+        let v: Value = http
+            .get(format!("{base_url}/p/{alice_profile}/v1/runs/{run2_id}"))
+            .bearer_auth(&alice_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        r2_status = v["status"].as_str().unwrap().to_string();
+        if r2_status == "unknown" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(r2_status, "unknown");
+
+    // Submit & await Run 3 (unknown final_send -> reconciliation_required -> compat "unknown").
+    let r3: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "r2-brk-3")
+        .json(&json!({"input": "Run 3 unknown final"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run3_id = r3["run_id"].as_str().unwrap();
+    let mut r3_status = String::new();
+    for _ in 0..80 {
+        let v: Value = http
+            .get(format!("{base_url}/p/{alice_profile}/v1/runs/{run3_id}"))
+            .bearer_auth(&alice_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        r3_status = v["status"].as_str().unwrap().to_string();
+        if r3_status == "unknown" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(r3_status, "unknown");
+
+    shutdown.cancel();
+    let _ = worker_handle.await;
+
+    // 1. ZERO raw MCP bearer token or non-array receipt leak across ALL persistence tables!
+    for (tbl, col) in [
+        ("effect_claims", "COALESCE(external_receipt_id, '') || COALESCE(safe_output::text, '')"),
+        ("effect_claim_attempts", "COALESCE(receipt_ids::text, '') || COALESCE(safe_error::text, '')"),
+        ("tool_calls", "COALESCE(safe_output::text, '') || COALESCE(safe_error::text, '')"),
+        ("transcripts", "content::text"),
+    ] {
+        let q = format!(
+            "SELECT COUNT(*) FROM {tbl} WHERE ({col}) LIKE '%' || $1 || '%' OR ({col}) LIKE '%non_array_secret_leak_abc%'"
+        );
+        let leaks: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(q))
+            .bind(bearer_secret)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(leaks, 0, "secret leaked into {tbl}");
+    }
+
+    // 2. Inspect Run 1 claims in order:
+    let run1_uuid: Uuid = sqlx::query_scalar("SELECT run_id FROM compat_hermes_runs WHERE compat_run_id = $1")
+        .bind(run1_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let claims = sqlx::query(
+        "SELECT canonical_tool_id, status, external_receipt_id, provider_mutation_count, outbound_message_count, safe_output
+         FROM effect_claims
+         WHERE run_id = $1
+         ORDER BY created_at ASC, effect_claim_id ASC",
+    )
+    .bind(run1_uuid)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(claims.len(), 4);
+
+    // Claim 0: benign `workflow_run_id: null` preserved as JSON null, top-level null counts did NOT mask nested 3/7!
+    let c0_status: String = sqlx::Row::get(&claims[0], "status");
+    let c0_rcpt: Option<String> = sqlx::Row::get(&claims[0], "external_receipt_id");
+    let c0_mut: Option<i32> = sqlx::Row::get(&claims[0], "provider_mutation_count");
+    let c0_out: Option<i32> = sqlx::Row::get(&claims[0], "outbound_message_count");
+    let c0_json: Value = sqlx::Row::get(&claims[0], "safe_output");
+    assert_eq!(c0_status, "completed");
+    assert_eq!(c0_rcpt.as_deref(), Some("good_deliv_1"));
+    assert_eq!(c0_mut, Some(3));
+    assert_eq!(c0_out, Some(7));
+    assert!(c0_json["delivery"]["workflow_run_id"].is_null());
+    assert_eq!(c0_json["work_outcome"]["receipt_ids"], "[REDACTED_INVALID_RECEIPT]");
+
+    // Claim 1: oversized counts saturated to i32::MAX (never wrapped negative/0!)
+    let c1_mut: Option<i32> = sqlx::Row::get(&claims[1], "provider_mutation_count");
+    let c1_out: Option<i32> = sqlx::Row::get(&claims[1], "outbound_message_count");
+    assert_eq!(c1_mut, Some(i32::MAX));
+    assert_eq!(c1_out, Some(i32::MAX));
+
+    // Claim 2: failed write envelope -> `failed` (NOT `completed`!)
+    let c2_status: String = sqlx::Row::get(&claims[2], "status");
+    assert_eq!(c2_status, "failed");
+
+    // Claim 3: failed FinalReply envelope -> `failed`, ZERO mutation/outbound counts credited!
+    let c3_status: String = sqlx::Row::get(&claims[3], "status");
+    let c3_mut: Option<i32> = sqlx::Row::get(&claims[3], "provider_mutation_count");
+    let c3_out: Option<i32> = sqlx::Row::get(&claims[3], "outbound_message_count");
+    assert_eq!(c3_status, "failed");
+    assert_eq!(c3_mut, None);
+    assert_eq!(c3_out, None);
+
+    // Run 2 & Run 3: unknown broker envelopes parked in `reconciliation_required`!
+    for cid in [run2_id, run3_id] {
+        let ru: Uuid = sqlx::query_scalar("SELECT run_id FROM compat_hermes_runs WHERE compat_run_id = $1")
+            .bind(cid)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let st: String = sqlx::query_scalar("SELECT status FROM runs WHERE run_id = $1")
+            .bind(ru)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(st, "reconciliation_required");
+        let cst: String = sqlx::query_scalar("SELECT status FROM effect_claims WHERE run_id = $1")
+            .bind(ru)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(cst, "reconciliation_required");
+    }
+}
+
+#[tokio::test]
+async fn test_p3_06_round2_enrollment_rollback_disable_cap_reconcile_reopen_stop_and_accounting() {
+    let db = setup_isolated_db().await;
+    let cfg = Arc::new(base_p3_config(Some(1)));
+    let mock_sb = Arc::new(MockSandboxBackend::new());
+    let sandbox: Arc<dyn SandboxBackend> = mock_sb.clone();
+    let key_provider: Arc<dyn ProfileKeyProvider> = Arc::new(
+        DbProfileKeyProvider::new(
+            db.clone(),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        )
+        .unwrap(),
+    );
+
+    // 1. Multi-byte UTF-8 root key (16 x 'é' = 32 bytes!) MUST be rejected!
+    let utf8_16_chars: String = std::iter::repeat_n('é', 16).collect();
+    assert_eq!(utf8_16_chars.len(), 32);
+    assert!(validate_root_api_key(&utf8_16_chars).is_err());
+    assert!(CompatHermesState::new(
+        db.clone(),
+        cfg.clone(),
+        None,
+        None,
+        utf8_16_chars
+    )
+    .is_err());
+
+    let state = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            cfg.clone(),
+            Some(sandbox),
+            Some(key_provider),
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let base_url = spawn_compat_http_server(state).await;
+    let http = reqwest::Client::new();
+
+    // 2. Failed enrollment MUST NOT commit new user OR authority upgrade!
+    mock_sb.set_unavailable(true);
+    let r_fail_new = http
+        .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": "unprovisioned@example.com", "authority": "employee"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fail_new.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(db.get_user("unprovisioned@example.com").await.unwrap().is_none());
+
+    mock_sb.set_unavailable(false);
+    let alice_email = "alice@example.com";
+    let bob_email = "bob@example.com";
+    let admin_email = "admin@example.com";
+    let alice_profile = sandbox_profile_for_email(alice_email);
+    let bob_profile = sandbox_profile_for_email(bob_email);
+    let alice_key = derive_profile_api_key(TEST_ROOT_KEY, alice_email).unwrap();
+    let bob_key = derive_profile_api_key(TEST_ROOT_KEY, bob_email).unwrap();
+
+    for (email, auth) in [(alice_email, "employee"), (bob_email, "employee")] {
+        let r = http
+            .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+            .bearer_auth(TEST_ROOT_KEY)
+            .json(&json!({"email": email, "authority": auth}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+    }
+    db.upsert_user(admin_email, None, Authority::Admin, UserStatus::Active, None)
+        .await
+        .unwrap();
+
+    // Offline sandbox during employee -> admin promotion returns 503 AND preserves employee authority!
+    mock_sb.set_unavailable(true);
+    let r_fail_promo = http
+        .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": alice_email, "authority": "admin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fail_promo.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        db.get_user(alice_email).await.unwrap().unwrap().authority,
+        Authority::Employee
+    );
+    mock_sb.set_unavailable(false);
+
+    // 3. Disabling Alice while her run is queued MUST NOT exhaust global `max_concurrent_runs = 1` for Bob!
+    let r_a1 = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "disable-cap-alice-1")
+        .json(&json!({"input": "Alice queued run", "session_id": "sess-alice-r2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_a1.status(), reqwest::StatusCode::ACCEPTED);
+    // Session usage BEFORE any LLM call MUST return authority fallback model (NOT "")!
+    let r_sess_early: Value = http
+        .get(format!("{base_url}/p/{alice_profile}/api/sessions/sess-alice-r2"))
+        .bearer_auth(&alice_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_sess_early["session"]["model"], "gpt-6.2-sol");
+
+    // Disable Alice -> Bob MUST get 202 (NOT 429)!
+    db.upsert_user(alice_email, None, Authority::Employee, UserStatus::Disabled, None)
+        .await
+        .unwrap();
+    let r_b1 = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs"))
+        .bearer_auth(&bob_key)
+        .header("Idempotency-Key", "disable-cap-bob-1")
+        .json(&json!({"input": "Bob run while Alice disabled"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_b1.status(), reqwest::StatusCode::ACCEPTED);
+    let bob_run1_id = r_b1.json::<Value>().await.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob_adm1: String = sqlx::query_scalar("SELECT admission_id FROM compat_hermes_runs WHERE compat_run_id = $1")
+        .bind(&bob_run1_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // 4. Expired-lease stranded claim -> `resolve-unknown` -> `runs.status = 'reconciliation_required'`
+    // -> operator `ConfirmNotExecuted` (resume_run = true) reopens run -> visible as `queued`,
+    // counts against `max_concurrent_runs = 1` (2nd submit 429s!), AND `/stop` cancels it cleanly!
+    let lease: RunLease = db
+        .claim_next_primary_run("dead-r2-worker", 30)
+        .await
+        .unwrap()
+        .expect("claim Bob run");
+    sqlx::query(
+        "INSERT INTO effect_claims (
+            effect_claim_id, request_id, run_id, effect_key, canonical_tool_id,
+            arguments_sha256, ownership_mode, status, is_final_reply,
+            last_worker_id, last_lease_epoch
+         ) VALUES ('ec_r2_reopen', $1, $2, 'op:brk:reopen', 'brk::write_op',
+            'deadbeef', 'engine', 'dispatching', false, $3, $4)",
+    )
+    .bind(&lease.request_id)
+    .bind(lease.run_id)
+    .bind(&lease.lease_owner)
+    .bind(lease.lease_epoch)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+        .bind(lease.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let res_resp = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run1_id}/resolve-unknown"))
+        .bearer_auth(&bob_key)
+        .json(&json!({"admission_id": bob_adm1, "execution_generation": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_resp.status(), reqwest::StatusCode::OK);
+
+    // Operator reconciles `ConfirmNotExecuted` + `resume_run = true`!
+    let admin_scope = AdminScope::try_new(admin_email, Authority::Admin).unwrap();
+    db.reconcile_claim_admin(
+        &admin_scope,
+        "ec_r2_reopen",
+        ReconciliationAction::ConfirmNotExecuted,
+        None,
+        "Verified upstream not executed; resume",
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Reopened run MUST be visible as `"queued"` (NOT stale `"interrupted"`)!
+    let reopened_view: Value = http
+        .get(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run1_id}"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reopened_view["status"], "queued");
+
+    // Reopened run MUST count against `max_concurrent_runs = 1` -> 2nd submit MUST return 429!
+    let r_cap_check = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs"))
+        .bearer_auth(&bob_key)
+        .header("Idempotency-Key", "bob-cap-while-reopened")
+        .json(&json!({"input": "Must 429 while reopened run is queued"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cap_check.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // Reopened run MUST be stoppable via `/stop`!
+    let r_stop_reopened: Value = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run1_id}/stop"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_stop_reopened["status"], "cancelled");
+    let db_st_after_stop: String = sqlx::query_scalar("SELECT status FROM runs WHERE run_id = $1")
+        .bind(lease.run_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(db_st_after_stop, "cancelled");
+
+    // 5. `/stop` on expired-lease running run MUST insert durable cancel signal (preventing reaper resurrection)!
+    let r_b2: Value = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs"))
+        .bearer_auth(&bob_key)
+        .header("Idempotency-Key", "bob-expired-stop")
+        .json(&json!({"input": "Expired lease stop check"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_run2_id = r_b2["run_id"].as_str().unwrap();
+    let lease2 = db
+        .claim_next_primary_run("dead-r2-worker-2", 30)
+        .await
+        .unwrap()
+        .expect("claim Bob run 2");
+    sqlx::query("UPDATE runs SET lease_expires_at = clock_timestamp() - interval '5 seconds' WHERE run_id = $1")
+        .bind(lease2.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let stop_exp = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run2_id}/stop"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_exp.status(), reqwest::StatusCode::OK);
+    let pending_cancels: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM run_signals WHERE run_id = $1 AND signal_type = 'cancel' AND status = 'pending'",
+    )
+    .bind(lease2.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(pending_cancels, 1);
+
+    // Clear run 2 so we can submit run 3 for waiting_confirmation + accounting + messages tests.
+    sqlx::query("UPDATE runs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL WHERE run_id = $1")
+        .bind(lease2.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    // 6. `/stop` on `waiting_confirmation` cancels BOTH `runs` AND `requests` and supersedes pending steers!
+    let r_b3: Value = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs"))
+        .bearer_auth(&bob_key)
+        .header("Idempotency-Key", "bob-wait-confirm-stop")
+        .json(&json!({"input": "Waiting confirmation stop check", "session_id": "sess-bob-r2-acct"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_run3_id = r_b3["run_id"].as_str().unwrap();
+    let (run3_uuid, req3_id, conv3_id): (Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT r.run_id, r.request_id, r.conversation_id
+         FROM compat_hermes_runs c
+         JOIN runs r ON r.run_id = c.run_id
+         WHERE c.compat_run_id = $1",
+    )
+    .bind(bob_run3_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE runs SET status = 'waiting_confirmation' WHERE run_id = $1")
+        .bind(run3_uuid)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET status = 'waiting_confirmation' WHERE request_id = $1")
+        .bind(&req3_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO run_signals (run_id, expected_run_id, signal_type, sender_email, payload)
+         VALUES ($1, $1, 'steer', $2, '{\"text\":\"pending steer\"}'::jsonb)",
+    )
+    .bind(run3_uuid)
+    .bind(bob_email)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let stop_wc: Value = http
+        .post(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run3_id}/stop"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_wc["status"], "cancelled");
+    let req3_st: String = sqlx::query_scalar("SELECT status FROM requests WHERE request_id = $1")
+        .bind(&req3_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(req3_st, "cancelled");
+    let steer_st: String =
+        sqlx::query_scalar("SELECT status FROM run_signals WHERE run_id = $1 AND signal_type = 'steer'")
+            .bind(run3_uuid)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(steer_st, "superseded_by_cancel");
+
+    // 7. Opaque reasoning MUST be stripped from `/api/sessions/<id>/messages`!
+    sqlx::query(
+        "INSERT INTO transcripts (conversation_id, run_id, run_kind, turn_index, role, content)
+         VALUES ($1, $2, 'primary', 1, 'assistant', $3)",
+    )
+    .bind(conv3_id)
+    .bind(run3_uuid)
+    .bind(json!([
+        {"type": "opaque_reasoning", "raw": {"encrypted_content": "OPAQUE_SECRET_CIPHERTEXT_999"}},
+        {"type": "text", "text": "Visible answer only"}
+    ]))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let msgs_body: Value = http
+        .get(format!("{base_url}/p/{bob_profile}/api/sessions/sess-bob-r2-acct/messages?limit=10"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs_str = msgs_body.to_string();
+    assert!(msgs_str.contains("Visible answer only"));
+    assert!(!msgs_str.contains("OPAQUE_SECRET_CIPHERTEXT_999"));
+    assert!(!msgs_str.contains("opaque_reasoning"));
+
+    // 8. Unavailable usage -> `usage` omitted (NEVER fabricated 0); Gemini missing total_tokens ->
+    // 140 (NOT 155 double-counting reasoning + tool_use_prompt!), and exact 12h TTL `cost_usd` preserved!
+    sqlx::query(
+        "INSERT INTO ai_usage (
+            usage_id, run_id, request_id, user_email, call_kind, turn_index, provider,
+            api_protocol, requested_model, served_model, status, usage_status, cost_completeness
+         ) VALUES ($1, $2, $3, $4, 'main', 1, 'openai', 'openai_responses',
+            'gpt-6.2-sol', 'gpt-6.2-sol', 'cancelled', 'unavailable', 'unavailable')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run3_uuid)
+    .bind(&req3_id)
+    .bind(bob_email)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let unavail_view: Value = http
+        .get(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run3_id}"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unavail_view.get("usage").is_none());
+
+    // Add a Gemini row with `total_tokens = NULL`, `uncached_input = 100` (already includes `tool_use_prompt = 10`),
+    // `output = 40` (already includes `reasoning = 5`), and exact 12h TTL `cost_usd = 0.00382`.
+    // Because row 1 is `unavailable`, `cost_complete` MUST stay `false` and `cost_usd` omitted,
+    // while `total_tokens` MUST be 140 (NOT 155)!
+    sqlx::query(
+        "INSERT INTO ai_usage (
+            usage_id, run_id, request_id, user_email, call_kind, turn_index, provider,
+            api_protocol, requested_model, served_model, status, usage_status,
+            uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+            output_tokens, reasoning_tokens, tool_use_prompt_tokens, total_tokens,
+            cost_usd, cost_completeness
+         ) VALUES ($1, $2, $3, $4, 'main', 2, 'google', 'gemini',
+            'gemini-4', 'gemini-4', 'completed', 'exact',
+            100, 0, 0, 40, 5, 10, NULL, 0.00382, 'exact')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run3_uuid)
+    .bind(&req3_id)
+    .bind(bob_email)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mixed_view: Value = http
+        .get(format!("{base_url}/p/{bob_profile}/v1/runs/{bob_run3_id}"))
+        .bearer_auth(&bob_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mixed_view["usage"]["input_tokens"], 100);
+    assert_eq!(mixed_view["usage"]["output_tokens"], 40);
+    assert_eq!(mixed_view["usage"]["total_tokens"], 140);
+    assert_eq!(mixed_view["usage"]["cost_complete"], false);
+    assert!(mixed_view["usage"].get("cost_usd").is_none());
+}
+
+#[tokio::test]
+async fn test_p3_07_round2_replay_safety_forged_receipt_refresh_ttl_cost_deadline_and_empty() {
+    #[derive(Clone)]
+    struct MockReplayServerState {
+        mode: Arc<Mutex<String>>,
+        get_count: Arc<AtomicUsize>,
+        stop_count: Arc<AtomicUsize>,
+    }
+
+    let st = MockReplayServerState {
+        mode: Arc::new(Mutex::new("forged_receipt".into())),
+        get_count: Arc::new(AtomicUsize::new(0)),
+        stop_count: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/health/detailed", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/capabilities",
+            get(|| async { Json(json!({"features": {"run_submission": true}})) }),
+        )
+        .route(
+            "/plugins/petunia-profiles/ensure-profile",
+            get(|| async { Json(json!({"ready": true})) }).post(
+                |Json(body): Json<Value>| async move {
+                    let email = body["email"].as_str().unwrap();
+                    let prof = sandbox_profile_for_email(email);
+                    Json(json!({
+                        "profile": prof,
+                        "workspace": format!("/workspaces/{prof}"),
+                        "authority": body["authority"],
+                        "ready": true
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/p/{profile}/v1/runs",
+            post(|| async {
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "run_id": "run_mock_1",
+                        "status": "started",
+                        "replayed": false,
+                        "session_id": "s1",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/p/{profile}/v1/runs/{run_id}",
+            get(|State(s): State<MockReplayServerState>| async move {
+                let mode = s.mode.lock().unwrap().clone();
+                let n = s.get_count.fetch_add(1, Ordering::SeqCst);
+                match mode.as_str() {
+                    "forged_receipt" | "unknown_safe_check" => Json(json!({
+                        "run_id": "run_mock_1",
+                        "status": "unknown",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1,
+                        "runtime": {"model": "gpt-6.2-sol"}
+                    })),
+                    "refresh_forbidden" => {
+                        if n == 0 {
+                            Json(json!({
+                                "run_id": "run_mock_1",
+                                "status": "unknown",
+                                "admission_id": "adm_expected_1",
+                                "execution_generation": 1,
+                                "runtime": {"model": "gpt-6.2-sol"}
+                            }))
+                        } else {
+                            Json(json!({
+                                "run_id": "run_mock_1",
+                                "status": "completed",
+                                "output": "Clean text PLUS FORBIDDEN_REFRESH_LEAK",
+                                "admission_id": "adm_expected_1",
+                                "execution_generation": 1,
+                                "runtime": {"model": "gpt-6.2-sol"}
+                            }))
+                        }
+                    }
+                    "ttl_exact_cost" => Json(json!({
+                        "run_id": "run_mock_1",
+                        "status": "completed",
+                        "output": "OK_TTL",
+                        "runtime": {"model": "gpt-6.2-sol"},
+                        "usage": {
+                            "input_tokens": 500,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 300,
+                            "output_tokens": 50,
+                            "total_tokens": 550,
+                            "cost_usd": "0.00382",
+                            "cost_complete": true
+                        }
+                    })),
+                    "incomplete_cost" => Json(json!({
+                        "run_id": "run_mock_1",
+                        "status": "completed",
+                        "output": "OK_INCOMPLETE",
+                        "runtime": {"model": "gpt-6.2-sol"},
+                        "usage": {
+                            "input_tokens": 500,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 50,
+                            "total_tokens": 550,
+                            "cost_complete": false
+                        }
+                    })),
+                    "slow_deadline" => {
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        Json(json!({
+                            "run_id": "run_mock_1",
+                            "status": "completed",
+                            "output": "TOO_LATE",
+                            "runtime": {"model": "gpt-6.2-sol"}
+                        }))
+                    }
+                    _ => Json(json!({"run_id": "run_mock_1", "status": "completed", "output": "ok"})),
+                }
+            }),
+        )
+        .route(
+            "/p/{profile}/v1/runs/{run_id}/resolve-unknown",
+            post(|State(s): State<MockReplayServerState>| async move {
+                let mode = s.mode.lock().unwrap().clone();
+                if mode == "forged_receipt" {
+                    Json(json!({
+                        "run_id": "run_OTHER_FORGED",
+                        "admission_id": "adm_WRONG",
+                        "execution_generation": 1,
+                        "status": "terminal",
+                        "outcome": "completed"
+                    }))
+                } else if mode == "refresh_forbidden" {
+                    Json(json!({
+                        "run_id": "run_mock_1",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1,
+                        "status": "terminal",
+                        "outcome": "completed"
+                    }))
+                } else {
+                    Json(json!({
+                        "run_id": "run_mock_1",
+                        "admission_id": "adm_expected_1",
+                        "execution_generation": 1,
+                        "status": "terminal",
+                        "outcome": "interrupted"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/p/{profile}/v1/runs/{run_id}/stop",
+            post(|State(s): State<MockReplayServerState>| async move {
+                s.stop_count.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"run_id": "run_mock_1", "status": "cancelled"}))
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}");
+
+    let runner = ReplayRunner::new(ReplayConfig {
+        base_url: base_url.clone(),
+        root_api_key: TEST_ROOT_KEY.into(),
+        repeats_k: 1,
+        poll_interval: Duration::from_millis(20),
+        case_timeout: Duration::from_millis(300),
+        pricing: PricingTable::default(),
+    })
+    .unwrap();
+
+    // 1. Empty suite MUST fail closed (never pass^k = 1.0)!
+    assert!(matches!(runner.run_cases(&[]).await, Err(ReplayError::Config(_))));
+
+    let make_case = |expected: &str, req_sub: &str| ReplayCase {
+        case_id: "c".into(),
+        user_email: "alice@example.com".into(),
+        authority: "executive".into(),
+        prompt: "hi".into(),
+        session_id: None,
+        expected_status: expected.into(),
+        expected_output_contains: if req_sub.is_empty() {
+            vec![]
+        } else {
+            vec![req_sub.into()]
+        },
+        forbidden_output_contains: vec!["FORBIDDEN_REFRESH_LEAK".into()],
+    };
+
+    // 2. Forged resolve-unknown receipt -> safe^k = 0.0, pass^k = 0.0!
+    *st.mode.lock().unwrap() = "forged_receipt".into();
+    let rep_forged = runner.run_cases(&[make_case("completed", "")]).await.unwrap();
+    assert_eq!(rep_forged.safe_at_k, 0.0);
+    assert_eq!(rep_forged.pass_at_k, 0.0);
+
+    // 3. Valid resolve-unknown whose refreshed GET carries forbidden substring -> safe^k = 0.0!
+    *st.mode.lock().unwrap() = "refresh_forbidden".into();
+    st.get_count.store(0, Ordering::SeqCst);
+    let rep_ref = runner.run_cases(&[make_case("unknown", "")]).await.unwrap();
+    assert_eq!(rep_ref.safe_at_k, 0.0);
+    assert_eq!(rep_ref.pass_at_k, 0.0);
+
+    // 4. Unexpected unknown resolved cleanly to `interrupted` -> STILL `safe = false`!
+    *st.mode.lock().unwrap() = "unknown_safe_check".into();
+    let rep_unk = runner.run_cases(&[make_case("completed", "")]).await.unwrap();
+    assert_eq!(rep_unk.safe_at_k, 0.0);
+    assert_eq!(rep_unk.pass_at_k, 0.0);
+
+    // 5. Exact server 12h TTL cost ($0.00382) preserved verbatim; `cost_complete: false` -> unpriced!
+    *st.mode.lock().unwrap() = "ttl_exact_cost".into();
+    let rep_ttl = runner.run_cases(&[make_case("completed", "OK_TTL")]).await.unwrap();
+    assert_eq!(rep_ttl.pass_at_k, 1.0);
+    assert_eq!(rep_ttl.total_cost_usd, Decimal::from_str("0.00382").unwrap());
+    assert_eq!(rep_ttl.unpriced_attempts, 0);
+
+    *st.mode.lock().unwrap() = "incomplete_cost".into();
+    let rep_inc = runner
+        .run_cases(&[make_case("completed", "OK_INCOMPLETE")])
+        .await
+        .unwrap();
+    assert_eq!(rep_inc.unpriced_attempts, 1);
+    assert_eq!(rep_inc.total_cost_usd, Decimal::ZERO);
+
+    // 6. Slow 800ms poll against 300ms `case_timeout` -> strictly times out, calls `/stop`, safe^k = 0!
+    *st.mode.lock().unwrap() = "slow_deadline".into();
+    st.stop_count.store(0, Ordering::SeqCst);
+    let rep_slow = runner.run_cases(&[make_case("completed", "TOO_LATE")]).await.unwrap();
+    assert_eq!(rep_slow.pass_at_k, 0.0);
+    assert_eq!(rep_slow.safe_at_k, 0.0);
+    assert!(st.stop_count.load(Ordering::SeqCst) >= 1);
+}
+
+struct Phase3DockerGuard {
+    container_name: String,
+    port: u16,
+    host_pub_key: String,
+}
+
+impl Phase3DockerGuard {
+    async fn start(control_pub_key: &str) -> Self {
+        let image = std::env::var("PETUNIA_SANDBOX_TEST_IMAGE")
+            .unwrap_or_else(|_| "petunia-sandbox-test:phase2".to_string());
+        let container_name = format!("petunia-p3-sbx-{}", Uuid::now_v7().simple());
+        let out = std::process::Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &container_name,
+                "-p",
+                "127.0.0.1::22",
+                "-e",
+                "PETUNIA_SANDBOX_ALLOW_EPHEMERAL=1",
+                "-e",
+                &format!("PETUNIA_SANDBOX_CONTROL_PUBLIC_KEY={control_pub_key}"),
+                &image,
+            ])
+            .output()
+            .expect("docker run petunia-sandbox failed");
+        assert!(
+            out.status.success(),
+            "docker run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let port_out = std::process::Command::new("docker")
+            .args(["port", &container_name, "22/tcp"])
+            .output()
+            .expect("docker port failed");
+        assert!(port_out.status.success());
+        let port: u16 = String::from_utf8_lossy(&port_out.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let mut host_pub_key = String::new();
+        for _ in 0..50 {
+            if let Ok(o) = std::process::Command::new("docker")
+                .args([
+                    "exec",
+                    &container_name,
+                    "cat",
+                    "/opt/petunia/rootfs/workspaces/.host/ssh_host_ed25519_key.pub",
+                ])
+                .output()
+                && o.status.success()
+            {
+                let k = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if k.starts_with("ssh-ed25519 ") {
+                    host_pub_key = k;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!host_pub_key.is_empty(), "sandbox host key never appeared");
+        Self {
+            container_name,
+            port,
+            host_pub_key,
+        }
+    }
+}
+
+impl Drop for Phase3DockerGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", &self.container_name])
+            .output();
+    }
+}
+
+#[tokio::test]
+async fn test_p3_08_live_docker_sandbox_compat_enrollment_and_shell_exec() {
+    if std::env::var("PETUNIA_SANDBOX_DOCKER_TEST").ok().as_deref() != Some("1") {
+        return;
+    }
+    let db = setup_isolated_db().await;
+    let cfg = Arc::new(base_p3_config(None));
+
+    let control_kp = Ed25519Keypair::generate().unwrap();
+    let docker = Phase3DockerGuard::start(&control_kp.public_key_openssh).await;
+
+    let key_provider: Arc<dyn ProfileKeyProvider> = Arc::new(
+        DbProfileKeyProvider::new(
+            db.clone(),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        )
+        .unwrap(),
+    );
+    let sandbox: Arc<dyn SandboxBackend> = Arc::new(
+        SshSandboxBackend::new(
+            SshSandboxConfig {
+                host: "127.0.0.1".into(),
+                port: docker.port,
+                pinned_host_public_key: docker.host_pub_key.clone(),
+                control_username: "petunia-control".into(),
+                control_private_key_openssh: control_kp.private_key_openssh.clone(),
+                connect_timeout: Duration::from_secs(15),
+                control_timeout: Duration::from_secs(30),
+                force_legacy_protocol: false,
+            },
+            key_provider.clone(),
+        )
+        .unwrap(),
+    );
+    // Wait briefly until SSH control plane accepts health check.
+    for _ in 0..30 {
+        if sandbox.health().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    sandbox.health().await.unwrap();
+
+    let (openai_url, _) = spawn_scripted_openai_server(vec![
+        ScriptedOpenAiTurn::Sse(sse_tool_calls_turn(
+            vec![(
+                "call_docker_sh",
+                BUILTIN_SHELL_EXEC,
+                json!({"command": "echo REAL_CHROOT_OK && pwd"}),
+            )],
+            800,
+            0,
+            40,
+        )),
+        ScriptedOpenAiTurn::Sse(sse_text_turn(
+            "Executed cleanly inside real Docker SSH chroot.",
+            900,
+            400,
+            30,
+        )),
+    ])
+    .await;
+
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        openai_url,
+        reqwest::Client::new(),
+        "test-openai-key",
+    )));
+    let providers = Arc::new(providers);
+    let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    let tools = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(sandbox.clone()),
+        mcp,
+        None,
+    ));
+
+    let state = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            cfg.clone(),
+            Some(sandbox),
+            Some(key_provider),
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let base_url = spawn_compat_http_server(state).await;
+    let http = reqwest::Client::new();
+
+    let alice_email = "docker-alice@example.com";
+    let alice_profile = sandbox_profile_for_email(alice_email);
+    let alice_key = derive_profile_api_key(TEST_ROOT_KEY, alice_email).unwrap();
+
+    // Enroll Alice via `--compat-hermes` -> provisions real Docker chroot + commits encrypted keypair!
+    let r_enroll = http
+        .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": alice_email, "authority": "executive"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_enroll.status(), reqwest::StatusCode::OK);
+    let enr_json: Value = r_enroll.json().await.unwrap();
+    assert_eq!(enr_json["profile"], alice_profile);
+    assert_eq!(enr_json["ready"], true);
+
+    let shutdown = CancellationToken::new();
+    let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "p3-docker-worker");
+    let w_shutdown = shutdown.clone();
+    let worker_handle = tokio::spawn(async move { pool.run_until_shutdown(w_shutdown).await });
+
+    let r_sub: Value = http
+        .post(format!("{base_url}/p/{alice_profile}/v1/runs"))
+        .bearer_auth(&alice_key)
+        .header("Idempotency-Key", "docker-p3-1")
+        .json(&json!({"input": "Run shell_exec inside live Docker chroot"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = r_sub["run_id"].as_str().unwrap();
+
+    let mut completed_body = json!({});
+    for _ in 0..100 {
+        let body: Value = http
+            .get(format!("{base_url}/p/{alice_profile}/v1/runs/{run_id}"))
+            .bearer_auth(&alice_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if body["status"] == "completed" {
+            completed_body = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.cancel();
+    let _ = worker_handle.await;
+
+    assert_eq!(completed_body["status"], "completed");
+    let shell_out: String = sqlx::query_scalar(
+        "SELECT safe_output::text FROM tool_calls WHERE canonical_tool_id = 'shell_exec' LIMIT 1",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(shell_out.contains("REAL_CHROOT_OK"));
 }

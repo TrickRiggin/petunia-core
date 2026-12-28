@@ -7,8 +7,8 @@ pub mod ssh;
 pub use crypto::{decrypt_profile_private_key, encrypt_profile_private_key, random_hex_bytes};
 pub use mock::MockSandboxBackend;
 pub use ssh::{
-    parse_ed25519_private_key, Ed25519Keypair, ProfileKeyProvider, SshPrivateKey,
-    SshSandboxBackend, SshSandboxConfig, StaticProfileKeyProvider,
+    parse_ed25519_private_key, Ed25519Keypair, PreparedEnrollmentKey, ProfileKeyProvider,
+    SshPrivateKey, SshSandboxBackend, SshSandboxConfig, StaticProfileKeyProvider,
 };
 
 use async_trait::async_trait;

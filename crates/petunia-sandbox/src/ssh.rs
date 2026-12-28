@@ -103,9 +103,35 @@ pub fn parse_ed25519_private_key(pem: &str) -> Result<Arc<SshPrivateKey>, Sandbo
     Ok(Arc::new(key))
 }
 
+/// Prepared profile Ed25519 key material for sandbox provisioning *before* committing user
+/// enrollment or authority mutations in Postgres.
+pub struct PreparedEnrollmentKey {
+    pub public_key_openssh: String,
+    /// When `Some`, newly generated `(aes_gcm_encrypted_private_key, public_key_openssh)` ready
+    /// to persist atomically only after `SandboxBackend::provision` succeeds.
+    pub pending_encrypted_key: Option<(Vec<u8>, String)>,
+}
+
 #[async_trait]
 pub trait ProfileKeyProvider: Send + Sync {
     async fn private_key_for_profile(&self, profile: &str) -> Result<Arc<PrivateKey>, SandboxError>;
+
+    /// Prepares a profile's public key for `SandboxBackend::provision` WITHOUT mutating database
+    /// state so a failed provision never leaves an unprovisioned user or authority escalation.
+    async fn prepare_enrollment_key(
+        &self,
+        profile: &str,
+    ) -> Result<PreparedEnrollmentKey, SandboxError> {
+        let key = self.private_key_for_profile(profile).await?;
+        let public_key_openssh = key
+            .public_key()
+            .to_openssh()
+            .map_err(|e| SandboxError::InvalidInput(format!("failed to encode public key: {e}")))?;
+        Ok(PreparedEnrollmentKey {
+            public_key_openssh,
+            pending_encrypted_key: None,
+        })
+    }
 }
 
 /// Simple in-memory key registry for tests or static single-tenant setups.

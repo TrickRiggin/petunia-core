@@ -139,6 +139,9 @@ struct ConnectedPack {
     http_client: PetuniaHttpMcpClient,
     service: RunningService<RoleClient, ()>,
     catalog_pin_hash: String,
+    /// Normalized raw bearer credential (never logged or included in Debug output)
+    /// exposed solely to the engine's secret redaction pipeline (`SPEC.md` §10.3).
+    raw_bearer_token: Option<String>,
 }
 
 /// Multi-MCP client registry (`SPEC.md` §7.2):
@@ -200,6 +203,7 @@ impl McpRegistry {
         let auth_token = raw_bearer_token
             .as_deref()
             .and_then(Self::normalize_raw_bearer_token);
+        let stored_bearer_token = auth_token.clone();
 
         let http_client = PetuniaHttpMcpClient::new(self.base_reqwest.clone());
         let mut transport_cfg =
@@ -282,6 +286,7 @@ impl McpRegistry {
                     http_client,
                     service,
                     catalog_pin_hash: pin_hash.clone(),
+                    raw_bearer_token: stored_bearer_token,
                 }),
             );
             map.retain(|_, t| t.pack_id != pack_id);
@@ -292,6 +297,17 @@ impl McpRegistry {
 
         info!(pack = %pack_id, tool_count = count, pin_hash = %pin_hash, "connected MCP pack");
         Ok((count, pin_hash))
+    }
+
+    /// Returns all non-empty configured MCP pack bearer tokens so the engine's redaction
+    /// pipeline scrubs raw credential echoes from claims, tool calls, receipts, and transcripts.
+    pub async fn secret_values(&self) -> Vec<String> {
+        let packs = self.packs.read().await;
+        packs
+            .values()
+            .filter_map(|p| p.raw_bearer_token.clone())
+            .filter(|t| !t.is_empty())
+            .collect()
     }
 
     /// Checks catalog pin drift across all currently connected packs (used by periodic server sweep).
