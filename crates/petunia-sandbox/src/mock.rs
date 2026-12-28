@@ -19,6 +19,7 @@ type ExecHandler =
 struct MockState {
     profiles: HashMap<String, String>,
     files: HashMap<(String, String), Vec<u8>>,
+    commands: Vec<(String, String)>,
     unavailable: bool,
 }
 
@@ -44,6 +45,10 @@ impl MockSandboxBackend {
 
     pub fn set_unavailable(&self, unavailable: bool) {
         self.state.lock().unwrap().unavailable = unavailable;
+    }
+
+    pub fn recorded_commands(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().commands.clone()
     }
 
     pub fn list_files(&self, profile: &str, prefix: Option<&str>) -> Vec<String> {
@@ -99,10 +104,11 @@ impl SandboxBackend for MockSandboxBackend {
             return Err(SandboxError::Cancelled);
         }
         {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
             if st.unavailable {
                 return Err(SandboxError::Unavailable("mock sandbox offline".into()));
             }
+            st.commands.push((profile.to_string(), req.command.clone()));
         }
         if let Some(handler) = &self.exec_handler {
             return handler(profile, &req);

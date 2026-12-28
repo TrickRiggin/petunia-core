@@ -3,21 +3,20 @@
 use axum::{routing::get, Json, Router};
 use clap::{Parser, Subcommand, ValueEnum};
 use petunia_db::PetuniaDb;
-use petunia_engine::{CompositeToolExecutor, SubagentRunner, WorkerPool};
+use petunia_engine::{CompositeToolExecutor, DbProfileKeyProvider, SubagentRunner, WorkerPool};
 use petunia_mcp::McpRegistry;
 use petunia_providers::{
     AnthropicMessagesProvider, GoogleGeminiProvider, OpenAiResponsesProvider, ProviderRegistry,
 };
-use petunia_sandbox::{
-    SandboxBackend, SshSandboxBackend, SshSandboxConfig, StaticProfileKeyProvider,
-};
+use petunia_sandbox::{PrunePolicy, SandboxBackend, SshSandboxBackend, SshSandboxConfig};
 use petunia_types::{PetuniaConfig, ServerRole};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
 #[command(name = "petunia-core", about = "Company-agnostic Rust AI agent harness")]
@@ -151,7 +150,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mcp.connect_pack(pack.clone(), token).await?;
                 }
 
-                // Wire isolated SSH chroot sandbox when enabled (fail-closed; zero host fallback).
+                // Wire isolated SSH chroot sandbox when enabled (fail-closed; zero host fallback),
+                // backed by durable Postgres-encrypted per-user Ed25519 SSH keys and automatic
+                // lazy profile provisioning!
                 let sandbox: Option<Arc<dyn SandboxBackend>> = if cfg.sandbox.is_ssh_enabled() {
                     let host_key = if !cfg.sandbox.pinned_host_public_key.trim().is_empty() {
                         cfg.sandbox.pinned_host_public_key.clone()
@@ -170,6 +171,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 cfg.sandbox.control_private_key_env
                             )
                         })?;
+                    let key_enc_secret =
+                        std::env::var(&cfg.sandbox.key_encryption_secret_env).map_err(|_| {
+                            format!(
+                                "sandbox enabled but {} is not set (required to AES-256-GCM encrypt per-user SSH keys)",
+                                cfg.sandbox.key_encryption_secret_env
+                            )
+                        })?;
+                    let key_provider =
+                        Arc::new(DbProfileKeyProvider::new(db.clone(), key_enc_secret)?);
                     let backend = Arc::new(SshSandboxBackend::new(
                         SshSandboxConfig {
                             host: cfg.sandbox.host.clone(),
@@ -177,15 +187,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             pinned_host_public_key: host_key,
                             control_username: cfg.sandbox.control_username.clone(),
                             control_private_key_openssh: control_key,
-                            connect_timeout: std::time::Duration::from_secs(
+                            connect_timeout: Duration::from_secs(
                                 cfg.sandbox.connect_timeout_seconds,
                             ),
-                            control_timeout: std::time::Duration::from_secs(
+                            control_timeout: Duration::from_secs(
                                 cfg.sandbox.control_timeout_seconds,
                             ),
                             force_legacy_protocol: false,
                         },
-                        Arc::new(StaticProfileKeyProvider::new()),
+                        key_provider,
                     )?);
                     let health = backend.health().await?;
                     info!(
@@ -198,6 +208,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     None
                 };
+
+                // Periodic supervised sandbox TTL prune loop (when SSH sandbox is enabled).
+                if let Some(sb) = sandbox.clone() {
+                    let prune_db = db.clone();
+                    let prune_interval =
+                        Duration::from_secs(cfg.sandbox.prune_interval_seconds.max(60));
+                    let prune_shutdown = shutdown.clone();
+                    tasks.spawn(async move {
+                        let mut ticker = tokio::time::interval(prune_interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        ticker.tick().await; // skip immediate tick at t=0
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = prune_shutdown.cancelled() => return Ok("sandbox_prune"),
+                                _ = ticker.tick() => {
+                                    match prune_db.list_active_sandbox_profiles().await {
+                                        Ok(profiles) => {
+                                            for profile in profiles {
+                                                if prune_shutdown.is_cancelled() {
+                                                    return Ok("sandbox_prune");
+                                                }
+                                                if let Err(e) = sb.prune(&profile, PrunePolicy::default()).await {
+                                                    warn!(profile = %profile, error = %e, "periodic sandbox prune failed");
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "failed to list active sandbox profiles for prune");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Periodic supervised MCP tool catalog drift monitor (when packs are configured).
+                if !cfg.mcp_packs.is_empty() {
+                    let drift_mcp = mcp.clone();
+                    let drift_db = db.clone();
+                    let drift_interval = Duration::from_secs(
+                        cfg.server.catalog_drift_check_interval_seconds.max(60),
+                    );
+                    let drift_shutdown = shutdown.clone();
+                    tasks.spawn(async move {
+                        let mut ticker = tokio::time::interval(drift_interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        ticker.tick().await;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = drift_shutdown.cancelled() => return Ok("mcp_drift_monitor"),
+                                _ = ticker.tick() => {
+                                    for (pack_id, res) in drift_mcp.check_all_catalog_drift().await {
+                                        match res {
+                                            Ok(true) => {
+                                                warn!(pack = %pack_id, "periodic MCP catalog drift detected");
+                                                let _ = drift_db
+                                                    .append_admin_event(
+                                                        None,
+                                                        None,
+                                                        "mcp.catalog_drift",
+                                                        &json!({"pack_id": pack_id}),
+                                                    )
+                                                    .await;
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                warn!(pack = %pack_id, error = %e, "periodic MCP catalog drift check failed");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
 
                 let subagents = Arc::new(SubagentRunner::new(
                     db.clone(),

@@ -1,15 +1,129 @@
 #!/usr/local/bin/python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Start private OpenSSH, restoring durable workspace identities after restart."""
+"""Start private OpenSSH, restoring durable workspace identities after restart,
+probing kernel Landlock/seccomp availability, and enforcing configured egress controls."""
+import ctypes
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 
 EXPECTED_MOUNT = "/opt/petunia/rootfs/workspaces"
+PR_GET_SECCOMP = 21
+SYS_LANDLOCK_CREATE_RULESET_X86_64 = 444
+SYS_LANDLOCK_CREATE_RULESET_AARCH64 = 444
+LANDLOCK_CREATE_RULESET_VERSION = 1
+
+
+def probe_kernel_isolation() -> dict:
+    """Probes Linux seccomp and Landlock ABI availability on the host kernel."""
+    seccomp_supported = False
+    landlock_abi = 0
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        rc = libc.prctl(PR_GET_SECCOMP, 0, 0, 0, 0)
+        seccomp_supported = rc >= 0
+    except OSError:
+        seccomp_supported = False
+
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        abi = libc.syscall(
+            SYS_LANDLOCK_CREATE_RULESET_X86_64,
+            ctypes.c_void_p(0),
+            ctypes.c_size_t(0),
+            ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION),
+        )
+        if abi > 0:
+            landlock_abi = int(abi)
+    except OSError:
+        landlock_abi = 0
+
+    status = {
+        "event": "sandbox_kernel_isolation_probe",
+        "seccomp_supported": seccomp_supported,
+        "landlock_abi": landlock_abi,
+    }
+    sys.stderr.write(json.dumps(status) + "\n")
+    sys.stderr.flush()
+
+    if os.environ.get("PETUNIA_SANDBOX_REQUIRE_KERNEL_ISOLATION", "").strip() == "1":
+        if not seccomp_supported or landlock_abi <= 0:
+            raise RuntimeError(
+                f"Required kernel isolation unavailable (seccomp={seccomp_supported}, landlock_abi={landlock_abi})."
+            )
+    return status
+
+
+def configure_egress_policy() -> dict:
+    """Enforces explicit egress policy for employee UIDs (>= 20000) when requested.
+
+    Supported `PETUNIA_SANDBOX_EGRESS_MODE` values:
+    - `none` (default): blocks outbound non-loopback traffic from employee UIDs when `iptables`
+      and `CAP_NET_ADMIN` are available; fails closed if `PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT=1`.
+    - `allowlist`: allows only comma-separated CIDRs/IPs in `PETUNIA_SANDBOX_EGRESS_ALLOWLIST`
+      for employee UIDs and drops all other outbound traffic.
+    - `unrestricted`: explicitly opts out of firewall rules (for isolated test networks).
+    """
+    mode = os.environ.get("PETUNIA_SANDBOX_EGRESS_MODE", "none").strip().lower()
+    require = os.environ.get("PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT", "").strip() == "1"
+    enforced = False
+    reason = "not_attempted"
+
+    if mode == "unrestricted":
+        reason = "unrestricted_mode"
+    elif mode in {"none", "allowlist"}:
+        iptables = shutil.which("iptables")
+        if not iptables:
+            reason = "iptables_missing"
+        else:
+            try:
+                # Apply rules strictly to employee UID range (20000-60000); keep root/sshd control traffic working.
+                subprocess.run(
+                    [iptables, "-w", "-C", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-o", "lo", "-j", "ACCEPT"],
+                    check=False, capture_output=True,
+                )
+                cmds = [
+                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-o", "lo", "-j", "ACCEPT"],
+                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                ]
+                if mode == "allowlist":
+                    raw_allow = os.environ.get("PETUNIA_SANDBOX_EGRESS_ALLOWLIST", "")
+                    for cidr in [c.strip() for c in raw_allow.split(",") if c.strip()]:
+                        cmds.append(
+                            [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-d", cidr, "-j", "ACCEPT"]
+                        )
+                cmds.append(
+                    [iptables, "-w", "-A", "OUTPUT", "-m", "owner", "--uid-owner", "20000-60000", "-j", "REJECT"]
+                )
+                for cmd in cmds:
+                    subprocess.run(cmd, check=True, capture_output=True)
+                enforced = True
+                reason = "iptables_enforced"
+            except subprocess.SubprocessError:
+                enforced = False
+                reason = "cap_net_admin_unavailable_rely_on_network_namespace"
+
+        if require and not enforced:
+            raise RuntimeError(
+                f"PETUNIA_SANDBOX_REQUIRE_EGRESS_ENFORCEMENT=1 set, but egress mode '{mode}' could not be enforced ({reason})."
+            )
+    else:
+        raise RuntimeError(f"Unsupported PETUNIA_SANDBOX_EGRESS_MODE: {mode}")
+
+    info = {
+        "event": "sandbox_egress_policy",
+        "mode": mode,
+        "enforced_in_container": enforced,
+        "detail": reason,
+    }
+    sys.stderr.write(json.dumps(info) + "\n")
+    sys.stderr.flush()
+    return info
 
 
 def main() -> None:
@@ -22,6 +136,9 @@ def main() -> None:
             f"A durable volume must be mounted at {EXPECTED_MOUNT} "
             "(set PETUNIA_SANDBOX_VOLUME_PATH or PETUNIA_SANDBOX_ALLOW_EPHEMERAL=1 for tests)."
         )
+
+    probe_kernel_isolation()
+    configure_egress_policy()
 
     os.umask(0o077)
     root = Path(EXPECTED_MOUNT)

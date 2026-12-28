@@ -83,7 +83,7 @@ impl PetuniaDb {
         provider_metadata: Option<&Value>,
         token_estimate: Option<i32>,
         park_status: Option<RunStatus>,
-    ) -> Result<i64, DbError> {
+    ) -> Result<(i64, Option<RunStatus>), DbError> {
         if let Some(ps) = park_status
             && !matches!(
                 ps,
@@ -142,7 +142,32 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        if let Some(ps) = park_status {
+        let mut effective_park = park_status;
+        if effective_park == Some(RunStatus::WaitingConfirmation) {
+            // Re-check `run_signals` under the SAME `lock_fenced_run` transaction so a late
+            // authorized cancel arriving after pre-write checks always beats `WaitingConfirmation`!
+            let late_cancel: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM run_signals s
+                    JOIN users u ON u.email = s.sender_email
+                    WHERE s.run_id = $1
+                      AND s.status = 'pending'
+                      AND s.signal_type = 'cancel'
+                      AND u.status = 'active'
+                      AND (u.email = $2 OR u.authority = 'admin')
+                )",
+            )
+            .bind(lease.run_id)
+            .bind(&lease.user_email)
+            .fetch_one(&mut *tx)
+            .await?;
+            if late_cancel {
+                effective_park = None;
+            }
+        }
+
+        if let Some(ps) = effective_park {
             if ps == RunStatus::ReconciliationRequired {
                 // Ensure NO claim on this run stays stranded in `dispatching` once the run parks!
                 sqlx::query(
@@ -191,7 +216,7 @@ impl PetuniaDb {
         }
 
         tx.commit().await?;
-        Ok(seq)
+        Ok((seq, effective_park))
     }
 
     /// Reconstructs the active primary-run prompt window using `compaction_checkpoints.first_kept_seq`.

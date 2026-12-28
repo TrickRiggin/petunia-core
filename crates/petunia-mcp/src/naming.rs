@@ -24,15 +24,18 @@ fn base32_lower_8(digest: &[u8]) -> String {
 /// Computes a safe, deterministic external model-facing tool name guaranteed to satisfy
 /// `^[A-Za-z0-9_-]{1,64}$` (`SPEC.md` §7.2).
 ///
-/// Format: `<pack>_<slug>`, or `<truncated_55>_<8-char base32 hash>` when > 64 chars.
+/// Format: `<pack>_<slug>` when both pack and tool are clean, `pack_id` contains no `_`
+/// (preventing cross-pack ambiguity like `("alpha", "beta_gamma")` vs `("alpha_beta", "gamma")`),
+/// and length `<= 64`; otherwise `<truncated_55>_<8-char base32 hash>` over `SHA256(pack_id \0 upstream_name)`.
 pub fn external_tool_name(pack_id: &str, upstream_name: &str) -> String {
     let clean_pack = sanitize_slug(pack_id);
     let clean_tool = sanitize_slug(upstream_name);
     let candidate = format!("{clean_pack}_{clean_tool}");
-    let exact_same = candidate.len() <= MAX_EXTERNAL_TOOL_NAME_LEN
+    let unambiguous_short = candidate.len() <= MAX_EXTERNAL_TOOL_NAME_LEN
         && pack_id == clean_pack
-        && upstream_name == clean_tool;
-    if exact_same {
+        && upstream_name == clean_tool
+        && !pack_id.contains('_');
+    if unambiguous_short {
         return candidate;
     }
 
@@ -50,6 +53,46 @@ pub fn external_tool_name(pack_id: &str, upstream_name: &str) -> String {
     } else {
         format!("{prefix}_{hash8}")
     }
+}
+
+/// Strips server-locked argument keys from a tool's runtime arguments object BEFORE hashing
+/// `arguments_sha256` or building `effect_key` so model-authored forged keys cannot mint
+/// distinct claims for identical upstream operations.
+pub fn strip_locked_arguments_from_value(arguments: &Value, locked_keys: &[String]) -> Value {
+    if locked_keys.is_empty() {
+        return arguments.clone();
+    }
+    match arguments {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if !locked_keys.iter().any(|lk| lk == k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Extracts the subset of `locked_keys` that the upstream tool's original input schema actually
+/// declares in `properties` or `required`.
+pub fn detect_required_locked_keys(raw_schema: &Value, locked_keys: &[String]) -> Vec<String> {
+    if locked_keys.is_empty() {
+        return Vec::new();
+    }
+    let props = raw_schema.get("properties").and_then(Value::as_object);
+    let req = raw_schema.get("required").and_then(Value::as_array);
+    locked_keys
+        .iter()
+        .filter(|k| {
+            let in_props = props.is_some_and(|p| p.contains_key(k.as_str()));
+            let in_req = req.is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(k.as_str())));
+            in_props || in_req
+        })
+        .cloned()
+        .collect()
 }
 
 fn sanitize_slug(input: &str) -> String {
@@ -128,6 +171,13 @@ mod tests {
         assert!(ext_a
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+
+        // Short cross-pack underscore ambiguity (`alpha` + `beta_gamma` vs `alpha_beta` + `gamma`)
+        // MUST NEVER collide!
+        assert_ne!(
+            external_tool_name("alpha", "beta_gamma"),
+            external_tool_name("alpha_beta", "gamma")
+        );
     }
 
     #[test]

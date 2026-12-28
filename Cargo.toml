@@ -34,6 +34,7 @@ futures = "0.3"
 hex = "0.4"
 http = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2", "gzip"] }
+ring = "0.17"
 rmcp = { version = "3.17.1", default-features = false, features = ["base64", "client", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh"] }
 rust_decimal = { version = "1.37", features = ["serde", "serde-str", "db-postgres"] }

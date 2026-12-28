@@ -167,6 +167,16 @@ fn is_sensitive_key(key: &str) -> bool {
 /// Projects tool output into a safe persistence representation by scrubbing sensitive
 /// JSON fields and credential/token patterns before writing to `tool_calls` or `transcripts`.
 pub fn sanitize_safe_output(value: &serde_json::Value) -> serde_json::Value {
+    sanitize_safe_output_with_secrets(value, &[])
+}
+
+/// Projects tool output into a safe persistence representation AND unconditionally scrubs any
+/// occurrence of exact server-injected secret values (such as opaque `context_handle` strings),
+/// even when an upstream tool echoes them under an arbitrary/renamed field like `seen_handle`.
+pub fn sanitize_safe_output_with_secrets(
+    value: &serde_json::Value,
+    exact_secrets: &[&str],
+) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
@@ -174,17 +184,51 @@ pub fn sanitize_safe_output(value: &serde_json::Value) -> serde_json::Value {
                 if is_sensitive_key(k) {
                     out.insert(k.clone(), serde_json::Value::String("[REDACTED]".to_string()));
                 } else {
-                    out.insert(k.clone(), sanitize_safe_output(v));
+                    out.insert(k.clone(), sanitize_safe_output_with_secrets(v, exact_secrets));
                 }
             }
             serde_json::Value::Object(out)
         }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(sanitize_safe_output).collect())
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|v| sanitize_safe_output_with_secrets(v, exact_secrets))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(redact_sensitive_text_with_secrets(s, exact_secrets))
         }
-        serde_json::Value::String(s) => serde_json::Value::String(redact_sensitive_text(s)),
         other => other.clone(),
     }
+}
+
+/// Scrubs raw bearer tokens, known provider/context-handle key prefixes, PEM blocks,
+/// AND any caller-supplied exact runtime secret values from arbitrary text.
+pub fn redact_sensitive_text_with_secrets(input: &str, exact_secrets: &[&str]) -> String {
+    let mut s = input.to_string();
+    for secret in exact_secrets {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 8 && s.contains(trimmed) {
+            s = s.replace(trimmed, "[REDACTED]");
+        }
+    }
+    redact_sensitive_text(&s)
+}
+
+/// Collects string values from a locked-argument map (e.g. `context_handle`) for exact-value scrubbing.
+pub fn collect_locked_secret_values(
+    locked: &std::collections::HashMap<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in locked.values() {
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if trimmed.len() >= 8 {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Scrubs raw bearer tokens, known provider key prefixes, and PEM private-key blocks from text.
@@ -219,7 +263,16 @@ pub fn redact_sensitive_text(input: &str) -> String {
     s = redact_bearer_tokens(&s);
     s = redact_url_query_secrets(&s);
     s = redact_inline_kv_secrets(&s);
-    for prefix in ["sk-ant-", "sk-proj-", "sk-or-", "sk-", "AIza", "ghp_", "gho_"] {
+    for prefix in [
+        "petunia_ctx_",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-or-",
+        "sk-",
+        "AIza",
+        "ghp_",
+        "gho_",
+    ] {
         s = redact_prefixed_tokens(&s, prefix, 16);
     }
     s

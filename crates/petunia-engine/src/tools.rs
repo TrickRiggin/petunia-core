@@ -2,7 +2,10 @@
 
 use async_trait::async_trait;
 use petunia_db::RunLease;
-use petunia_types::{sanitize_safe_output, sha256_hex, Authority, EffectClass, ToolDefinition};
+use petunia_types::{
+    collect_locked_secret_values, sanitize_safe_output_with_secrets, sha256_hex, Authority,
+    EffectClass, OwnershipMode, ToolDefinition,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +54,19 @@ pub struct ToolCallOutcome {
     pub park_run_status: Option<petunia_types::RunStatus>,
 }
 
+/// Optional credential-lane & locked-argument policy for an external tool (used by `RunExecutor`
+/// when reserving and settling `EffectClass::FinalReply` claims).
+#[derive(Debug, Clone)]
+pub struct ToolGuardInfo {
+    pub ownership_mode: OwnershipMode,
+    pub guard_key: Option<String>,
+    pub daily_limit_units: Option<i32>,
+    pub mutation_units: i32,
+    pub conflict_suspend_threshold: u32,
+    pub conflict_window_seconds: u64,
+    pub locked_argument_keys: Vec<String>,
+}
+
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
     /// Returns role-authorized tool definitions (will be sorted deterministically by engine).
@@ -58,6 +74,11 @@ pub trait ToolExecutor: Send + Sync {
 
     /// Classifies an external tool name for concurrency and safety gating.
     async fn classify_tool(&self, external_name: &str) -> (String, EffectClass);
+
+    /// Optional guard / ownership / locked-argument metadata for an external tool.
+    async fn tool_guard_info(&self, _external_name: &str) -> Option<ToolGuardInfo> {
+        None
+    }
 
     /// Executes a single tool call.
     async fn execute_tool(
@@ -137,7 +158,9 @@ pub async fn project_and_cap_tool_output(
     is_error: bool,
     max_bytes: usize,
 ) -> ProjectedToolOutput {
-    let sanitized = sanitize_safe_output(output);
+    let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+    let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
+    let sanitized = sanitize_safe_output_with_secrets(output, &secret_refs);
     if is_error {
         return ProjectedToolOutput {
             safe_output: sanitized,

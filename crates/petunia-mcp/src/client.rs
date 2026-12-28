@@ -191,7 +191,16 @@ impl StreamableHttpClient for PetuniaHttpMcpClient {
 
         if let Some(ref key) = idem_key {
             match &res {
-                Ok(_) => self.set_trace(key, HttpBoundaryTrace::Responded),
+                // ONLY a complete synchronous JSON-RPC body (`Json`) proves the server finished
+                // handling the request and returned its final RPC response. `Sse`, `Accepted`,
+                // or any future non-JSON response returns headers BEFORE the JSON-RPC tool result
+                // is delivered, so a mid-stream drop MUST stay `InFlight` -> `SentNoResponse`!
+                Ok(StreamableHttpPostResponse::Json(_, _)) => {
+                    self.set_trace(key, HttpBoundaryTrace::Responded);
+                }
+                Ok(_) => {
+                    self.set_trace(key, HttpBoundaryTrace::InFlight);
+                }
                 Err(e) => self.set_trace(key, Self::classify_error(e)),
             }
         }

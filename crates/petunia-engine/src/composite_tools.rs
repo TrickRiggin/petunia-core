@@ -5,23 +5,87 @@ use crate::subagent::{
     BUILTIN_FILE_READ, BUILTIN_FILE_WRITE, BUILTIN_READ_SKILL, BUILTIN_SHELL_EXEC,
     DELEGATE_READ_TOOL_NAME,
 };
-use crate::tools::{ToolCallOutcome, ToolCallRequest, ToolExecutionContext, ToolExecutor};
+use crate::tools::{
+    ToolCallOutcome, ToolCallRequest, ToolExecutionContext, ToolExecutor, ToolGuardInfo,
+};
 use async_trait::async_trait;
 use petunia_db::{
     ClaimAttemptOutcome, FinalizeWriteClaimInput, PetuniaDb, PrepareWriteClaimInput,
     WriteClaimDecision,
 };
-use petunia_mcp::{DispatchOutcome, McpCallRequest, McpRegistry, RegisteredMcpTool};
+use petunia_mcp::{
+    strip_locked_arguments_from_value, DispatchOutcome, McpCallRequest, McpRegistry,
+    RegisteredMcpTool,
+};
 use petunia_sandbox::{validate_relative_path, ExecRequest, SandboxBackend};
 use petunia_types::{
-    canonical_json_sha256, redact_sensitive_text, sandbox_profile_for_email, sanitize_receipt_id,
-    sanitize_safe_output, wrap_untrusted_content, Authority, EffectClass, OwnershipMode,
-    PetuniaConfig, RunStatus, ToolDefinition, UserScope,
+    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text,
+    redact_sensitive_text_with_secrets, sandbox_profile_for_email, sanitize_receipt_id,
+    sanitize_safe_output_with_secrets, wrap_untrusted_content, Authority, EffectClass,
+    OwnershipMode, PetuniaConfig, RunStatus, ToolDefinition, UserScope,
 };
 use serde_json::{json, Value};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
+
+/// Validates user-accessible workspace relative paths, blocking traversal AND internal control
+/// directories (`.tokens`, `.tmp`, `.identities`, `.host`) across `file_read`, `file_list`, and `file_write`.
+fn validate_user_workspace_path(rel_path: &str) -> Result<(), String> {
+    validate_relative_path(rel_path).map_err(|e| e.to_string())?;
+    for seg in rel_path.split('/') {
+        if matches!(seg, ".tokens" | ".tmp" | ".identities" | ".host") {
+            return Err(format!(
+                "access to reserved sandbox path segment '{seg}' is forbidden"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Bounded `AsyncWrite` sink capturing only the first `max_bytes` bytes while counting `total_bytes`,
+/// guaranteeing O(48 KiB) RAM even when reading a 128 MiB workspace file!
+struct BoundedPreviewWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    total_bytes: u64,
+}
+
+impl BoundedPreviewWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_bytes.min(64 * 1024)),
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+}
+
+impl AsyncWrite for BoundedPreviewWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        if self.buf.len() < self.max_bytes {
+            let take = (self.max_bytes - self.buf.len()).min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+        }
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// Unified production `ToolExecutor` wiring together:
 /// 1. Isolated sandbox built-ins (`shell_exec`, `file_read`, `file_list`, `file_write`) + large-output offloading.
@@ -166,11 +230,43 @@ impl CompositeToolExecutor {
                 park_run_status: None,
             };
         };
+        if let Err(msg) = validate_user_workspace_path(rel_path) {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_READ.into(),
+                effect_class: EffectClass::Read,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({"denied": true, "error": msg}),
+                safe_error: Some(json!({"code": "invalid_path"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        }
         let profile = sandbox_profile_for_email(&ctx.user_email);
-        match sandbox.get_bytes(&profile, rel_path).await {
-            Ok((meta, bytes)) => {
-                let text = redact_sensitive_text(&String::from_utf8_lossy(&bytes));
-                let fenced = wrap_untrusted_content(&format!("sandbox:{rel_path}"), "workspace_file", &text);
+        // Bound in-memory bytes directly during streaming download so reading a 128 MiB artifact
+        // uses O(48 KiB) RAM and never re-uploads a duplicate 128 MiB offload copy!
+        let max_preview = self
+            .config
+            .compaction
+            .max_tool_result_bytes_mcp
+            .clamp(4096, 48 * 1024);
+        let mut preview = BoundedPreviewWriter::new(max_preview);
+        match sandbox
+            .get_to_writer(&profile, rel_path, Box::pin(&mut preview))
+            .await
+        {
+            Ok(meta) => {
+                let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+                let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
+                let text = redact_sensitive_text_with_secrets(
+                    &String::from_utf8_lossy(&preview.buf),
+                    &secret_refs,
+                );
+                let fenced =
+                    wrap_untrusted_content(&format!("sandbox:{rel_path}"), "workspace_file", &text);
+                let truncated = preview.total_bytes > max_preview as u64;
                 ToolCallOutcome {
                     mcp_server: Some("sandbox".into()),
                     canonical_tool_id: BUILTIN_FILE_READ.into(),
@@ -182,6 +278,8 @@ impl CompositeToolExecutor {
                         "relative_path": meta.relative_path,
                         "size": meta.size,
                         "sha256": meta.sha256,
+                        "truncated": truncated,
+                        "preview_bytes": preview.buf.len(),
                         "content": fenced,
                     }),
                     safe_error: None,
@@ -225,31 +323,66 @@ impl CompositeToolExecutor {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(sub) = subdir
-            && let Err(e) = validate_relative_path(sub)
+            && let Err(msg) = validate_user_workspace_path(sub)
         {
             return ToolCallOutcome {
                 mcp_server: Some("sandbox".into()),
                 canonical_tool_id: BUILTIN_FILE_LIST.into(),
                 effect_class: EffectClass::Read,
-                status: "failed".into(),
+                status: "denied".into(),
                 is_error: true,
-                output: json!({"error": e.to_string()}),
+                output: json!({"denied": true, "error": msg}),
                 safe_error: Some(json!({"code": "invalid_path"})),
                 effect_claim_id: None,
                 duration_ms: 0,
                 park_run_status: None,
             };
         }
+        // ALWAYS prefix non-empty `subdir` with `./` so GNU `find` can NEVER interpret
+        // leading-`-`, `!`, or `(` tokens (e.g. `subdir = "-delete"`) as expression predicates!
         let target_arg = match subdir {
-            Some(sub) => format!("'{}'", sub.replace('\'', "'\\''")),
+            Some(sub) => {
+                let prefixed = format!("./{sub}");
+                format!("'{}'", prefixed.replace('\'', "'\\''"))
+            }
             None => ".".to_string(),
         };
-        let cmd = format!("find -P {target_arg} -maxdepth 4 -not -path '*/.tokens*' -not -path '*/.tmp*' -printf '%P\\n' 2>/dev/null | sort | head -n 500");
+        // Propagate `find`'s real exit code via `pipefail` so errors (missing dir, etc.) fail closed!
+        let cmd = format!(
+            "set -o pipefail; find -P {target_arg} -maxdepth 4 \
+             -not -path './.tokens' -not -path './.tokens/*' \
+             -not -path '*/.tokens' -not -path '*/.tokens/*' \
+             -not -path './.tmp' -not -path './.tmp/*' \
+             -not -path '*/.tmp' -not -path '*/.tmp/*' \
+             -printf '%P\\n' | sort | head -n 500"
+        );
         let profile = sandbox_profile_for_email(&ctx.user_email);
         let mut req = ExecRequest::shell(cmd);
         req.timeout = Duration::from_secs(15);
         match sandbox.exec_stream(&profile, req, cancel).await {
             Ok(res) => {
+                if res.exit_code != 0 || res.timed_out || res.cancelled {
+                    let stderr_safe = redact_sensitive_text(&String::from_utf8_lossy(&res.stderr));
+                    return ToolCallOutcome {
+                        mcp_server: Some("sandbox".into()),
+                        canonical_tool_id: BUILTIN_FILE_LIST.into(),
+                        effect_class: EffectClass::Read,
+                        status: "failed".into(),
+                        is_error: true,
+                        output: json!({
+                            "error": if stderr_safe.trim().is_empty() {
+                                format!("file_list failed with exit code {}", res.exit_code)
+                            } else {
+                                stderr_safe
+                            },
+                            "exit_code": res.exit_code,
+                        }),
+                        safe_error: Some(json!({"code": "sandbox_list_failed", "exit_code": res.exit_code})),
+                        effect_claim_id: None,
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: None,
+                    };
+                }
                 let text = String::from_utf8_lossy(&res.stdout);
                 let entries: Vec<String> = text
                     .lines()
@@ -311,6 +444,20 @@ impl CompositeToolExecutor {
                 park_run_status: None,
             };
         };
+        if let Err(msg) = validate_user_workspace_path(rel_path) {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_WRITE.into(),
+                effect_class: EffectClass::Write,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({"denied": true, "error": msg}),
+                safe_error: Some(json!({"code": "invalid_path"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        }
         let Some(content) = call.arguments.get("content").and_then(Value::as_str) else {
             return ToolCallOutcome {
                 mcp_server: Some("sandbox".into()),
@@ -383,7 +530,11 @@ impl CompositeToolExecutor {
             };
         };
         let scope = UserScope::new(&ctx.user_email, ctx.authority);
-        match self.db.read_skill_for_user(&scope, slug).await {
+        match self
+            .db
+            .read_skill_for_user(&scope, Some(ctx.conversation_id), slug)
+            .await
+        {
             Ok(Some((found_slug, desc, body))) => ToolCallOutcome {
                 mcp_server: None,
                 canonical_tool_id: BUILTIN_READ_SKILL.into(),
@@ -534,6 +685,9 @@ impl CompositeToolExecutor {
             };
         }
 
+        let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+        let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
+
         // 1. Read-only MCP tool: direct dispatch with principal-scoped read cache & coalescing.
         if tool.effect_class == EffectClass::Read {
             return match self
@@ -556,16 +710,19 @@ impl CompositeToolExecutor {
                     effect_class: EffectClass::Read,
                     status: if res.is_error { "failed" } else { "succeeded" }.into(),
                     is_error: res.is_error,
-                    output: sanitize_safe_output(&res.output),
-                    safe_error: res
-                        .is_error
-                        .then(|| json!({"http_status": res.http_status, "error": res.error_message})),
+                    output: sanitize_safe_output_with_secrets(&res.output, &secret_refs),
+                    safe_error: res.is_error.then(|| {
+                        json!({
+                            "http_status": res.http_status,
+                            "error": res.error_message.as_deref().map(|m| redact_sensitive_text_with_secrets(m, &secret_refs)),
+                        })
+                    }),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
                     park_run_status: None,
                 },
                 Err(e) => {
-                    let safe = redact_sensitive_text(&e.to_string());
+                    let safe = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
                     ToolCallOutcome {
                         mcp_server: Some(tool.pack_id),
                         canonical_tool_id: tool.canonical_tool_id,
@@ -601,7 +758,7 @@ impl CompositeToolExecutor {
                 .await
             {
                 Ok(res) => {
-                    let mut safe_out = sanitize_safe_output(&res.output);
+                    let mut safe_out = sanitize_safe_output_with_secrets(&res.output, &secret_refs);
                     let receipts = extract_and_scrub_receipts(&mut safe_out);
                     if let Some(first_rcpt) = receipts.first()
                         && let Some(obj) = safe_out.as_object_mut()
@@ -610,21 +767,22 @@ impl CompositeToolExecutor {
                             .or_insert_with(|| Value::String(first_rcpt.clone()));
                     }
                     let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse;
+                    let not_sent = res.dispatch_outcome == DispatchOutcome::NotSent;
                     ToolCallOutcome {
                         mcp_server: Some(res.pack_id),
                         canonical_tool_id: res.canonical_tool_id,
                         effect_class: EffectClass::FinalReply,
                         status: if ambiguous {
                             "reconciliation_required"
-                        } else if res.is_error {
+                        } else if res.is_error || not_sent {
                             "failed"
                         } else {
                             "succeeded"
                         }
                         .into(),
-                        is_error: res.is_error || ambiguous,
+                        is_error: res.is_error || ambiguous || not_sent,
                         output: safe_out,
-                        safe_error: (res.is_error || ambiguous).then(|| {
+                        safe_error: (res.is_error || ambiguous || not_sent).then(|| {
                             json!({
                                 "dispatch_outcome": res.dispatch_outcome,
                                 "http_status": res.http_status,
@@ -636,18 +794,28 @@ impl CompositeToolExecutor {
                     }
                 }
                 Err(e) => {
-                    let safe = redact_sensitive_text(&e.to_string());
+                    let safe = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+                    let not_sent = matches!(
+                        e,
+                        petunia_mcp::McpError::Cancelled
+                            | petunia_mcp::McpError::MissingLockedArgument { .. }
+                            | petunia_mcp::McpError::ToolNotFound(_)
+                            | petunia_mcp::McpError::PackNotFound(_)
+                    );
                     ToolCallOutcome {
                         mcp_server: Some(tool.pack_id),
                         canonical_tool_id: tool.canonical_tool_id,
                         effect_class: EffectClass::FinalReply,
-                        status: "reconciliation_required".into(),
+                        status: if not_sent { "failed" } else { "reconciliation_required" }.into(),
                         is_error: true,
                         output: json!({"error": safe}),
-                        safe_error: Some(json!({"code": "mcp_final_reply_ambiguous"})),
+                        safe_error: Some(json!({
+                            "code": if not_sent { "mcp_final_reply_not_sent" } else { "mcp_final_reply_ambiguous" },
+                            "dispatch_outcome": if not_sent { "not_sent" } else { "sent_no_response" },
+                        })),
                         effect_claim_id: claim_id,
                         duration_ms: started.elapsed().as_millis() as i32,
-                        park_run_status: Some(RunStatus::ReconciliationRequired),
+                        park_run_status: (!not_sent).then_some(RunStatus::ReconciliationRequired),
                     }
                 }
             };
@@ -669,11 +837,11 @@ impl CompositeToolExecutor {
             };
         };
 
-        // Logical effect key scoped to `(canonical_tool_id, args_sha)` inside `run_id` so:
-        // - Re-invoking an irreversible tool after user `CONFIRM <sha256>` matches `pending_confirmation`!
-        // - Re-invoking an already-completed identical write returns idempotent replay with 0 upstream calls!
-        // - Retrying after `NotSent` reuses the EXACT SAME `effect_claim_id` as `Idempotency-Key`!
-        let args_sha = canonical_json_sha256(&call.arguments);
+        // Strip server-locked keys BEFORE hashing `arguments_sha256` & `effect_key` so
+        // model-authored forged keys cannot mint distinct claims for identical upstream operations!
+        let effective_args =
+            strip_locked_arguments_from_value(&call.arguments, &tool.locked_argument_keys);
+        let args_sha = canonical_json_sha256(&effective_args);
         let effect_key = format!("op:{}:{}", tool.canonical_tool_id, args_sha);
 
         let decision = match self
@@ -865,7 +1033,8 @@ impl CompositeToolExecutor {
                 let (attempt_outcome, mut safe_out, safe_err, http_status, is_err, park_status) =
                     match call_res {
                         Ok(res) => {
-                            let mut cleaned = sanitize_safe_output(&res.output);
+                            let mut cleaned =
+                                sanitize_safe_output_with_secrets(&res.output, &secret_refs);
                             let partial_batch = cleaned
                                 .get("partial_failure")
                                 .and_then(Value::as_bool)
@@ -939,8 +1108,14 @@ impl CompositeToolExecutor {
                             }
                         }
                         Err(e) => {
-                            let safe = redact_sensitive_text(&e.to_string());
-                            let outcome = if matches!(e, petunia_mcp::McpError::Cancelled) {
+                            let safe = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+                            let outcome = if matches!(
+                                e,
+                                petunia_mcp::McpError::Cancelled
+                                    | petunia_mcp::McpError::MissingLockedArgument { .. }
+                                    | petunia_mcp::McpError::ToolNotFound(_)
+                                    | petunia_mcp::McpError::PackNotFound(_)
+                            ) {
                                 ClaimAttemptOutcome::NotSent
                             } else {
                                 ClaimAttemptOutcome::SentNoResponse
@@ -1127,6 +1302,18 @@ impl ToolExecutor for CompositeToolExecutor {
                 None => (other.to_string(), EffectClass::Write),
             },
         }
+    }
+
+    async fn tool_guard_info(&self, external_name: &str) -> Option<ToolGuardInfo> {
+        self.mcp.get_tool(external_name).await.map(|t| ToolGuardInfo {
+            ownership_mode: t.ownership_mode,
+            guard_key: t.guard_key,
+            daily_limit_units: t.daily_limit_units,
+            mutation_units: t.mutation_units,
+            conflict_suspend_threshold: t.conflict_suspend_threshold,
+            conflict_window_seconds: t.conflict_window_seconds,
+            locked_argument_keys: t.locked_argument_keys,
+        })
     }
 
     async fn execute_tool(

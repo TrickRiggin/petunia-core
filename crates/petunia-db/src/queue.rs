@@ -87,6 +87,16 @@ pub enum FinalReplyReservation {
     BlockedBySteer,
     RequesterDisabled,
     RequesterDemoted { new_authority: Authority },
+    GuardSuspended { guard_key: String, reason: String },
+    GuardOpen { guard_key: String },
+    DailyCapExceeded { guard_key: String, limit: i32, used: i32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FinalReplyGuardPolicy<'a> {
+    pub guard_key: Option<&'a str>,
+    pub daily_limit_units: Option<i32>,
+    pub mutation_units: i32,
 }
 
 impl PetuniaDb {
@@ -1304,17 +1314,23 @@ impl PetuniaDb {
 
         let safe_steer = redact_sensitive_text(&steer_text);
         let content = json!([{"type": "text", "text": safe_steer}]);
+        let steer_meta = json!({
+            "sender_email": sender_email,
+            "sender_is_owner": sender_is_owner,
+            "signal_id": signal_id,
+        });
         let est = (safe_steer.len() / 4).max(1) as i32;
         sqlx::query(
             "INSERT INTO transcripts (
-                conversation_id, run_id, run_kind, turn_index, role, content, token_estimate
-             ) VALUES ($1, $2, 'primary', $3, $4, $5, $6)",
+                conversation_id, run_id, run_kind, turn_index, role, content, provider_metadata, token_estimate
+             ) VALUES ($1, $2, 'primary', $3, $4, $5, $6, $7)",
         )
         .bind(lease.conversation_id)
         .bind(lease.run_id)
         .bind(turn_index)
         .bind(TranscriptRole::Steer.as_str())
         .bind(&content)
+        .bind(&steer_meta)
         .bind(est)
         .execute(&mut *tx)
         .await?;
@@ -1375,6 +1391,31 @@ impl PetuniaDb {
         })
     }
 
+    /// Binds a minted opaque `context_handle` SHA-256 digest and expiry to the active fenced run.
+    pub async fn bind_run_context_handle_fenced(
+        &self,
+        lease: &RunLease,
+        handle_sha256: &str,
+        ttl_seconds: u64,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_fenced_run(&mut tx, lease).await?;
+        sqlx::query(
+            "UPDATE runs
+             SET opaque_context_handle_sha256 = $2,
+                 opaque_context_expires_at = clock_timestamp() + make_interval(secs => $3::DOUBLE PRECISION),
+                 updated_at = clock_timestamp()
+             WHERE run_id = $1",
+        )
+        .bind(lease.run_id)
+        .bind(handle_sha256)
+        .bind(ttl_seconds.max(60) as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Atomic pre-FinalReply boundary (`SPEC.md` §6.2): acquires `lock_fenced_run`, verifies live
     /// requester active status + required authority, checks BOTH pending cancel AND pending steer
     /// signals, and—only if neither blocks—atomically inserts/claims the `is_final_reply = true`
@@ -1391,6 +1432,37 @@ impl PetuniaDb {
         arguments_sha256: &str,
         ownership_mode: OwnershipMode,
     ) -> Result<FinalReplyReservation, DbError> {
+        let (res, _attempt_no, _reserved_units) = self
+            .reserve_final_reply_claim_guarded_fenced(
+                lease,
+                turn_index,
+                min_authority_rank,
+                effect_key,
+                canonical_tool_id,
+                arguments_sha256,
+                ownership_mode,
+                None,
+            )
+            .await?;
+        Ok(res)
+    }
+
+    /// Full lane-guarded + attempt-tracked variant of `reserve_final_reply_claim_fenced`:
+    /// reserves worst-case units in `credential_lane_guards` (when configured in `engine` mode),
+    /// persists `(guard_key, reserved_units)` on `effect_claims`, and inserts an immutable
+    /// `effect_claim_attempts` row with `phase = 'claimed'` and `boundary_crossed_at = NULL`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_final_reply_claim_guarded_fenced(
+        &self,
+        lease: &RunLease,
+        turn_index: i32,
+        min_authority_rank: i16,
+        effect_key: &str,
+        canonical_tool_id: &str,
+        arguments_sha256: &str,
+        ownership_mode: OwnershipMode,
+        guard_policy: Option<FinalReplyGuardPolicy<'_>>,
+    ) -> Result<(FinalReplyReservation, i32, i32), DbError> {
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, lease).await?;
 
@@ -1400,18 +1472,18 @@ impl PetuniaDb {
             .await?;
         let Some(r) = req_user else {
             tx.commit().await?;
-            return Ok(FinalReplyReservation::RequesterDisabled);
+            return Ok((FinalReplyReservation::RequesterDisabled, 0, 0));
         };
         if r.get::<String, _>("status") != "active" {
             tx.commit().await?;
-            return Ok(FinalReplyReservation::RequesterDisabled);
+            return Ok((FinalReplyReservation::RequesterDisabled, 0, 0));
         }
         let live_rank: i16 = r.get("authority_rank");
         if live_rank < min_authority_rank {
             let new_authority = Authority::from_rank(live_rank)
                 .map_err(|e| DbError::InvalidData(e.to_string()))?;
             tx.commit().await?;
-            return Ok(FinalReplyReservation::RequesterDemoted { new_authority });
+            return Ok((FinalReplyReservation::RequesterDemoted { new_authority }, 0, 0));
         }
 
         let (authorized_cancel, authorized_steer) =
@@ -1419,11 +1491,11 @@ impl PetuniaDb {
 
         if authorized_cancel {
             tx.commit().await?;
-            return Ok(FinalReplyReservation::BlockedByCancel);
+            return Ok((FinalReplyReservation::BlockedByCancel, 0, 0));
         }
         if authorized_steer {
             tx.commit().await?;
-            return Ok(FinalReplyReservation::BlockedBySteer);
+            return Ok((FinalReplyReservation::BlockedBySteer, 0, 0));
         }
 
         // Lock ALL existing `is_final_reply = true` claims on this request so a completed,
@@ -1450,14 +1522,15 @@ impl PetuniaDb {
             match st.as_str() {
                 "completed" => {
                     tx.commit().await?;
-                    return Ok(FinalReplyReservation::AlreadyCompleted {
-                        effect_claim_id: cid,
-                    });
+                    return Ok((
+                        FinalReplyReservation::AlreadyCompleted {
+                            effect_claim_id: cid,
+                        },
+                        0,
+                        0,
+                    ));
                 }
                 "dispatching" => {
-                    // Advance orphaned/ambiguous `dispatching` claim to `reconciliation_required`
-                    // so parking never strands a `dispatching` row (respecting trigger lease rules
-                    // whether the existing claim belongs to this run or an earlier run).
                     if ex_run_id == lease.run_id {
                         sqlx::query(
                             "UPDATE effect_claims
@@ -1484,27 +1557,43 @@ impl PetuniaDb {
                         .await?;
                     }
                     tx.commit().await?;
-                    return Ok(FinalReplyReservation::AmbiguousExisting {
-                        effect_claim_id: cid,
-                    });
+                    return Ok((
+                        FinalReplyReservation::AmbiguousExisting {
+                            effect_claim_id: cid,
+                        },
+                        0,
+                        0,
+                    ));
                 }
                 "reconciliation_required" => {
                     tx.commit().await?;
-                    return Ok(FinalReplyReservation::AmbiguousExisting {
-                        effect_claim_id: cid,
-                    });
+                    return Ok((
+                        FinalReplyReservation::AmbiguousExisting {
+                            effect_claim_id: cid,
+                        },
+                        0,
+                        0,
+                    ));
                 }
                 "not_executed" => {
                     tx.commit().await?;
-                    return Ok(FinalReplyReservation::AlreadyNotExecuted {
-                        effect_claim_id: cid,
-                    });
+                    return Ok((
+                        FinalReplyReservation::AlreadyNotExecuted {
+                            effect_claim_id: cid,
+                        },
+                        0,
+                        0,
+                    ));
                 }
                 "pending_confirmation" => {
                     tx.commit().await?;
-                    return Ok(FinalReplyReservation::PendingConfirmation {
-                        effect_claim_id: cid,
-                    });
+                    return Ok((
+                        FinalReplyReservation::PendingConfirmation {
+                            effect_claim_id: cid,
+                        },
+                        0,
+                        0,
+                    ));
                 }
                 "claimed" | "retryable" => {
                     if ex_run_id == lease.run_id
@@ -1516,14 +1605,16 @@ impl PetuniaDb {
                         }
                     } else {
                         tx.commit().await?;
-                        return Ok(FinalReplyReservation::ActionMismatch {
-                            effect_claim_id: cid,
-                        });
+                        return Ok((
+                            FinalReplyReservation::ActionMismatch {
+                                effect_claim_id: cid,
+                            },
+                            0,
+                            0,
+                        ));
                     }
                 }
                 "failed" => {
-                    // Only reclaim a failed row on this run if its canonical tool + arguments hash
-                    // match identically; a corrected retry gets a fresh immutable claim row.
                     if ex_run_id == lease.run_id
                         && ex_tool == canonical_tool_id
                         && ex_sha == arguments_sha256
@@ -1534,19 +1625,126 @@ impl PetuniaDb {
                 }
                 _ => {
                     tx.commit().await?;
-                    return Ok(FinalReplyReservation::AmbiguousExisting {
-                        effect_claim_id: cid,
-                    });
+                    return Ok((
+                        FinalReplyReservation::AmbiguousExisting {
+                            effect_claim_id: cid,
+                        },
+                        0,
+                        0,
+                    ));
                 }
             }
         }
 
-        if let Some(cid) = matching_reclaim {
+        // Check credential_lane_guards and reserve worst-case units (when in `engine` mode).
+        let mut reserved_units = 0i32;
+        let mut stored_guard_key: Option<String> = None;
+        if ownership_mode == OwnershipMode::Engine
+            && let Some(gp) = guard_policy
+            && let Some(guard_key) = gp.guard_key
+        {
+            let units = gp.mutation_units.max(1);
+            sqlx::query(
+                "INSERT INTO credential_lane_guards (guard_key, breaker_state, budget_day, daily_limit_units)
+                 VALUES ($1, 'closed', CURRENT_DATE, $2)
+                 ON CONFLICT (guard_key) DO NOTHING",
+            )
+            .bind(guard_key)
+            .bind(gp.daily_limit_units)
+            .execute(&mut *tx)
+            .await?;
+
+            let grow = sqlx::query(
+                "SELECT breaker_state, suspended_reason, reserved_units,
+                        consumed_units, daily_limit_units,
+                        (cooldown_until IS NOT NULL AND cooldown_until > clock_timestamp()) AS in_cooldown,
+                        (budget_day IS DISTINCT FROM CURRENT_DATE) AS new_day
+                 FROM credential_lane_guards
+                 WHERE guard_key = $1
+                 FOR UPDATE",
+            )
+            .bind(guard_key)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let breaker_state: String = grow.get("breaker_state");
+            if breaker_state == "suspended" {
+                let reason = grow
+                    .get::<Option<String>, _>("suspended_reason")
+                    .unwrap_or_else(|| "credential lane suspended; requires operator clear".into());
+                tx.commit().await?;
+                return Ok((
+                    FinalReplyReservation::GuardSuspended {
+                        guard_key: guard_key.to_string(),
+                        reason,
+                    },
+                    0,
+                    0,
+                ));
+            }
+            if breaker_state == "open" && grow.get::<bool, _>("in_cooldown") {
+                tx.commit().await?;
+                return Ok((
+                    FinalReplyReservation::GuardOpen {
+                        guard_key: guard_key.to_string(),
+                    },
+                    0,
+                    0,
+                ));
+            }
+
+            let new_day: bool = grow.get("new_day");
+            // Never erase unresolved in-flight/reconciliation reservations on daily rollover!
+            let cur_reserved: i32 = grow.get("reserved_units");
+            let cur_consumed: i32 = if new_day { 0 } else { grow.get("consumed_units") };
+            let limit: Option<i32> = grow
+                .get::<Option<i32>, _>("daily_limit_units")
+                .or(gp.daily_limit_units);
+
+            if let Some(cap) = limit
+                && cur_consumed + cur_reserved + units > cap
+            {
+                tx.commit().await?;
+                return Ok((
+                    FinalReplyReservation::DailyCapExceeded {
+                        guard_key: guard_key.to_string(),
+                        limit: cap,
+                        used: cur_consumed + cur_reserved,
+                    },
+                    0,
+                    0,
+                ));
+            }
+
+            sqlx::query(
+                "UPDATE credential_lane_guards
+                 SET breaker_state = 'closed',
+                     budget_day = CURRENT_DATE,
+                     reserved_units = $2,
+                     consumed_units = $3,
+                     daily_limit_units = COALESCE(daily_limit_units, $4),
+                     updated_at = clock_timestamp()
+                 WHERE guard_key = $1",
+            )
+            .bind(guard_key)
+            .bind(cur_reserved + units)
+            .bind(cur_consumed)
+            .bind(gp.daily_limit_units)
+            .execute(&mut *tx)
+            .await?;
+
+            reserved_units = units;
+            stored_guard_key = Some(guard_key.to_string());
+        }
+
+        let claim_id = if let Some(cid) = matching_reclaim {
             sqlx::query(
                 "UPDATE effect_claims
                  SET status = 'dispatching',
                      last_worker_id = $2,
                      last_lease_epoch = $3,
+                     guard_key = COALESCE($4, guard_key),
+                     reserved_units = $5,
                      safe_error = NULL,
                      completed_at = NULL,
                      updated_at = clock_timestamp()
@@ -1555,38 +1753,66 @@ impl PetuniaDb {
             .bind(&cid)
             .bind(&lease.lease_owner)
             .bind(lease.lease_epoch)
+            .bind(stored_guard_key.as_deref())
+            .bind(reserved_units)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-            return Ok(FinalReplyReservation::Reserved {
-                effect_claim_id: cid,
-            });
-        }
+            cid
+        } else {
+            let cid = format!("ec_{}", Uuid::now_v7().simple());
+            sqlx::query(
+                "INSERT INTO effect_claims (
+                    effect_claim_id, run_id, request_id, effect_key, canonical_tool_id,
+                    arguments_sha256, ownership_mode, is_final_reply, last_worker_id,
+                    last_lease_epoch, guard_key, reserved_units, status
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10, $11, 'dispatching')",
+            )
+            .bind(&cid)
+            .bind(lease.run_id)
+            .bind(&lease.request_id)
+            .bind(effect_key)
+            .bind(canonical_tool_id)
+            .bind(arguments_sha256)
+            .bind(ownership_mode.as_str())
+            .bind(&lease.lease_owner)
+            .bind(lease.lease_epoch)
+            .bind(stored_guard_key.as_deref())
+            .bind(reserved_units)
+            .execute(&mut *tx)
+            .await?;
+            cid
+        };
 
-        let claim_id = format!("ec_{}", Uuid::now_v7().simple());
-        sqlx::query(
-            "INSERT INTO effect_claims (
-                effect_claim_id, run_id, request_id, effect_key, canonical_tool_id,
-                arguments_sha256, ownership_mode, is_final_reply, last_worker_id,
-                last_lease_epoch, status
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, 'dispatching')",
+        let next_attempt_no: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(attempt_no), 0) + 1
+             FROM effect_claim_attempts
+             WHERE effect_claim_id = $1",
         )
         .bind(&claim_id)
-        .bind(lease.run_id)
-        .bind(&lease.request_id)
-        .bind(effect_key)
-        .bind(canonical_tool_id)
-        .bind(arguments_sha256)
-        .bind(ownership_mode.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO effect_claim_attempts (
+                effect_claim_id, attempt_no, worker_id, lease_epoch,
+                idempotency_key, phase, boundary_crossed_at
+             ) VALUES ($1, $2, $3, $4, $1, 'claimed', NULL)",
+        )
+        .bind(&claim_id)
+        .bind(next_attempt_no)
         .bind(&lease.lease_owner)
         .bind(lease.lease_epoch)
         .execute(&mut *tx)
         .await?;
 
         tx.commit().await?;
-        Ok(FinalReplyReservation::Reserved {
-            effect_claim_id: claim_id,
-        })
+        Ok((
+            FinalReplyReservation::Reserved {
+                effect_claim_id: claim_id,
+            },
+            next_attempt_no,
+            reserved_units,
+        ))
     }
 
     /// Finalizes a previously reserved `is_final_reply` claim under the fenced run lock.
@@ -1626,6 +1852,33 @@ impl PetuniaDb {
         .bind(&lease.lease_owner)
         .bind(lease.lease_epoch)
         .bind(lease.run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let attempt_phase = match status {
+            "retryable" => "not_sent",
+            "reconciliation_required" => "sent_no_response",
+            _ => "responded",
+        };
+        sqlx::query(
+            "UPDATE effect_claim_attempts
+             SET phase = $2,
+                 boundary_crossed_at = CASE
+                     WHEN $2 = 'not_sent' THEN NULL
+                     ELSE COALESCE(boundary_crossed_at, clock_timestamp())
+                 END,
+                 safe_error = COALESCE($3, safe_error),
+                 completed_at = clock_timestamp()
+             WHERE effect_claim_id = $1
+               AND attempt_no = (
+                   SELECT COALESCE(MAX(attempt_no), 1)
+                   FROM effect_claim_attempts
+                   WHERE effect_claim_id = $1
+               )",
+        )
+        .bind(effect_claim_id)
+        .bind(attempt_phase)
+        .bind(safe_error)
         .execute(&mut *tx)
         .await?;
 

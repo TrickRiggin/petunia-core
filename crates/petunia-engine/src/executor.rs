@@ -2,6 +2,7 @@
 
 use crate::compaction::{build_canonical_messages, maybe_compact_window, CompactionOutcome};
 use crate::prefix::assemble_or_load_prefix;
+use crate::subagent::BUILTIN_SHELL_EXEC;
 use crate::tools::{
     project_and_cap_tool_output, ToolCallOutcome, ToolCallRequest, ToolExecutionContext,
     ToolExecutor,
@@ -9,18 +10,21 @@ use crate::tools::{
 use crate::EngineError;
 use petunia_db::transcripts::ToolCallAuditRecord;
 use petunia_db::{
-    CancelRunOutcome, DbError, DrainReleaseOutcome, FinalReplyReservation, PetuniaDb,
-    RecordUsageInput, RunLease, SteerConsumeOutcome,
+    CancelRunOutcome, ClaimAttemptOutcome, DbError, DrainReleaseOutcome, FinalReplyGuardPolicy,
+    FinalReplyReservation, FinalizeWriteClaimInput, PetuniaDb, RecordUsageInput, RunLease,
+    SteerConsumeOutcome,
 };
+use petunia_mcp::strip_locked_arguments_from_value;
 use petunia_providers::{collect_turn_stream_bounded, ProviderError, ProviderRegistry, TurnRequest};
 use petunia_types::{
-    canonical_json_sha256, redact_sensitive_text, sanitize_safe_output, Authority, CallKind,
+    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text,
+    sanitize_safe_output, sanitize_safe_output_with_secrets, sha256_hex, Authority, CallKind,
     CallOutcomeStatus, ContentBlock, EffectClass, ModelSpec, NormalizedUsage, OwnershipMode,
     PetuniaConfig, RequestStatus, RunKind, RunStatus, SignalType, TranscriptRole, UserScope,
     UserStatus,
 };
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -334,6 +338,28 @@ impl RunExecutor {
         let idle_timeout = Duration::from_secs(self.config.worker.stream_idle_timeout_seconds);
         let mut turn_index = lease.turn_count;
         let mut overflow_retried = false;
+
+        // Mint an opaque 256-bit `context_handle` bound strictly to this run's DB record
+        // (`runs.opaque_context_handle_sha256`); never visible to the LLM or persisted raw!
+        let run_context_handle = format!(
+            "petunia_ctx_{}{}",
+            uuid::Uuid::now_v7().simple(),
+            uuid::Uuid::now_v7().simple()
+        );
+        let ctx_handle_sha = sha256_hex(run_context_handle.as_bytes());
+        match self
+            .db
+            .bind_run_context_handle_fenced(
+                lease,
+                &ctx_handle_sha,
+                (self.config.worker.run_timeout_seconds + 300).max(600),
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(DbError::LeaseLost { .. }) => return Ok(ExecutionOutcome::LeaseLost),
+            Err(e) => return Err(e.into()),
+        }
 
         let _ = self
             .db
@@ -1003,6 +1029,12 @@ impl RunExecutor {
                 .load_trusted_confirmation_tokens(lease.conversation_id, &lease.user_email)
                 .await?;
 
+            let mut locked_arguments = HashMap::new();
+            locked_arguments.insert(
+                "context_handle".to_string(),
+                Value::String(run_context_handle.clone()),
+            );
+
             let mut ctx = ToolExecutionContext {
                 run_id: lease.run_id,
                 request_id: lease.request_id.clone(),
@@ -1014,9 +1046,11 @@ impl RunExecutor {
                 lease_epoch: lease.lease_epoch,
                 lease: Some(lease.clone()),
                 confirmed_tokens,
-                locked_arguments: std::collections::HashMap::new(),
+                locked_arguments,
                 reserved_effect_claim_id: None,
             };
+            let locked_secrets = collect_locked_secret_values(&ctx.locked_arguments);
+            let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
 
             let mut classified = Vec::with_capacity(tool_calls.len());
             for (idx, (call_id, prov_id, name, args)) in tool_calls.into_iter().enumerate() {
@@ -1199,21 +1233,36 @@ impl RunExecutor {
                         continue;
                     }
 
-                    let args_sha = canonical_json_sha256(args);
+                    let guard_info = self.tools.tool_guard_info(name).await;
+                    let ownership_mode = guard_info
+                        .as_ref()
+                        .map(|g| g.ownership_mode)
+                        .unwrap_or(OwnershipMode::Engine);
+                    let effective_args = match guard_info.as_ref() {
+                        Some(g) => strip_locked_arguments_from_value(args, &g.locked_argument_keys),
+                        None => args.clone(),
+                    };
+                    let args_sha = canonical_json_sha256(&effective_args);
+                    let guard_policy = guard_info.as_ref().map(|g| FinalReplyGuardPolicy {
+                        guard_key: g.guard_key.as_deref(),
+                        daily_limit_units: g.daily_limit_units,
+                        mutation_units: g.mutation_units,
+                    });
                     // Include args_sha in effect_key so a corrected retry after an explicit `failed`
                     // attempt gets its own immutable audit row while request-wide `is_final_reply`
                     // locking still guarantees at-most-one completed/active final reply!
                     let effect_key = format!("final_reply:{}:{}:{}", lease.request_id, canon, args_sha);
-                    let mut reservation = match self
+                    let (mut reservation, mut attempt_no, mut reserved_units) = match self
                         .db
-                        .reserve_final_reply_claim_fenced(
+                        .reserve_final_reply_claim_guarded_fenced(
                             lease,
                             turn_index,
                             active_authority.rank(),
                             &effect_key,
                             canon,
                             &args_sha,
-                            OwnershipMode::Engine,
+                            ownership_mode,
+                            guard_policy,
                         )
                         .await
                     {
@@ -1244,16 +1293,17 @@ impl RunExecutor {
                             ));
                             continue;
                         }
-                        reservation = match self
+                        let retry_res = match self
                             .db
-                            .reserve_final_reply_claim_fenced(
+                            .reserve_final_reply_claim_guarded_fenced(
                                 lease,
                                 turn_index,
                                 active_authority.rank(),
                                 &effect_key,
                                 canon,
                                 &args_sha,
-                                OwnershipMode::Engine,
+                                ownership_mode,
+                                guard_policy,
                             )
                             .await
                         {
@@ -1263,6 +1313,9 @@ impl RunExecutor {
                             }
                             Err(e) => return Err(e.into()),
                         };
+                        reservation = retry_res.0;
+                        attempt_no = retry_res.1;
+                        reserved_units = retry_res.2;
                     }
 
                     let outcome = match reservation {
@@ -1295,6 +1348,63 @@ impl RunExecutor {
                                 "requester authority narrowed again before final reply dispatch",
                             )
                         }
+                        FinalReplyReservation::GuardSuspended { guard_key, reason } => {
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon.clone(),
+                                effect_class: EffectClass::FinalReply,
+                                status: "denied".to_string(),
+                                is_error: true,
+                                output: json!({
+                                    "denied": true,
+                                    "code": "credential_lane_suspended",
+                                    "guard_key": guard_key,
+                                    "reason": reason,
+                                }),
+                                safe_error: Some(json!({"code": "credential_lane_suspended", "guard_key": guard_key})),
+                                effect_claim_id: None,
+                                duration_ms: 0,
+                                park_run_status: None,
+                            }
+                        }
+                        FinalReplyReservation::GuardOpen { guard_key } => ToolCallOutcome {
+                            mcp_server: None,
+                            canonical_tool_id: canon.clone(),
+                            effect_class: EffectClass::FinalReply,
+                            status: "denied".to_string(),
+                            is_error: true,
+                            output: json!({
+                                "denied": true,
+                                "code": "credential_lane_open",
+                                "guard_key": guard_key,
+                            }),
+                            safe_error: Some(json!({"code": "credential_lane_open", "guard_key": guard_key})),
+                            effect_claim_id: None,
+                            duration_ms: 0,
+                            park_run_status: None,
+                        },
+                        FinalReplyReservation::DailyCapExceeded {
+                            guard_key,
+                            limit,
+                            used,
+                        } => ToolCallOutcome {
+                            mcp_server: None,
+                            canonical_tool_id: canon.clone(),
+                            effect_class: EffectClass::FinalReply,
+                            status: "denied".to_string(),
+                            is_error: true,
+                            output: json!({
+                                "denied": true,
+                                "code": "daily_mutation_cap_exceeded",
+                                "guard_key": guard_key,
+                                "limit": limit,
+                                "used": used,
+                            }),
+                            safe_error: Some(json!({"code": "daily_mutation_cap_exceeded", "guard_key": guard_key})),
+                            effect_claim_id: None,
+                            duration_ms: 0,
+                            park_run_status: None,
+                        },
                         FinalReplyReservation::AlreadyCompleted { effect_claim_id } => {
                             ToolCallOutcome {
                                 mcp_server: None,
@@ -1402,19 +1512,12 @@ impl RunExecutor {
                             if out.effect_claim_id.is_none() {
                                 out.effect_claim_id = Some(effect_claim_id.clone());
                             }
-                            let claim_status = if out.park_run_status
-                                == Some(RunStatus::ReconciliationRequired)
-                            {
-                                "reconciliation_required"
-                            } else if out.park_run_status == Some(RunStatus::WaitingConfirmation) {
-                                "pending_confirmation"
-                            } else if out.is_error {
-                                "failed"
-                            } else {
-                                "completed"
-                            };
-                            let mut safe_out_val = sanitize_safe_output(&out.output);
-                            let safe_err_val = out.safe_error.as_ref().map(sanitize_safe_output);
+                            let mut safe_out_val =
+                                sanitize_safe_output_with_secrets(&out.output, &secret_refs);
+                            let safe_err_val = out
+                                .safe_error
+                                .as_ref()
+                                .map(|v| sanitize_safe_output_with_secrets(v, &secret_refs));
                             let receipt = match safe_out_val.get("receipt_id") {
                                 Some(val) => {
                                     let valid = val
@@ -1440,23 +1543,93 @@ impl RunExecutor {
                                 }
                                 None => None,
                             };
-                            match self
-                                .db
-                                .finalize_final_reply_claim_fenced(
-                                    lease,
-                                    &effect_claim_id,
-                                    claim_status,
-                                    receipt.as_deref(),
-                                    Some(&safe_out_val),
-                                    safe_err_val.as_ref(),
-                                )
-                                .await
-                            {
-                                Ok(()) => {}
-                                Err(DbError::LeaseLost { .. }) => {
-                                    return Ok(ExecutionOutcome::LeaseLost);
+
+                            if out.park_run_status == Some(RunStatus::WaitingConfirmation) {
+                                match self
+                                    .db
+                                    .finalize_final_reply_claim_fenced(
+                                        lease,
+                                        &effect_claim_id,
+                                        "pending_confirmation",
+                                        receipt.as_deref(),
+                                        Some(&safe_out_val),
+                                        safe_err_val.as_ref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {}
+                                    Err(DbError::LeaseLost { .. }) => {
+                                        return Ok(ExecutionOutcome::LeaseLost);
+                                    }
+                                    Err(e) => return Err(e.into()),
                                 }
-                                Err(e) => return Err(e.into()),
+                            } else {
+                                let not_sent = safe_err_val
+                                    .as_ref()
+                                    .and_then(|e| e.get("dispatch_outcome"))
+                                    .and_then(Value::as_str)
+                                    == Some("not_sent");
+                                let detected_http = safe_err_val
+                                    .as_ref()
+                                    .and_then(|e| e.get("http_status"))
+                                    .and_then(Value::as_u64)
+                                    .and_then(|n| u16::try_from(n).ok());
+                                let attempt_outcome = if out.park_run_status
+                                    == Some(RunStatus::ReconciliationRequired)
+                                {
+                                    ClaimAttemptOutcome::SentNoResponse
+                                } else if not_sent {
+                                    ClaimAttemptOutcome::NotSent
+                                } else if out.is_error {
+                                    ClaimAttemptOutcome::RespondedError {
+                                        http_status: detected_http,
+                                    }
+                                } else {
+                                    ClaimAttemptOutcome::RespondedSuccess
+                                };
+                                let receipts_vec: Vec<String> = receipt.into_iter().collect();
+                                let outbound_cnt = (!out.is_error
+                                    && out.park_run_status.is_none())
+                                .then_some(1);
+                                let gk = if ownership_mode == OwnershipMode::Engine {
+                                    guard_info.as_ref().and_then(|g| g.guard_key.as_deref())
+                                } else {
+                                    None
+                                };
+                                match self
+                                    .db
+                                    .finalize_write_claim_fenced(
+                                        lease,
+                                        FinalizeWriteClaimInput {
+                                            effect_claim_id: &effect_claim_id,
+                                            attempt_no: attempt_no.max(1),
+                                            outcome: attempt_outcome,
+                                            guard_key: gk,
+                                            reserved_units,
+                                            actual_mutation_units: outbound_cnt,
+                                            outbound_message_count: outbound_cnt,
+                                            conflict_suspend_threshold: guard_info
+                                                .as_ref()
+                                                .map(|g| g.conflict_suspend_threshold)
+                                                .unwrap_or(2),
+                                            conflict_window_seconds: guard_info
+                                                .as_ref()
+                                                .map(|g| g.conflict_window_seconds)
+                                                .unwrap_or(600),
+                                            provider_request_id: None,
+                                            receipt_ids: &receipts_vec,
+                                            safe_output: Some(&safe_out_val),
+                                            safe_error: safe_err_val.as_ref(),
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {}
+                                    Err(DbError::LeaseLost { .. }) => {
+                                        return Ok(ExecutionOutcome::LeaseLost);
+                                    }
+                                    Err(e) => return Err(e.into()),
+                                }
                             }
                             out
                         }
@@ -1564,17 +1737,25 @@ impl RunExecutor {
 
                 let args_sha = canonical_json_sha256(&args);
                 let unique_tc_id = format!("{}_{}_{}", lease.run_id.simple(), turn_index, call_id);
+                let result_byte_cap = if name == BUILTIN_SHELL_EXEC {
+                    self.config.compaction.max_tool_result_bytes_shell
+                } else {
+                    self.config.compaction.max_tool_result_bytes_mcp
+                };
                 let projected = project_and_cap_tool_output(
                     self.tools.as_ref(),
                     &ctx,
                     &unique_tc_id,
                     &outcome.output,
                     outcome.is_error,
-                    self.config.compaction.max_tool_result_bytes_mcp,
+                    result_byte_cap,
                 )
                 .await;
                 let safe_output = projected.safe_output;
-                let safe_error = outcome.safe_error.as_ref().map(sanitize_safe_output);
+                let safe_error = outcome
+                    .safe_error
+                    .as_ref()
+                    .map(|v| sanitize_safe_output_with_secrets(v, &secret_refs));
 
                 audits.push(ToolCallAuditRecord {
                     tool_call_id: unique_tc_id,
@@ -1582,7 +1763,7 @@ impl RunExecutor {
                     mcp_server: outcome.mcp_server,
                     canonical_tool_id: outcome.canonical_tool_id,
                     external_tool_name: name.clone(),
-                    arguments: sanitize_safe_output(&args),
+                    arguments: sanitize_safe_output_with_secrets(&args, &secret_refs),
                     arguments_sha256: args_sha,
                     effect_class: outcome.effect_class,
                     status: outcome.status,
@@ -1616,7 +1797,7 @@ impl RunExecutor {
                 _ => None,
             };
 
-            match self
+            let (_seq, actual_parked) = match self
                 .db
                 .commit_tool_batch_fenced(
                     lease,
@@ -1631,12 +1812,18 @@ impl RunExecutor {
                 )
                 .await
             {
-                Ok(_) => {}
+                Ok(v) => v,
                 Err(DbError::LeaseLost { .. }) => return Ok(ExecutionOutcome::LeaseLost),
                 Err(e) => return Err(e.into()),
+            };
+
+            // If a late authorized cancel arrived after pre-write checks and superseded
+            // `WaitingConfirmation` inside `commit_tool_batch_fenced`, cancel cleanly right now!
+            if effective_park == Some(RunStatus::WaitingConfirmation) && actual_parked.is_none() {
+                cancel_triggered = true;
             }
 
-            if let Some(park) = effective_park {
+            if let Some(park) = actual_parked {
                 return match park {
                     RunStatus::WaitingConfirmation => Ok(ExecutionOutcome::WaitingConfirmation),
                     RunStatus::ReconciliationRequired => {

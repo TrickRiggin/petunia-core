@@ -42,6 +42,33 @@ impl fmt::Debug for Ed25519Keypair {
 }
 
 impl Ed25519Keypair {
+    /// Generates a fresh Ed25519 SSH keypair using `ring::rand::SystemRandom`.
+    pub fn generate() -> Result<Self, SandboxError> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use russh::keys::ssh_key::private::{Ed25519Keypair as SshEd25519Keypair, KeypairData};
+        use russh::keys::ssh_key::LineEnding;
+
+        let rng = SystemRandom::new();
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed)
+            .map_err(|_| SandboxError::Unavailable("CSPRNG failure generating Ed25519 seed".into()))?;
+        let ed = SshEd25519Keypair::from_seed(&seed);
+        let priv_key = PrivateKey::new(KeypairData::Ed25519(ed), "")
+            .map_err(|e| SandboxError::InvalidInput(format!("failed to construct Ed25519 key: {e}")))?;
+        let pem = priv_key
+            .to_openssh(LineEnding::LF)
+            .map_err(|e| SandboxError::InvalidInput(format!("failed to encode OpenSSH PEM: {e}")))?
+            .to_string();
+        let pub_openssh = priv_key
+            .public_key()
+            .to_openssh()
+            .map_err(|e| SandboxError::InvalidInput(format!("failed to encode public key: {e}")))?;
+        Ok(Self {
+            public_key_openssh: pub_openssh,
+            private_key_openssh: pem,
+        })
+    }
+
     pub fn from_openssh_private(private_pem: &str) -> Result<Self, SandboxError> {
         let priv_key = PrivateKey::from_openssh(private_pem)
             .map_err(|e| SandboxError::InvalidInput(format!("invalid OpenSSH private key: {e}")))?;
@@ -62,6 +89,20 @@ impl Ed25519Keypair {
 }
 
 /// Resolves per-profile Ed25519 private keys (in OpenSSH PEM format) for employee SSH exec connections.
+pub use russh::keys::PrivateKey as SshPrivateKey;
+
+/// Parses and validates an OpenSSH PEM Ed25519 private key.
+pub fn parse_ed25519_private_key(pem: &str) -> Result<Arc<SshPrivateKey>, SandboxError> {
+    let key = PrivateKey::from_openssh(pem)
+        .map_err(|e| SandboxError::InvalidInput(format!("invalid Ed25519 private key: {e}")))?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(SandboxError::InvalidInput(
+            "profile SSH key must be Ed25519".into(),
+        ));
+    }
+    Ok(Arc::new(key))
+}
+
 #[async_trait]
 pub trait ProfileKeyProvider: Send + Sync {
     async fn private_key_for_profile(&self, profile: &str) -> Result<Arc<PrivateKey>, SandboxError>;
@@ -150,6 +191,14 @@ impl PinHandler {
                     && key.key_data() == self.pinned.key_data()
         )
     }
+
+    fn verify_rekey(
+        &self,
+        previous: &PublicKeyOrCertificate,
+        presented: &PublicKeyOrCertificate,
+    ) -> bool {
+        presented == previous && self.matches_pinned(presented)
+    }
 }
 
 impl client::Handler for PinHandler {
@@ -166,7 +215,7 @@ impl client::Handler for PinHandler {
         &mut self,
         server_key: RekeyServerKey<'_>,
     ) -> Result<bool, Self::Error> {
-        Ok(server_key.presented == server_key.previous && self.matches_pinned(server_key.presented))
+        Ok(self.verify_rekey(server_key.previous, server_key.presented))
     }
 }
 
@@ -201,6 +250,8 @@ pub struct SshSandboxBackend {
     control_caps: Mutex<Option<ControlCaps>>,
     /// Per-profile employee exec session pool.
     exec_sessions: Mutex<HashMap<String, PooledSession>>,
+    /// Profiles already provisioned on the current sandbox control session.
+    provisioned_profiles: Mutex<std::collections::HashSet<String>>,
 }
 
 impl SshSandboxBackend {
@@ -241,7 +292,21 @@ impl SshSandboxBackend {
             control_session: Mutex::new(None),
             control_caps: Mutex::new(None),
             exec_sessions: Mutex::new(HashMap::new()),
+            provisioned_profiles: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    async fn ensure_profile_provisioned(&self, profile: &str) -> Result<(), SandboxError> {
+        if self.provisioned_profiles.lock().await.contains(profile) {
+            return Ok(());
+        }
+        let key = self.profile_keys.private_key_for_profile(profile).await?;
+        let pub_key = key
+            .public_key()
+            .to_openssh()
+            .map_err(|e| SandboxError::InvalidInput(format!("failed to serialize Ed25519 public key: {e}")))?;
+        self.provision(profile, &pub_key).await?;
+        Ok(())
     }
 
     fn russh_client_config() -> Arc<client::Config> {
@@ -711,6 +776,8 @@ impl SshSandboxBackend {
         })
     }
 
+    /// Streams legacy single-line JSON `put` directly onto the SSH channel in 48 KiB
+    /// 3-byte-aligned chunks so peak client RAM stays O(64 KiB) even for 128 MiB artifacts!
     async fn put_legacy<'a>(
         &'a self,
         profile: &'a str,
@@ -718,42 +785,131 @@ impl SshSandboxBackend {
         declared_size: Option<u64>,
         mut reader: BoxAsyncRead<'a>,
     ) -> Result<ArtifactMeta, SandboxError> {
-        let mut data = Vec::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        let handle = self.get_control_handle().await?;
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("open control channel failed: {e}")))?;
+        channel
+            .exec(true, "control")
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("control exec failed: {e}")))?;
+        let (mut read_half, write_half) = channel.split();
+
+        let prof_json = serde_json::to_string(profile)
+            .map_err(|e| SandboxError::InvalidInput(e.to_string()))?;
+        let path_json = serde_json::to_string(relative_path)
+            .map_err(|e| SandboxError::InvalidInput(e.to_string()))?;
+        let prefix = format!(
+            "{{\"action\":\"put\",\"profile\":{prof_json},\"relative_path\":{path_json},\"content_base64\":\""
+        );
+
+        let write_fut = async move {
+            write_half
+                .data_bytes(prefix.into_bytes())
+                .await
+                .map_err(|e| SandboxError::Unavailable(format!("legacy put prefix write failed: {e}")))?;
+
+            let mut hasher = Sha256::new();
+            let mut total: u64 = 0;
+            let mut raw_buf = vec![0u8; 48 * 1024]; // Multiple of 3 -> zero mid-stream padding!
+            let mut carry = Vec::<u8>::with_capacity(3);
+            let mut b64_buf = String::with_capacity(64 * 1024);
+
+            loop {
+                let n = reader.read(&mut raw_buf).await?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > MAX_ARTIFACT_BYTES as u64 {
+                    return Err(SandboxError::InvalidInput(
+                        "artifact exceeds 128 MiB limit".into(),
+                    ));
+                }
+                hasher.update(&raw_buf[..n]);
+
+                let mut slice = &raw_buf[..n];
+                if !carry.is_empty() {
+                    let need = 3 - carry.len();
+                    if slice.len() < need {
+                        carry.extend_from_slice(slice);
+                        continue;
+                    }
+                    carry.extend_from_slice(&slice[..need]);
+                    b64_buf.clear();
+                    base64::engine::general_purpose::STANDARD.encode_string(&carry, &mut b64_buf);
+                    carry.clear();
+                    write_half
+                        .data_bytes(b64_buf.as_bytes().to_vec())
+                        .await
+                        .map_err(|e| SandboxError::Unavailable(format!("legacy put write failed: {e}")))?;
+                    slice = &slice[need..];
+                }
+
+                let aligned = (slice.len() / 3) * 3;
+                if aligned > 0 {
+                    b64_buf.clear();
+                    base64::engine::general_purpose::STANDARD
+                        .encode_string(&slice[..aligned], &mut b64_buf);
+                    write_half
+                        .data_bytes(b64_buf.as_bytes().to_vec())
+                        .await
+                        .map_err(|e| SandboxError::Unavailable(format!("legacy put write failed: {e}")))?;
+                }
+                if aligned < slice.len() {
+                    carry.extend_from_slice(&slice[aligned..]);
+                }
             }
-            if data.len() + n > MAX_ARTIFACT_BYTES {
-                return Err(SandboxError::InvalidInput(
-                    "artifact exceeds 128 MiB limit".into(),
+
+            if !carry.is_empty() {
+                b64_buf.clear();
+                base64::engine::general_purpose::STANDARD.encode_string(&carry, &mut b64_buf);
+                write_half
+                    .data_bytes(b64_buf.as_bytes().to_vec())
+                    .await
+                    .map_err(|e| SandboxError::Unavailable(format!("legacy put tail write failed: {e}")))?;
+            }
+
+            write_half
+                .data_bytes(b"\"}\n".to_vec())
+                .await
+                .map_err(|e| SandboxError::Unavailable(format!("legacy put suffix write failed: {e}")))?;
+            write_half
+                .eof()
+                .await
+                .map_err(|e| SandboxError::Unavailable(format!("legacy put eof failed: {e}")))?;
+
+            if let Some(sz) = declared_size
+                && total != sz
+            {
+                return Err(SandboxError::Integrity(
+                    "declared size does not match uploaded bytes".into(),
                 ));
             }
-            data.extend_from_slice(&buf[..n]);
-        }
-        if let Some(sz) = declared_size
-            && data.len() as u64 != sz
-        {
-            return Err(SandboxError::Integrity(
-                "declared size does not match uploaded bytes".into(),
-            ));
-        }
-        let expected_sha = hex::encode(Sha256::digest(&data));
-        let expected_size = data.len() as u64;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-        drop(data);
+            Ok::<(u64, String, _), SandboxError>((total, hex::encode(hasher.finalize()), write_half))
+        };
 
-        let req = serde_json::to_vec(&json!({
-            "action": "put",
-            "profile": profile,
-            "relative_path": relative_path,
-            "content_base64": b64,
-        }))
-        .map_err(|e| SandboxError::InvalidInput(e.to_string()))?;
-        let resp = self
-            .control_single_rpc(req, MAX_CHUNK_CONTROL_LINE_BYTES)
+        let read_fut = async move {
+            let mut line_buf = Vec::new();
+            let resp = Self::read_ndjson_line(
+                &mut read_half,
+                &mut line_buf,
+                MAX_CHUNK_CONTROL_LINE_BYTES,
+            )
             .await?;
+            while let Some(msg) = read_half.wait().await {
+                if matches!(msg, ChannelMsg::Close) {
+                    break;
+                }
+            }
+            Ok::<Option<Value>, SandboxError>(resp)
+        };
+
+        let ((expected_size, expected_sha, _wh), resp_opt) = tokio::try_join!(write_fut, read_fut)?;
+        let resp = resp_opt.ok_or_else(|| {
+            SandboxError::RemoteError("unexpected EOF awaiting legacy put response".into())
+        })?;
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             let msg = resp
                 .get("error")
@@ -918,19 +1074,196 @@ impl SshSandboxBackend {
         }
     }
 
+    /// Streams legacy single-line JSON `get` directly from SSH frames into `writer`,
+    /// decoding `content_base64` incrementally in 64 KiB base64 chunks so peak client RAM
+    /// stays O(1 MiB) instead of buffering 170 MiB JSON + 128 MiB raw bytes!
     async fn get_legacy<'a>(
         &'a self,
         profile: &'a str,
         relative_path: &'a str,
         mut writer: BoxAsyncWrite<'a>,
     ) -> Result<ArtifactMeta, SandboxError> {
-        let req = serde_json::to_vec(&json!({
+        let handle = self.get_control_handle().await?;
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("open control channel failed: {e}")))?;
+        channel
+            .exec(true, "control")
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("control exec failed: {e}")))?;
+        let (mut read_half, write_half) = channel.split();
+
+        let mut req = serde_json::to_vec(&json!({
             "action": "get",
             "profile": profile,
             "relative_path": relative_path,
         }))
         .map_err(|e| SandboxError::InvalidInput(e.to_string()))?;
-        let resp = self.control_single_rpc(req, MAX_CONTROL_LINE_BYTES).await?;
+        req.push(b'\n');
+        write_half
+            .data_bytes(req)
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("legacy get write failed: {e}")))?;
+        write_half
+            .eof()
+            .await
+            .map_err(|e| SandboxError::Unavailable(format!("legacy get eof failed: {e}")))?;
+
+        // State machine scanning one JSON response line: everything outside the
+        // `"content_base64": "..."` value is accumulated into `meta_json` (replacing the large
+        // base64 payload with `""`), while the base64 bytes stream straight through the decoder!
+        const KEY_MARKER: &[u8] = b"\"content_base64\"";
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ScanState {
+            SearchingKey,
+            AfterKeyWaitColon,
+            AfterColonWaitQuote,
+            InBase64,
+            AfterBase64,
+        }
+
+        let mut state = ScanState::SearchingKey;
+        let mut meta_json: Vec<u8> = Vec::with_capacity(4096);
+        let mut pending: Vec<u8> = Vec::new();
+        let mut b64_carry: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut decode_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut hasher = Sha256::new();
+        let mut total_decoded: u64 = 0;
+        let mut saw_base64 = false;
+        let mut total_line_bytes: usize = 0;
+
+        while let Some(msg) = read_half.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    let bytes = data.as_ref();
+                    let line_slice = match bytes.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &bytes[..pos],
+                        None => bytes,
+                    };
+                    total_line_bytes += line_slice.len();
+                    if total_line_bytes > MAX_CONTROL_LINE_BYTES {
+                        return Err(SandboxError::RemoteError(
+                            "legacy get response exceeded maximum size".into(),
+                        ));
+                    }
+                    pending.extend_from_slice(line_slice);
+
+                    loop {
+                        match state {
+                            ScanState::SearchingKey => {
+                                if let Some(pos) = pending
+                                    .windows(KEY_MARKER.len())
+                                    .position(|w| w == KEY_MARKER)
+                                {
+                                    meta_json.extend_from_slice(&pending[..pos + KEY_MARKER.len()]);
+                                    pending.drain(..pos + KEY_MARKER.len());
+                                    state = ScanState::AfterKeyWaitColon;
+                                } else if pending.len() > KEY_MARKER.len() {
+                                    let flush_len = pending.len() - KEY_MARKER.len();
+                                    if meta_json.len() + flush_len > MAX_CHUNK_CONTROL_LINE_BYTES {
+                                        return Err(SandboxError::RemoteError(
+                                            "legacy get metadata exceeded limit".into(),
+                                        ));
+                                    }
+                                    meta_json.extend_from_slice(&pending[..flush_len]);
+                                    pending.drain(..flush_len);
+                                    break;
+                                } else {
+                                    break;
+                                }
+                            }
+                            ScanState::AfterKeyWaitColon => {
+                                if let Some(pos) = pending.iter().position(|&b| b == b':') {
+                                    meta_json.extend_from_slice(&pending[..=pos]);
+                                    pending.drain(..=pos);
+                                    state = ScanState::AfterColonWaitQuote;
+                                } else {
+                                    break;
+                                }
+                            }
+                            ScanState::AfterColonWaitQuote => {
+                                if let Some(pos) = pending.iter().position(|&b| b == b'"') {
+                                    meta_json.extend_from_slice(&pending[..=pos]);
+                                    pending.drain(..=pos);
+                                    saw_base64 = true;
+                                    state = ScanState::InBase64;
+                                } else {
+                                    break;
+                                }
+                            }
+                            ScanState::InBase64 => {
+                                let close_pos = pending.iter().position(|&b| b == b'"');
+                                let take_len = close_pos.unwrap_or(pending.len());
+                                b64_carry.extend_from_slice(&pending[..take_len]);
+                                pending.drain(..take_len);
+
+                                let decodable = if close_pos.is_some() {
+                                    b64_carry.len()
+                                } else {
+                                    (b64_carry.len() / 4) * 4
+                                };
+                                if decodable > 0 {
+                                    decode_buf.clear();
+                                    base64::engine::general_purpose::STANDARD
+                                        .decode_vec(&b64_carry[..decodable], &mut decode_buf)
+                                        .map_err(|e| {
+                                            SandboxError::Integrity(format!(
+                                                "invalid base64 in legacy get: {e}"
+                                            ))
+                                        })?;
+                                    b64_carry.drain(..decodable);
+                                    total_decoded += decode_buf.len() as u64;
+                                    if total_decoded > MAX_ARTIFACT_BYTES as u64 {
+                                        return Err(SandboxError::Integrity(
+                                            "downloaded artifact exceeded 128 MiB limit".into(),
+                                        ));
+                                    }
+                                    hasher.update(&decode_buf);
+                                    writer.write_all(&decode_buf).await?;
+                                }
+                                if close_pos.is_some() {
+                                    // Consume closing quote and append `"` to meta_json.
+                                    pending.drain(..1);
+                                    meta_json.push(b'"');
+                                    state = ScanState::AfterBase64;
+                                } else {
+                                    break;
+                                }
+                            }
+                            ScanState::AfterBase64 => {
+                                if meta_json.len() + pending.len() > MAX_CHUNK_CONTROL_LINE_BYTES {
+                                    return Err(SandboxError::RemoteError(
+                                        "legacy get trailing metadata exceeded limit".into(),
+                                    ));
+                                }
+                                meta_json.extend_from_slice(&pending);
+                                pending.clear();
+                                break;
+                            }
+                        }
+                    }
+
+                    if bytes.contains(&b'\n') {
+                        break;
+                    }
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if !pending.is_empty() && state != ScanState::InBase64 {
+            meta_json.extend_from_slice(&pending);
+        }
+        while let Some(msg) = read_half.wait().await {
+            if matches!(msg, ChannelMsg::Close) {
+                break;
+            }
+        }
+
+        let resp: Value = serde_json::from_slice(&meta_json).map_err(|e| {
+            SandboxError::RemoteError(format!("invalid JSON in legacy get response: {e}"))
+        })?;
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             let msg = resp
                 .get("error")
@@ -938,24 +1271,21 @@ impl SshSandboxBackend {
                 .unwrap_or("legacy get failed");
             return Err(SandboxError::RemoteError(msg.to_string()));
         }
-        let b64 = resp
-            .get("content_base64")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SandboxError::Integrity("missing content_base64 in legacy get".into()))?;
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| SandboxError::Integrity(format!("invalid base64 in legacy get: {e}")))?;
-        let computed_sha = hex::encode(Sha256::digest(&raw));
+        if !saw_base64 {
+            return Err(SandboxError::Integrity(
+                "missing content_base64 in legacy get".into(),
+            ));
+        }
+        let computed_sha = hex::encode(hasher.finalize());
         let remote_size = resp.get("size").and_then(Value::as_u64).unwrap_or(0);
         let remote_sha = resp
             .get("sha256")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if raw.len() as u64 != remote_size || !remote_sha.eq_ignore_ascii_case(&computed_sha) {
+        if total_decoded != remote_size || !remote_sha.eq_ignore_ascii_case(&computed_sha) {
             return Err(SandboxError::Integrity("legacy get integrity mismatch".into()));
         }
-        writer.write_all(&raw).await?;
         writer.flush().await?;
         Ok(ArtifactMeta {
             profile: profile.to_string(),
@@ -996,6 +1326,10 @@ impl SandboxBackend for SshSandboxBackend {
                 .unwrap_or("provision failed");
             return Err(SandboxError::RemoteError(msg.to_string()));
         }
+        self.provisioned_profiles
+            .lock()
+            .await
+            .insert(profile.to_string());
         Ok(ProvisionedWorkspace {
             profile: resp
                 .get("profile")
@@ -1026,7 +1360,18 @@ impl SandboxBackend for SshSandboxBackend {
             return Err(SandboxError::Cancelled);
         }
 
-        let handle = self.get_exec_handle(profile).await?;
+        self.ensure_profile_provisioned(profile).await?;
+        let handle = match self.get_exec_handle(profile).await {
+            Ok(h) => h,
+            Err(SandboxError::AuthFailed(_) | SandboxError::Unavailable(_)) => {
+                // Sandbox container may have restarted; invalidate cache, re-provision once, and retry!
+                self.provisioned_profiles.lock().await.remove(profile);
+                self.evict_exec_handle(profile).await;
+                self.ensure_profile_provisioned(profile).await?;
+                self.get_exec_handle(profile).await?
+            }
+            Err(e) => return Err(e),
+        };
         let channel = match handle.channel_open_session().await {
             Ok(ch) => ch,
             Err(e) => {
@@ -1175,6 +1520,7 @@ impl SandboxBackend for SshSandboxBackend {
             ));
         }
 
+        self.ensure_profile_provisioned(profile).await?;
         let caps = self.ensure_control_caps().await?;
         let res = if caps.supports_chunked {
             tokio::time::timeout(
@@ -1206,6 +1552,7 @@ impl SandboxBackend for SshSandboxBackend {
         validate_profile_name(profile)?;
         validate_relative_path(relative_path)?;
 
+        self.ensure_profile_provisioned(profile).await?;
         let caps = self.ensure_control_caps().await?;
         let res = if caps.supports_chunked {
             tokio::time::timeout(
@@ -1286,5 +1633,39 @@ impl SandboxBackend for SshSandboxBackend {
             supports_prune: caps.supports_prune,
             max_raw_bytes: caps.max_raw_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::client::Handler;
+
+    #[tokio::test]
+    async fn pin_handler_rejects_wrong_key_and_swapped_rekey() {
+        let kp_a = Ed25519Keypair::generate().unwrap();
+        let kp_b = Ed25519Keypair::generate().unwrap();
+        let pub_a: PublicKey = kp_a.public_key_openssh.parse().unwrap();
+        let pub_b: PublicKey = kp_b.public_key_openssh.parse().unwrap();
+
+        let mut handler = PinHandler {
+            pinned: pub_a.clone(),
+        };
+        let pres_a = PublicKeyOrCertificate::PublicKey {
+            key: pub_a,
+            hash_alg: None,
+        };
+        let pres_b = PublicKeyOrCertificate::PublicKey {
+            key: pub_b,
+            hash_alg: None,
+        };
+
+        assert!(handler.check_server_key(&pres_a).await.unwrap());
+        assert!(!handler.check_server_key(&pres_b).await.unwrap());
+        assert!(handler.verify_rekey(&pres_a, &pres_a));
+        assert!(
+            !handler.verify_rekey(&pres_a, &pres_b),
+            "GHSA-2g9f-8rqf-xc75: changed server host key on rekey MUST be rejected"
+        );
     }
 }

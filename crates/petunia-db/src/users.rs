@@ -59,6 +59,87 @@ impl PetuniaDb {
         row.as_ref().map(parse_user_row).transpose()
     }
 
+    /// Loads encrypted SSH key material for an active user's sandbox profile.
+    pub async fn get_user_ssh_key_by_profile(
+        &self,
+        sandbox_profile: &str,
+    ) -> Result<Option<(String, Option<Vec<u8>>, Option<String>)>, DbError> {
+        let row = sqlx::query(
+            "SELECT email, sandbox_ssh_private_key_enc, sandbox_ssh_public_key
+             FROM users
+             WHERE sandbox_profile = $1 AND status = 'active'",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| {
+            (
+                r.get::<String, _>("email"),
+                r.get::<Option<Vec<u8>>, _>("sandbox_ssh_private_key_enc"),
+                r.get::<Option<String>, _>("sandbox_ssh_public_key"),
+            )
+        }))
+    }
+
+    /// Atomically persists an encrypted SSH keypair for an active user profile only if none exists
+    /// yet, returning the winning durable `(encrypted_private_key, public_key)` pair so concurrent
+    /// workers always converge on one keypair.
+    pub async fn store_user_ssh_key_if_missing(
+        &self,
+        sandbox_profile: &str,
+        encrypted_private_key: &[u8],
+        public_key: &str,
+    ) -> Result<(Vec<u8>, String), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT sandbox_ssh_private_key_enc, sandbox_ssh_public_key
+             FROM users
+             WHERE sandbox_profile = $1 AND status = 'active'
+             FOR UPDATE",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("active user for profile {sandbox_profile}")))?;
+
+        let existing_priv: Option<Vec<u8>> = row.get("sandbox_ssh_private_key_enc");
+        let existing_pub: Option<String> = row.get("sandbox_ssh_public_key");
+        if let (Some(priv_enc), Some(pub_k)) = (existing_priv, existing_pub) {
+            tx.commit().await?;
+            return Ok((priv_enc, pub_k));
+        }
+
+        sqlx::query(
+            "UPDATE users
+             SET sandbox_ssh_private_key_enc = $2,
+                 sandbox_ssh_public_key = $3,
+                 updated_at = now()
+             WHERE sandbox_profile = $1 AND status = 'active'",
+        )
+        .bind(sandbox_profile)
+        .bind(encrypted_private_key)
+        .bind(public_key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((encrypted_private_key.to_vec(), public_key.to_string()))
+    }
+
+    /// Lists all sandbox profiles for active users (used by periodic sandbox TTL prune).
+    pub async fn list_active_sandbox_profiles(&self) -> Result<Vec<String>, DbError> {
+        let profiles: Vec<String> = sqlx::query_scalar(
+            "SELECT sandbox_profile
+             FROM users
+             WHERE status = 'active'
+               AND sandbox_ssh_public_key IS NOT NULL
+             ORDER BY sandbox_profile ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(profiles)
+    }
+
     pub async fn set_user_status(&self, email: &str, status: UserStatus) -> Result<(), DbError> {
         let email = normalize_email(email);
         let res = sqlx::query(

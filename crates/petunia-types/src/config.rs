@@ -36,6 +36,8 @@ pub struct ServerConfig {
     pub graceful_drain_seconds: u64,
     #[serde(default = "default_true")]
     pub embedded_ui_enabled: bool,
+    #[serde(default = "default_catalog_drift_interval")]
+    pub catalog_drift_check_interval_seconds: u64,
 }
 
 fn default_bind_addr() -> String {
@@ -47,6 +49,9 @@ fn default_graceful_drain() -> u64 {
 fn default_true() -> bool {
     true
 }
+fn default_catalog_drift_interval() -> u64 {
+    900
+}
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -55,6 +60,7 @@ impl Default for ServerConfig {
             bind_addr: default_bind_addr(),
             graceful_drain_seconds: default_graceful_drain(),
             embedded_ui_enabled: true,
+            catalog_drift_check_interval_seconds: default_catalog_drift_interval(),
         }
     }
 }
@@ -227,12 +233,18 @@ pub struct SandboxConfig {
     /// Environment variable holding the OpenSSH Ed25519 private key for `petunia-control`.
     #[serde(default = "default_control_key_env")]
     pub control_private_key_env: String,
+    /// Environment variable holding the master secret used to AES-256-GCM encrypt per-user
+    /// sandbox SSH private keys persisted in `users.sandbox_ssh_private_key_enc`.
+    #[serde(default = "default_key_encryption_secret_env")]
+    pub key_encryption_secret_env: String,
     #[serde(default = "default_exec_timeout")]
     pub exec_timeout_seconds: u64,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_seconds: u64,
     #[serde(default = "default_control_timeout")]
     pub control_timeout_seconds: u64,
+    #[serde(default = "default_prune_interval")]
+    pub prune_interval_seconds: u64,
 }
 
 fn default_sandbox_backend() -> String {
@@ -256,11 +268,17 @@ fn default_control_user() -> String {
 fn default_control_key_env() -> String {
     "PETUNIA_SANDBOX_CONTROL_KEY".to_string()
 }
+fn default_key_encryption_secret_env() -> String {
+    "PETUNIA_SANDBOX_KEY_ENCRYPTION_SECRET".to_string()
+}
 fn default_exec_timeout() -> u64 {
     120
 }
 fn default_connect_timeout() -> u64 {
     15
+}
+fn default_prune_interval() -> u64 {
+    3600
 }
 
 impl Default for SandboxConfig {
@@ -274,9 +292,11 @@ impl Default for SandboxConfig {
             pinned_host_public_key: String::new(),
             host_key_env: default_host_key_env(),
             control_private_key_env: default_control_key_env(),
+            key_encryption_secret_env: default_key_encryption_secret_env(),
             exec_timeout_seconds: default_exec_timeout(),
             connect_timeout_seconds: default_connect_timeout(),
             control_timeout_seconds: default_control_timeout(),
+            prune_interval_seconds: default_prune_interval(),
         }
     }
 }
@@ -467,7 +487,7 @@ impl PetuniaConfig {
                 "worker.stream_idle_timeout_seconds must be >= 1".into(),
             ));
         }
-        if self.sandbox.enabled
+        if self.sandbox.is_ssh_enabled()
             && self.sandbox.pinned_host_public_key.trim().is_empty()
             && self.sandbox.host_key_env.trim().is_empty()
         {

@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --chmod=0555 sandbox/profile-shell /usr/local/bin/petunia-profile-shell
 
 FROM python:3.13-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-server sudo \
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server sudo iptables \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --no-create-home --home-dir /nonexistent --shell /bin/sh petunia-control \
     && usermod --password '*' petunia-control \

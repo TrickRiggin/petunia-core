@@ -7,7 +7,8 @@ pub mod naming;
 pub use cache::{CacheLookup, CachedReadValue, ReadCache, ReadCacheKey};
 pub use client::{HttpBoundaryTrace, PetuniaHttpMcpClient, INTERNAL_META_IDEMPOTENCY_KEY};
 pub use naming::{
-    compute_catalog_pin_hash, external_tool_name, strip_locked_arguments_from_schema,
+    compute_catalog_pin_hash, detect_required_locked_keys, external_tool_name,
+    strip_locked_arguments_from_schema, strip_locked_arguments_from_value,
 };
 
 use petunia_types::{
@@ -42,6 +43,14 @@ pub enum McpError {
     Timeout { timeout_secs: u64 },
     #[error("MCP call cancelled")]
     Cancelled,
+    #[error("MCP external tool name collision: '{external_name}' maps to both '{existing_canonical}' and '{new_canonical}'")]
+    NameCollision {
+        external_name: String,
+        existing_canonical: String,
+        new_canonical: String,
+    },
+    #[error("MCP tool '{tool}' requires server-locked argument '{key}', which was not supplied")]
+    MissingLockedArgument { tool: String, key: String },
     #[error("MCP transport error: {0}")]
     Transport(String),
 }
@@ -78,6 +87,9 @@ pub struct RegisteredMcpTool {
     pub read_cache_ttl_seconds: u64,
     pub confirmation_ttl_seconds: u64,
     pub locked_argument_keys: Vec<String>,
+    /// Subset of `locked_argument_keys` actually declared by the upstream tool schema;
+    /// `call_tool` fails closed (`MissingLockedArgument`) if any of these are missing at runtime.
+    pub required_locked_argument_keys: Vec<String>,
 }
 
 impl RegisteredMcpTool {
@@ -145,9 +157,12 @@ impl McpRegistry {
     }
 
     pub fn build_default_reqwest() -> Result<reqwest::Client, McpError> {
+        // Disable redirects on credentialed MCP clients so `Authorization`, `Mcp-Session-Id`,
+        // and `Idempotency-Key` never leak cross-origin and POSTs never silently convert to GETs.
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| McpError::Transport(format!("failed to build reqwest client: {e}")))
     }
@@ -213,7 +228,7 @@ impl McpRegistry {
                 message: format!("tools/list failed: {e}"),
             })?;
 
-        let (registered, pin_hash) = Self::build_catalog(&config, raw_tools);
+        let (registered, pin_hash) = Self::build_catalog(&config, raw_tools)?;
         let count = registered.len();
 
         // Check drift if reconnecting an existing pack.
@@ -232,6 +247,24 @@ impl McpRegistry {
         }
 
         let pack_id = config.id.clone();
+
+        // Fail closed BEFORE mutating state if any external tool name collides with a tool
+        // already registered by another MCP pack!
+        {
+            let map = self.tools_by_external.read().await;
+            for tool in &registered {
+                if let Some(existing) = map.get(&tool.external_name)
+                    && existing.pack_id != pack_id
+                {
+                    return Err(McpError::NameCollision {
+                        external_name: tool.external_name.clone(),
+                        existing_canonical: existing.canonical_tool_id.clone(),
+                        new_canonical: tool.canonical_tool_id.clone(),
+                    });
+                }
+            }
+        }
+
         self.read_cache.clear_for_pack(&pack_id);
         {
             let mut packs = self.packs.write().await;
@@ -257,6 +290,17 @@ impl McpRegistry {
         Ok((count, pin_hash))
     }
 
+    /// Checks catalog pin drift across all currently connected packs (used by periodic server sweep).
+    pub async fn check_all_catalog_drift(&self) -> Vec<(String, Result<bool, McpError>)> {
+        let ids: Vec<String> = self.packs.read().await.keys().cloned().collect();
+        let mut results = Vec::with_capacity(ids.len());
+        for id in ids {
+            let res = self.check_catalog_drift(&id).await;
+            results.push((id, res));
+        }
+        results
+    }
+
     /// Refreshes a pack's tool catalog and returns `Ok(true)` if catalog drift occurred.
     pub async fn check_catalog_drift(&self, pack_id: &str) -> Result<bool, McpError> {
         let pack = self
@@ -273,7 +317,7 @@ impl McpRegistry {
                 timeout_secs: timeout.as_secs(),
             })?
             .map_err(|e| McpError::Transport(e.to_string()))?;
-        let (_reg, new_hash) = Self::build_catalog(&pack.config, raw_tools);
+        let (_reg, new_hash) = Self::build_catalog(&pack.config, raw_tools)?;
         let drifted = new_hash != pack.catalog_pin_hash;
         if drifted {
             warn!(
@@ -286,16 +330,31 @@ impl McpRegistry {
         Ok(drifted)
     }
 
-    fn build_catalog(config: &McpPackConfig, raw_tools: Vec<Tool>) -> (Vec<RegisteredMcpTool>, String) {
+    fn build_catalog(
+        config: &McpPackConfig,
+        raw_tools: Vec<Tool>,
+    ) -> Result<(Vec<RegisteredMcpTool>, String), McpError> {
         let mut out = Vec::with_capacity(raw_tools.len());
         let mut pin_entries = Vec::with_capacity(raw_tools.len());
+        let mut seen_external: HashMap<String, String> = HashMap::with_capacity(raw_tools.len());
 
         for t in raw_tools {
             let upstream_name = t.name.to_string();
             let canonical_tool_id = format!("{}::{}", config.id, upstream_name);
             let external_name = external_tool_name(&config.id, &upstream_name);
+            if let Some(prev_canon) = seen_external.insert(external_name.clone(), canonical_tool_id.clone())
+                && prev_canon != canonical_tool_id
+            {
+                return Err(McpError::NameCollision {
+                    external_name,
+                    existing_canonical: prev_canon,
+                    new_canonical: canonical_tool_id,
+                });
+            }
             let description = t.description.map(|d| d.to_string()).unwrap_or_default();
             let raw_schema = Value::Object(t.input_schema.as_ref().clone());
+            let required_locked_argument_keys =
+                detect_required_locked_keys(&raw_schema, &config.locked_argument_keys);
             let model_input_schema =
                 strip_locked_arguments_from_schema(&raw_schema, &config.locked_argument_keys);
             let schema_hash = canonical_json_sha256(&model_input_schema);
@@ -362,11 +421,12 @@ impl McpRegistry {
                 read_cache_ttl_seconds,
                 confirmation_ttl_seconds,
                 locked_argument_keys: config.locked_argument_keys.clone(),
+                required_locked_argument_keys,
             });
         }
 
         let pin_hash = compute_catalog_pin_hash(&pin_entries);
-        (out, pin_hash)
+        Ok((out, pin_hash))
     }
 
     pub async fn list_tools_for_authority(&self, authority: Authority) -> Vec<RegisteredMcpTool> {
@@ -429,12 +489,30 @@ impl McpRegistry {
 
         // Build final JSON object arguments, stripping any model-supplied attempts to spoof
         // locked keys and unconditionally injecting server-locked values!
+        // Fail closed BEFORE crossing the wire if a locked key declared by the upstream tool
+        // schema is missing from `req.locked_arguments`.
         let mut arg_map: Map<String, Value> = match req.arguments {
             Value::Object(m) => m,
             _ => Map::new(),
         };
         for locked in &tool.locked_argument_keys {
             arg_map.remove(locked);
+        }
+        for req_locked in &tool.required_locked_argument_keys {
+            let Some(val) = req.locked_arguments.get(req_locked) else {
+                return Err(McpError::MissingLockedArgument {
+                    tool: tool.canonical_tool_id.clone(),
+                    key: req_locked.clone(),
+                });
+            };
+            if val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(McpError::MissingLockedArgument {
+                    tool: tool.canonical_tool_id.clone(),
+                    key: req_locked.clone(),
+                });
+            }
+        }
+        for locked in &tool.locked_argument_keys {
             if let Some(val) = req.locked_arguments.get(locked) {
                 arg_map.insert(locked.clone(), val.clone());
             }
@@ -542,26 +620,27 @@ impl McpRegistry {
                     }
                     Ok(Err(service_err)) => {
                         let err_str = service_err.to_string();
-                        let (dispatch_outcome, http_status) = match trace {
-                            Some(HttpBoundaryTrace::NotSent) => (DispatchOutcome::NotSent, None),
-                            Some(HttpBoundaryTrace::HttpStatus(st)) => {
-                                (DispatchOutcome::Responded, Some(st))
+                        let (dispatch_outcome, http_status) = match &service_err {
+                            // ONLY a real JSON-RPC `McpError` returned by the server proves the
+                            // server completed processing and returned a definitive RPC error!
+                            // (`rmcp` already converts dropped SSE streams to `ServiceError::TransportClosed`!)
+                            rmcp::ServiceError::McpError(_) => {
+                                let st = match trace {
+                                    Some(HttpBoundaryTrace::HttpStatus(code)) => Some(code),
+                                    _ => Some(200),
+                                };
+                                (DispatchOutcome::Responded, st)
                             }
-                            Some(HttpBoundaryTrace::Responded) => {
-                                (DispatchOutcome::Responded, Some(200))
-                            }
-                            None => {
-                                // Transport closed before entering HTTP send or JSON-RPC protocol error
-                                // from a server response.
-                                if err_str.contains("McpError") || err_str.contains("code:") {
-                                    (DispatchOutcome::Responded, None)
-                                } else {
-                                    (DispatchOutcome::SentNoResponse, None)
+                            _ => match trace {
+                                Some(HttpBoundaryTrace::NotSent) => (DispatchOutcome::NotSent, None),
+                                Some(HttpBoundaryTrace::HttpStatus(st)) => {
+                                    (DispatchOutcome::Responded, Some(st))
                                 }
-                            }
-                            Some(HttpBoundaryTrace::InFlight | HttpBoundaryTrace::SentNoResponse) => {
-                                (DispatchOutcome::SentNoResponse, None)
-                            }
+                                // `TransportClosed` (including dropped SSE / 202 streams!),
+                                // `InFlight`, `SentNoResponse`, or `None` after an error MUST
+                                // fail closed as `SentNoResponse` -> `reconciliation_required`!
+                                _ => (DispatchOutcome::SentNoResponse, None),
+                            },
                         };
                         McpCallOutcome {
                             pack_id: tool.pack_id.clone(),

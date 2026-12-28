@@ -8,7 +8,8 @@ use petunia_db::transcripts::ToolCallAuditRecord;
 use petunia_db::{PetuniaDb, RecordUsageInput, RunLease};
 use petunia_providers::{collect_turn_stream_bounded, ProviderRegistry, TurnRequest};
 use petunia_types::{
-    canonical_json_sha256, redact_sensitive_text, sanitize_safe_output, sha256_hex, Authority,
+    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text,
+    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets, sha256_hex, Authority,
     CallKind, CallOutcomeStatus, CanonicalMessage, CanonicalRole, ContentBlock, EffectClass,
     NormalizedUsage, PetuniaConfig, RunKind, RunStatus, ToolDefinition, TranscriptRole,
 };
@@ -16,8 +17,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -123,6 +123,106 @@ pub struct SubagentTaskResult {
     pub truncated: bool,
 }
 
+/// Shared concurrent budget reservation coordinator (`SPEC.md` §6.4):
+/// atomically reserves worst-case tokens & cost BEFORE each concurrent child LLM call starts
+/// and reconciles `reserved -> actual` upon completion (or releases on drop/cancel/error!).
+struct BudgetState {
+    spent_tokens: u64,
+    reserved_tokens: u64,
+    max_tokens: u64,
+    spent_cost: Decimal,
+    reserved_cost: Decimal,
+    max_cost: Option<Decimal>,
+}
+
+struct SharedSubagentBudget {
+    inner: Mutex<BudgetState>,
+}
+
+struct BudgetReservation {
+    budget: Arc<SharedSubagentBudget>,
+    reserved_tokens: u64,
+    reserved_cost: Decimal,
+    settled: bool,
+}
+
+impl SharedSubagentBudget {
+    fn new(
+        prior_tokens: u64,
+        max_tokens: u64,
+        prior_cost: Decimal,
+        max_cost: Option<Decimal>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(BudgetState {
+                spent_tokens: prior_tokens,
+                reserved_tokens: 0,
+                max_tokens,
+                spent_cost: prior_cost,
+                reserved_cost: Decimal::ZERO,
+                max_cost,
+            }),
+        }
+    }
+
+    fn try_reserve(
+        self: &Arc<Self>,
+        est_tokens: u64,
+        est_cost: Decimal,
+    ) -> Result<BudgetReservation, &'static str> {
+        let mut st = self.inner.lock().unwrap();
+        let req_toks = est_tokens.max(1);
+        // Reject when remaining token budget is already exhausted OR reserving this call would exceed cap
+        // (allow the very first call on a fresh budget only if its prompt itself fits within cap).
+        if st.spent_tokens.saturating_add(st.reserved_tokens) >= st.max_tokens
+            || st
+                .spent_tokens
+                .saturating_add(st.reserved_tokens)
+                .saturating_add(req_toks)
+                > st.max_tokens
+        {
+            return Err("subagent_token_budget_exceeded");
+        }
+        if let Some(max_c) = st.max_cost {
+            let projected = st.spent_cost + st.reserved_cost + est_cost;
+            if st.spent_cost + st.reserved_cost >= max_c || projected > max_c {
+                return Err("subagent_cost_budget_exceeded");
+            }
+        }
+        st.reserved_tokens = st.reserved_tokens.saturating_add(req_toks);
+        st.reserved_cost += est_cost;
+        Ok(BudgetReservation {
+            budget: self.clone(),
+            reserved_tokens: req_toks,
+            reserved_cost: est_cost,
+            settled: false,
+        })
+    }
+}
+
+impl BudgetReservation {
+    fn settle(mut self, actual_tokens: u64, actual_cost: Option<Decimal>) {
+        self.settled = true;
+        let mut st = self.budget.inner.lock().unwrap();
+        st.reserved_tokens = st.reserved_tokens.saturating_sub(self.reserved_tokens);
+        st.reserved_cost = (st.reserved_cost - self.reserved_cost).max(Decimal::ZERO);
+        st.spent_tokens = st.spent_tokens.saturating_add(actual_tokens);
+        if let Some(c) = actual_cost {
+            st.spent_cost += c.max(Decimal::ZERO);
+        }
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut st = self.budget.inner.lock().unwrap();
+            st.reserved_tokens = st.reserved_tokens.saturating_sub(self.reserved_tokens);
+            st.reserved_cost = (st.reserved_cost - self.reserved_cost).max(Decimal::ZERO);
+        }
+    }
+}
+
 /// Bounded read-only subagent fan-out runner (`SPEC.md` §6.4).
 pub struct SubagentRunner {
     db: PetuniaDb,
@@ -167,6 +267,24 @@ impl SubagentRunner {
                 input.tasks.len()
             ));
         }
+
+        // Fail closed if Postgres budget totals cannot be read (never silently zero spent budget!).
+        let (prior_tokens, prior_cost) = self
+            .db
+            .subagent_usage_totals_for_parent(parent_lease.run_id)
+            .await
+            .map_err(|e| {
+                format!(
+                    "failed to load parent subagent usage budget (fail-closed): {}",
+                    redact_sensitive_text(&e.to_string())
+                )
+            })?;
+        let shared_budget = Arc::new(SharedSubagentBudget::new(
+            prior_tokens,
+            self.config.subagents.max_run_subagent_tokens,
+            prior_cost,
+            self.config.subagents.max_run_subagent_cost_usd,
+        ));
 
         // Build ONE dedicated frozen read-only system prefix shared identically across all
         // sibling children to maximize cross-sibling prompt-cache reuse!
@@ -214,15 +332,6 @@ impl SubagentRunner {
             &prefix_hash[..16]
         ));
 
-        // Seed shared run-wide token budget counter from Postgres so multiple fanouts in one
-        // parent run respect the same total budget!
-        let (prior_tokens, _prior_cost) = self
-            .db
-            .subagent_usage_totals_for_parent(parent_lease.run_id)
-            .await
-            .unwrap_or((0, Decimal::ZERO));
-        let shared_tokens_used = Arc::new(AtomicU64::new(prior_tokens));
-
         let mut join_set: JoinSet<(usize, SubagentTaskResult)> = JoinSet::new();
         let mut task_labels: HashMap<tokio::task::Id, (usize, String)> = HashMap::new();
 
@@ -239,8 +348,7 @@ impl SubagentRunner {
             let allowed = allowed_names.clone();
             let sys_blocks = shared_system_blocks.clone();
             let cache_key = shared_cache_key.clone();
-            let shared_toks = shared_tokens_used.clone();
-            // Child token cascades parent cancellation immediately, while isolated from sibling errors!
+            let budget = shared_budget.clone();
             let child_cancel = parent_cancel.child_token();
             let label_for_meta = task.label.clone();
 
@@ -280,7 +388,7 @@ impl SubagentRunner {
                     allowed,
                     sys_blocks,
                     cache_key,
-                    shared_toks,
+                    budget,
                     task,
                     child_cancel,
                 )
@@ -341,17 +449,20 @@ async fn run_single_subagent(
     providers: Arc<ProviderRegistry>,
     tools: Arc<dyn ToolExecutor>,
     parent_lease: RunLease,
-    authority: Authority,
+    initial_authority: Authority,
     locked_arguments: HashMap<String, Value>,
     read_only_tools: Arc<Vec<ToolDefinition>>,
     allowed_names: Arc<HashSet<String>>,
     system_blocks: Arc<Vec<String>>,
     prompt_cache_key: Arc<String>,
-    shared_tokens_used: Arc<AtomicU64>,
+    shared_budget: Arc<SharedSubagentBudget>,
     task: DelegateReadTaskInput,
     cancel: CancellationToken,
 ) -> SubagentTaskResult {
     let label = task.label.clone();
+    let locked_secrets = collect_locked_secret_values(&locked_arguments);
+    let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
+
     if cancel.is_cancelled() {
         return SubagentTaskResult {
             child_run_id: String::new(),
@@ -369,12 +480,12 @@ async fn run_single_subagent(
         };
     }
 
-    let wall_timeout = Duration::from_secs(config.subagents.wall_timeout_seconds.max(5));
+    let wall_timeout = Duration::from_secs(config.subagents.wall_timeout_seconds.max(1));
     let deadline = Instant::now() + wall_timeout;
     let lease_secs = (config.subagents.wall_timeout_seconds + 30).max(60);
 
     let child_lease = match db
-        .create_subagent_run_fenced(&parent_lease, authority, lease_secs)
+        .create_subagent_run_fenced(&parent_lease, initial_authority, lease_secs)
         .await
     {
         Ok(l) => l,
@@ -390,14 +501,17 @@ async fn run_single_subagent(
                     total_tokens: 0,
                     cost_usd: None,
                 },
-                error: Some(format!("failed to create child run: {e}")),
+                error: Some(format!(
+                    "failed to create child run: {}",
+                    redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs)
+                )),
                 truncated: false,
             };
         }
     };
     let child_run_id_str = child_lease.run_id.to_string();
 
-    let model_spec = match authority {
+    let model_spec = match initial_authority {
         Authority::Executive | Authority::Admin => config.roles.executive.clone(),
         Authority::Employee => config.roles.employee.clone(),
     };
@@ -427,8 +541,8 @@ async fn run_single_subagent(
         };
     };
 
-    let safe_prompt = redact_sensitive_text(&task.prompt);
-    let _ = db
+    let safe_prompt = redact_sensitive_text_with_secrets(&task.prompt, &secret_refs);
+    if let Err(e) = db
         .append_transcript_fenced(
             &child_lease,
             RunKind::Subagent,
@@ -438,7 +552,33 @@ async fn run_single_subagent(
             None,
             Some((safe_prompt.len() / 4).max(1) as i32),
         )
-        .await;
+        .await
+    {
+        let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+        let _ = db
+            .finish_subagent_run_fenced(
+                &child_lease,
+                RunStatus::Failed,
+                0,
+                None,
+                Some(&json!({"error": err_msg})),
+            )
+            .await;
+        return SubagentTaskResult {
+            child_run_id: child_run_id_str,
+            label,
+            status: "failed".into(),
+            summary: String::new(),
+            findings: Vec::new(),
+            usage: SubagentUsageRollup {
+                call_count: 0,
+                total_tokens: 0,
+                cost_usd: None,
+            },
+            error: Some(format!("failed to persist child prompt: {err_msg}")),
+            truncated: false,
+        };
+    }
 
     let mut messages = vec![CanonicalMessage {
         role: CanonicalRole::User,
@@ -452,6 +592,7 @@ async fn run_single_subagent(
         .clamp(1, config.subagents.max_turns.max(1));
     let idle_timeout = Duration::from_secs(config.worker.stream_idle_timeout_seconds.max(1));
 
+    let mut active_authority = initial_authority;
     let mut call_count = 0u32;
     let mut local_tokens = 0u64;
     let mut local_cost = Decimal::ZERO;
@@ -480,59 +621,64 @@ async fn run_single_subagent(
             };
         }
 
-        // Enforce shared parent token & cost budget before each child LLM turn!
-        if shared_tokens_used.load(Ordering::SeqCst) >= config.subagents.max_run_subagent_tokens {
-            let _ = db
-                .finish_subagent_run_fenced(
-                    &child_lease,
-                    RunStatus::Completed,
-                    turn_index,
-                    Some("stopped: shared subagent token budget reached"),
-                    None,
-                )
-                .await;
-            return SubagentTaskResult {
-                child_run_id: child_run_id_str,
-                label,
-                status: "budget_exceeded".into(),
-                summary: "Shared subagent token budget reached before completion.".into(),
-                findings: Vec::new(),
-                usage: SubagentUsageRollup {
-                    call_count,
-                    total_tokens: local_tokens,
-                    cost_usd: has_cost.then_some(local_cost),
-                },
-                error: Some("subagent_token_budget_exceeded".into()),
-                truncated: true,
-            };
-        }
-        if let Some(max_cost) = config.subagents.max_run_subagent_cost_usd
-            && let Ok((_, spent_cost)) = db.subagent_usage_totals_for_parent(parent_lease.run_id).await
-            && spent_cost >= max_cost
-        {
-            let _ = db
-                .finish_subagent_run_fenced(
-                    &child_lease,
-                    RunStatus::Completed,
-                    turn_index,
-                    Some("stopped: shared subagent cost budget reached"),
-                    None,
-                )
-                .await;
-            return SubagentTaskResult {
-                child_run_id: child_run_id_str,
-                label,
-                status: "budget_exceeded".into(),
-                summary: "Shared subagent cost budget reached before completion.".into(),
-                findings: Vec::new(),
-                usage: SubagentUsageRollup {
-                    call_count,
-                    total_tokens: local_tokens,
-                    cost_usd: has_cost.then_some(local_cost),
-                },
-                error: Some("subagent_cost_budget_exceeded".into()),
-                truncated: true,
-            };
+        // Re-check live user status BEFORE spending another child LLM turn!
+        match db.get_user(&parent_lease.user_email).await {
+            Ok(Some(u)) if u.status == petunia_types::UserStatus::Active => {
+                if u.authority.rank() < active_authority.rank() {
+                    active_authority = u.authority;
+                }
+            }
+            Ok(_) => {
+                let _ = db
+                    .finish_subagent_run_fenced(
+                        &child_lease,
+                        RunStatus::Failed,
+                        turn_index,
+                        None,
+                        Some(&json!({"code": "user_disabled"})),
+                    )
+                    .await;
+                return SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "denied".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some("user_disabled".into()),
+                    truncated: false,
+                };
+            }
+            Err(e) => {
+                let msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+                let _ = db
+                    .finish_subagent_run_fenced(
+                        &child_lease,
+                        RunStatus::Failed,
+                        turn_index,
+                        None,
+                        Some(&json!({"code": "user_lookup_failed", "error": msg})),
+                    )
+                    .await;
+                return SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "failed".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(format!("user lookup failed (fail-closed): {msg}")),
+                    truncated: false,
+                };
+            }
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -562,6 +708,55 @@ async fn run_single_subagent(
             };
         }
 
+        // Reserve worst-case turn token & cost budget atomically BEFORE concurrent provider call!
+        let est_input_toks = estimate_turn_input_tokens(&system_blocks, &messages);
+        let est_turn_toks = est_input_toks.saturating_add(u64::from(model_spec.max_output_tokens.min(4096)));
+        let est_usage = NormalizedUsage {
+            usage_status: petunia_types::UsageStatus::Partial,
+            uncached_input_tokens: Some(est_input_toks as i64),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(i64::from(model_spec.max_output_tokens.min(4096))),
+            reasoning_tokens: Some(0),
+            tool_use_prompt_tokens: Some(0),
+            total_tokens: Some(est_turn_toks as i64),
+            cache_write_ttl_split: None,
+            provider_cost_usd: None,
+            raw_usage: None,
+        };
+        let (est_cost_opt, _) = config.pricing.compute_cost(&model_spec.model, &est_usage);
+        let reservation = match shared_budget.try_reserve(
+            est_turn_toks,
+            est_cost_opt.unwrap_or(Decimal::ZERO),
+        ) {
+            Ok(r) => r,
+            Err(code) => {
+                let _ = db
+                    .finish_subagent_run_fenced(
+                        &child_lease,
+                        RunStatus::Completed,
+                        turn_index,
+                        Some("stopped: shared subagent budget reached"),
+                        None,
+                    )
+                    .await;
+                return SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "budget_exceeded".into(),
+                    summary: "Shared subagent budget reached before completion.".into(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(code.into()),
+                    truncated: true,
+                };
+            }
+        };
+
         let req = TurnRequest {
             model: model_spec.clone(),
             prompt_cache_key: (*prompt_cache_key).clone(),
@@ -581,7 +776,8 @@ async fn run_single_subagent(
         let stream = match stream_res {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
-                let safe_err = redact_sensitive_text(&e.to_string());
+                drop(reservation);
+                let safe_err = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
                 let usage = NormalizedUsage::unavailable();
                 let (cost_usd, comp) = config.pricing.compute_cost(&model_spec.model, &usage);
                 let _ = db
@@ -630,6 +826,31 @@ async fn run_single_subagent(
                 };
             }
             Err(_) => {
+                drop(reservation);
+                // Record `ai_usage` even on stream-open timeout (`SPEC.md` §21 / §13)!
+                let usage = NormalizedUsage::unavailable();
+                let (cost_usd, comp) = config.pricing.compute_cost(&model_spec.model, &usage);
+                let _ = db
+                    .record_ai_usage(RecordUsageInput {
+                        run_id: Some(child_lease.run_id),
+                        parent_run_id: Some(parent_lease.run_id),
+                        request_id: Some(&parent_lease.request_id),
+                        user_email: Some(&parent_lease.user_email),
+                        call_kind: CallKind::Subagent,
+                        turn_index: Some(turn_index),
+                        provider: &model_spec.provider,
+                        api_protocol: model_spec.api_protocol,
+                        requested_model: &model_spec.model,
+                        served_model: &model_spec.model,
+                        provider_request_id: None,
+                        status: CallOutcomeStatus::Timeout,
+                        usage: &usage,
+                        cost_usd,
+                        cost_completeness: comp,
+                        latency_ms: Some(started.elapsed().as_millis() as i32),
+                        metadata: &json!({"label": label, "error": "subagent_stream_open_timeout"}),
+                    })
+                    .await;
                 let _ = db
                     .finish_subagent_run_fenced(
                         &child_lease,
@@ -669,11 +890,11 @@ async fn run_single_subagent(
         call_count += 1;
         let call_toks = collected.usage.total_tokens.unwrap_or(0).max(0) as u64;
         local_tokens += call_toks;
-        shared_tokens_used.fetch_add(call_toks, Ordering::SeqCst);
 
         let (cost_usd, comp) = config
             .pricing
             .compute_cost(&collected.served_model, &collected.usage);
+        reservation.settle(call_toks, cost_usd);
         if let Some(c) = cost_usd {
             local_cost += c;
             has_cost = true;
@@ -688,7 +909,7 @@ async fn run_single_subagent(
             CallOutcomeStatus::Completed
         };
 
-        let _ = db
+        if let Err(e) = db
             .record_ai_usage(RecordUsageInput {
                 run_id: Some(child_lease.run_id),
                 parent_run_id: Some(parent_lease.run_id),
@@ -708,7 +929,33 @@ async fn run_single_subagent(
                 latency_ms: Some(started.elapsed().as_millis() as i32),
                 metadata: &json!({"label": label}),
             })
-            .await;
+            .await
+        {
+            let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+            let _ = db
+                .finish_subagent_run_fenced(
+                    &child_lease,
+                    RunStatus::Failed,
+                    turn_index,
+                    None,
+                    Some(&json!({"code": "usage_persist_failed", "error": err_msg})),
+                )
+                .await;
+            return SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "failed".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count,
+                    total_tokens: local_tokens,
+                    cost_usd: has_cost.then_some(local_cost),
+                },
+                error: Some(format!("failed to persist child ai_usage: {err_msg}")),
+                truncated: false,
+            };
+        }
 
         if collected.cancelled {
             let _ = db
@@ -730,7 +977,7 @@ async fn run_single_subagent(
             };
         }
         if let Some(err) = collected.error {
-            let safe_err = redact_sensitive_text(&err.to_string());
+            let safe_err = redact_sensitive_text_with_secrets(&err.to_string(), &secret_refs);
             let _ = db
                 .finish_subagent_run_fenced(
                     &child_lease,
@@ -776,7 +1023,7 @@ async fn run_single_subagent(
             })
             .collect();
 
-        let safe_text = redact_sensitive_text(&collected.text);
+        let safe_text = redact_sensitive_text_with_secrets(&collected.text, &secret_refs);
         let sanitized_blocks: Vec<ContentBlock> = collected
             .blocks
             .iter()
@@ -785,7 +1032,7 @@ async fn run_single_subagent(
                     text,
                     thought_signature,
                 } => ContentBlock::Text {
-                    text: redact_sensitive_text(text),
+                    text: redact_sensitive_text_with_secrets(text, &secret_refs),
                     thought_signature: thought_signature.clone(),
                 },
                 ContentBlock::ToolCall {
@@ -798,7 +1045,7 @@ async fn run_single_subagent(
                     call_id: call_id.clone(),
                     provider_call_id: provider_call_id.clone(),
                     name: name.clone(),
-                    arguments: sanitize_safe_output(arguments),
+                    arguments: sanitize_safe_output_with_secrets(arguments, &secret_refs),
                     thought_signature: thought_signature.clone(),
                 },
                 other => other.clone(),
@@ -811,7 +1058,7 @@ async fn run_single_subagent(
             TranscriptRole::ToolCall
         };
         let blocks_json = serde_json::to_value(&sanitized_blocks).unwrap_or(json!([]));
-        let _ = db
+        if let Err(e) = db
             .append_transcript_fenced(
                 &child_lease,
                 RunKind::Subagent,
@@ -821,15 +1068,42 @@ async fn run_single_subagent(
                 None,
                 Some((blocks_json.to_string().len() / 4).max(1) as i32),
             )
-            .await;
+            .await
+        {
+            let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+            let _ = db
+                .finish_subagent_run_fenced(
+                    &child_lease,
+                    RunStatus::Failed,
+                    turn_index,
+                    None,
+                    Some(&json!({"code": "transcript_persist_failed", "error": err_msg})),
+                )
+                .await;
+            return SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "failed".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count,
+                    total_tokens: local_tokens,
+                    cost_usd: has_cost.then_some(local_cost),
+                },
+                error: Some(format!("failed to persist child transcript: {err_msg}")),
+                truncated: false,
+            };
+        }
 
         if tool_calls.is_empty() {
             let (summary, findings, truncated) = parse_subagent_final_output(
                 &safe_text,
                 &recorded_tool_ids,
                 config.subagents.max_output_bytes,
+                &secret_refs,
             );
-            let _ = db
+            if let Err(e) = db
                 .finish_subagent_run_fenced(
                     &child_lease,
                     RunStatus::Completed,
@@ -837,7 +1111,24 @@ async fn run_single_subagent(
                     Some(&summary),
                     None,
                 )
-                .await;
+                .await
+            {
+                let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+                return SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "failed".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(format!("failed to finalize child run: {err_msg}")),
+                    truncated: false,
+                };
+            }
             return SubagentTaskResult {
                 child_run_id: child_run_id_str,
                 label,
@@ -860,52 +1151,67 @@ async fn run_single_subagent(
             origin: Some(model_spec.origin()),
         });
 
-        // Re-verify live requester status & authority ceiling before dispatching ANY child tool!
-        let live_user = db.get_user(&parent_lease.user_email).await.ok().flatten();
-        let live_disabled = live_user
-            .as_ref()
-            .is_none_or(|u| u.status != petunia_types::UserStatus::Active);
-        let live_authority = live_user
-            .as_ref()
-            .map(|u| {
-                if u.authority.rank() < authority.rank() {
-                    u.authority
-                } else {
-                    authority
-                }
-            })
-            .unwrap_or(Authority::Employee);
-
-        // Dispatch child read-only tools with HARD capability wall at dispatch time too!
-        let child_ctx = ToolExecutionContext {
-            run_id: child_lease.run_id,
-            request_id: parent_lease.request_id.clone(),
-            conversation_id: parent_lease.conversation_id,
-            user_email: parent_lease.user_email.clone(),
-            authority: live_authority,
-            turn_index,
-            lease_owner: child_lease.lease_owner.clone(),
-            lease_epoch: child_lease.lease_epoch,
-            lease: Some(child_lease.clone()),
-            // Subagents NEVER carry or satisfy CONFIRM tokens!
-            confirmed_tokens: HashSet::new(),
-            locked_arguments: locked_arguments.clone(),
-            reserved_effect_claim_id: None,
-        };
-
         let mut result_blocks = Vec::with_capacity(tool_calls.len());
         let mut audits = Vec::with_capacity(tool_calls.len());
+        let mut abort_disabled = false;
+        let mut abort_timed_out = false;
 
         for (call_id, prov_id, name, args) in tool_calls {
             let (canon, eff) = tools.classify_tool(&name).await;
             let unique_tc_id = format!("{}_{}_{}", child_lease.run_id.simple(), turn_index, call_id);
 
-            let outcome = if live_disabled
-                || !allowed_names.contains(&name)
-                || !is_tool_allowed_in_subagent(&name, eff)
-            {
-                // Hard read-only capability wall: explicitly DENY shell_exec, file_write,
-                // delegate_read, and any non-read tool!
+            // Re-verify live requester active status & authority BEFORE EVERY SINGLE TOOL CALL
+            // (failing closed on DB error — never `.ok().flatten()`!).
+            let live_check = match db.get_user(&parent_lease.user_email).await {
+                Ok(Some(u)) if u.status == petunia_types::UserStatus::Active => {
+                    if u.authority.rank() < active_authority.rank() {
+                        active_authority = u.authority;
+                    }
+                    Ok(active_authority)
+                }
+                Ok(_) => {
+                    abort_disabled = true;
+                    Err("requester disabled before child tool dispatch")
+                }
+                Err(_) => {
+                    abort_disabled = true;
+                    Err("failed to verify requester status (fail-closed)")
+                }
+            };
+
+            let child_ctx = ToolExecutionContext {
+                run_id: child_lease.run_id,
+                request_id: parent_lease.request_id.clone(),
+                conversation_id: parent_lease.conversation_id,
+                user_email: parent_lease.user_email.clone(),
+                authority: active_authority,
+                turn_index,
+                lease_owner: child_lease.lease_owner.clone(),
+                lease_epoch: child_lease.lease_epoch,
+                lease: Some(child_lease.clone()),
+                confirmed_tokens: HashSet::new(),
+                locked_arguments: locked_arguments.clone(),
+                reserved_effect_claim_id: None,
+            };
+
+            let outcome = if let Err(reason) = live_check {
+                ToolCallOutcome {
+                    mcp_server: None,
+                    canonical_tool_id: canon,
+                    effect_class: eff,
+                    status: "denied".to_string(),
+                    is_error: true,
+                    output: json!({
+                        "denied": true,
+                        "code": "user_disabled",
+                        "reason": reason,
+                    }),
+                    safe_error: Some(json!({"code": "user_disabled"})),
+                    effect_claim_id: None,
+                    duration_ms: 0,
+                    park_run_status: None,
+                }
+            } else if !allowed_names.contains(&name) || !is_tool_allowed_in_subagent(&name, eff) {
                 ToolCallOutcome {
                     mcp_server: None,
                     canonical_tool_id: canon,
@@ -923,17 +1229,57 @@ async fn run_single_subagent(
                     park_run_status: None,
                 }
             } else {
-                tools
-                    .execute_tool(
-                        &child_ctx,
-                        &ToolCallRequest {
-                            tool_call_id: call_id.clone(),
-                            external_name: name.clone(),
-                            arguments: args.clone(),
-                        },
-                        cancel.clone(),
+                // Bound tool execution strictly by the child's remaining wall-clock deadline!
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    abort_timed_out = true;
+                    ToolCallOutcome {
+                        mcp_server: None,
+                        canonical_tool_id: canon,
+                        effect_class: eff,
+                        status: "failed".to_string(),
+                        is_error: true,
+                        output: json!({"error": "subagent wall timeout exceeded before tool dispatch"}),
+                        safe_error: Some(json!({"code": "subagent_timeout"})),
+                        effect_claim_id: None,
+                        duration_ms: 0,
+                        park_run_status: None,
+                    }
+                } else {
+                    let tool_cancel = cancel.child_token();
+                    match tokio::time::timeout(
+                        rem,
+                        tools.execute_tool(
+                            &child_ctx,
+                            &ToolCallRequest {
+                                tool_call_id: call_id.clone(),
+                                external_name: name.clone(),
+                                arguments: args.clone(),
+                            },
+                            tool_cancel.clone(),
+                        ),
                     )
                     .await
+                    {
+                        Ok(out) => out,
+                        Err(_) => {
+                            tool_cancel.cancel();
+                            abort_timed_out = true;
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon,
+                                effect_class: eff,
+                                status: "failed".to_string(),
+                                is_error: true,
+                                output: json!({"error": "subagent tool execution exceeded wall timeout"}),
+                                safe_error: Some(json!({"code": "subagent_timeout"})),
+                                effect_claim_id: None,
+                                duration_ms: rem.as_millis() as i32,
+                                park_run_status: None,
+                            }
+                        }
+                    }
+                }
             };
 
             let projected = project_and_cap_tool_output(
@@ -956,12 +1302,15 @@ async fn run_single_subagent(
                 mcp_server: outcome.mcp_server,
                 canonical_tool_id: outcome.canonical_tool_id,
                 external_tool_name: name.clone(),
-                arguments: sanitize_safe_output(&args),
+                arguments: sanitize_safe_output_with_secrets(&args, &secret_refs),
                 arguments_sha256: canonical_json_sha256(&args),
                 effect_class: outcome.effect_class,
                 status: outcome.status,
                 safe_output: Some(projected.safe_output.clone()),
-                safe_error: outcome.safe_error.as_ref().map(sanitize_safe_output),
+                safe_error: outcome
+                    .safe_error
+                    .as_ref()
+                    .map(|v| sanitize_safe_output_with_secrets(v, &secret_refs)),
                 harness_offloaded_path: projected.harness_offloaded_path,
                 effect_claim_id: None,
                 duration_ms: Some(outcome.duration_ms),
@@ -977,7 +1326,7 @@ async fn run_single_subagent(
         }
 
         let res_json = serde_json::to_value(&result_blocks).unwrap_or(json!([]));
-        let _ = db
+        if let Err(e) = db
             .commit_tool_batch_fenced(
                 &child_lease,
                 RunKind::Subagent,
@@ -989,7 +1338,85 @@ async fn run_single_subagent(
                 Some((res_json.to_string().len() / 4).max(1) as i32),
                 None,
             )
-            .await;
+            .await
+        {
+            let err_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+            let _ = db
+                .finish_subagent_run_fenced(
+                    &child_lease,
+                    RunStatus::Failed,
+                    turn_index + 1,
+                    None,
+                    Some(&json!({"code": "tool_batch_persist_failed", "error": err_msg})),
+                )
+                .await;
+            return SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "failed".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count,
+                    total_tokens: local_tokens,
+                    cost_usd: has_cost.then_some(local_cost),
+                },
+                error: Some(format!("failed to persist child tool batch: {err_msg}")),
+                truncated: false,
+            };
+        }
+
+        // Abort immediately if the user was disabled mid-subagent (never burn remaining LLM turns!).
+        if abort_disabled {
+            let _ = db
+                .finish_subagent_run_fenced(
+                    &child_lease,
+                    RunStatus::Failed,
+                    turn_index + 1,
+                    None,
+                    Some(&json!({"code": "user_disabled"})),
+                )
+                .await;
+            return SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "denied".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count,
+                    total_tokens: local_tokens,
+                    cost_usd: has_cost.then_some(local_cost),
+                },
+                error: Some("user_disabled".into()),
+                truncated: false,
+            };
+        }
+        if abort_timed_out {
+            let _ = db
+                .finish_subagent_run_fenced(
+                    &child_lease,
+                    RunStatus::Failed,
+                    turn_index + 1,
+                    None,
+                    Some(&json!({"code": "subagent_timeout"})),
+                )
+                .await;
+            return SubagentTaskResult {
+                child_run_id: child_run_id_str,
+                label,
+                status: "timeout".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+                usage: SubagentUsageRollup {
+                    call_count,
+                    total_tokens: local_tokens,
+                    cost_usd: has_cost.then_some(local_cost),
+                },
+                error: Some("subagent wall timeout exceeded during tool execution".into()),
+                truncated: true,
+            };
+        }
 
         messages.push(CanonicalMessage {
             role: CanonicalRole::Tool,
@@ -1025,64 +1452,102 @@ async fn run_single_subagent(
     }
 }
 
+fn estimate_turn_input_tokens(system_blocks: &[String], messages: &[CanonicalMessage]) -> u64 {
+    let sys_bytes: usize = system_blocks.iter().map(|s| s.len()).sum();
+    let msg_bytes: usize = messages
+        .iter()
+        .map(|m| serde_json::to_string(&m.blocks).map(|s| s.len()).unwrap_or(64))
+        .sum();
+    ((sys_bytes + msg_bytes) / 4).max(64) as u64
+}
+
 fn parse_subagent_final_output(
     raw_text: &str,
     fallback_tool_ids: &[String],
     max_bytes: usize,
+    secret_refs: &[&str],
 ) -> (String, Vec<SubagentFinding>, bool) {
+    let max_bytes = max_bytes.max(128);
     let mut truncated = false;
     let trimmed = raw_text.trim();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed)
         && let Some(obj) = val.as_object()
         && let Some(summary_s) = obj.get("summary").and_then(Value::as_str)
     {
-        let mut summary = redact_sensitive_text(summary_s);
-        if summary.len() > max_bytes {
+        let mut summary = redact_sensitive_text_with_secrets(summary_s, secret_refs);
+        let summary_budget = max_bytes / 2;
+        if summary.len() > summary_budget.max(64) && obj.get("findings").is_some() {
+            summary.truncate(floor_char_boundary(&summary, summary_budget.max(64)));
+            truncated = true;
+        } else if summary.len() > max_bytes {
             summary.truncate(floor_char_boundary(&summary, max_bytes));
             truncated = true;
         }
-        let findings: Vec<SubagentFinding> = obj
-            .get("findings")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let claim = redact_sensitive_text(item.get("claim")?.as_str()?);
-                        let tool_call_ids = item
-                            .get("tool_call_ids")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(ToString::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_else(|| fallback_tool_ids.to_vec());
-                        let source_refs = item
-                            .get("source_refs")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(redact_sensitive_text)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some(SubagentFinding {
-                            claim,
-                            tool_call_ids,
-                            source_refs,
-                        })
+
+        let mut remaining_bytes = max_bytes.saturating_sub(summary.len());
+        let mut findings = Vec::new();
+        if let Some(arr) = obj.get("findings").and_then(Value::as_array) {
+            for item in arr {
+                let Some(raw_claim) = item.get("claim").and_then(Value::as_str) else {
+                    continue;
+                };
+                if remaining_bytes < 16 {
+                    truncated = true;
+                    break;
+                }
+                let mut claim = redact_sensitive_text_with_secrets(raw_claim, secret_refs);
+                let tool_call_ids: Vec<String> = item
+                    .get("tool_call_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .take(16)
+                            .map(ToString::to_string)
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .unwrap_or_else(|| fallback_tool_ids.iter().take(16).cloned().collect());
+                let source_refs: Vec<String> = item
+                    .get("source_refs")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .take(16)
+                            .map(|s| redact_sensitive_text_with_secrets(s, secret_refs))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let overhead: usize = tool_call_ids.iter().map(|s| s.len() + 4).sum::<usize>()
+                    + source_refs.iter().map(|s| s.len() + 4).sum::<usize>()
+                    + 32;
+                let max_claim_len = remaining_bytes.saturating_sub(overhead);
+                if max_claim_len == 0 {
+                    truncated = true;
+                    break;
+                }
+                if claim.len() > max_claim_len {
+                    claim.truncate(floor_char_boundary(&claim, max_claim_len));
+                    truncated = true;
+                }
+                let used = claim.len() + overhead;
+                remaining_bytes = remaining_bytes.saturating_sub(used);
+                findings.push(SubagentFinding {
+                    claim,
+                    tool_call_ids,
+                    source_refs,
+                });
+            }
+        }
         return (summary, findings, truncated);
     }
 
-    let mut summary = redact_sensitive_text(trimmed);
-    if summary.len() > max_bytes {
-        summary.truncate(floor_char_boundary(&summary, max_bytes));
+    // Plain-text fallback: budget BOTH summary AND its mirrored finding within `max_bytes`!
+    let mut summary = redact_sensitive_text_with_secrets(trimmed, secret_refs);
+    let half = (max_bytes / 2).max(64);
+    if summary.len() > half {
+        summary.truncate(floor_char_boundary(&summary, half));
         truncated = true;
     }
     let findings = if summary.is_empty() {
@@ -1090,7 +1555,7 @@ fn parse_subagent_final_output(
     } else {
         vec![SubagentFinding {
             claim: summary.clone(),
-            tool_call_ids: fallback_tool_ids.to_vec(),
+            tool_call_ids: fallback_tool_ids.iter().take(16).cloned().collect(),
             source_refs: Vec::new(),
         }]
     };
@@ -1126,5 +1591,40 @@ mod tests {
         assert!(is_tool_allowed_in_subagent(BUILTIN_FILE_LIST, EffectClass::Read));
         assert!(is_tool_allowed_in_subagent(BUILTIN_READ_SKILL, EffectClass::Read));
         assert!(is_tool_allowed_in_subagent("erp_get_record", EffectClass::Read));
+    }
+
+    #[test]
+    fn subagent_output_cap_bounds_both_summary_and_findings() {
+        let huge_findings = json!({
+            "summary": "S".repeat(2000),
+            "findings": [
+                {"claim": "A".repeat(4000), "tool_call_ids": ["t1"], "source_refs": ["r1"]},
+                {"claim": "B".repeat(4000), "tool_call_ids": ["t2"], "source_refs": ["r2"]}
+            ]
+        })
+        .to_string();
+        let (summary, findings, truncated) =
+            parse_subagent_final_output(&huge_findings, &[], 512, &[]);
+        assert!(truncated);
+        let serialized_len = summary.len()
+            + serde_json::to_string(&findings).unwrap().len();
+        assert!(
+            serialized_len <= 700,
+            "combined summary + findings must stay tightly bounded (got {serialized_len})"
+        );
+    }
+
+    #[test]
+    fn concurrent_budget_reservation_prevents_overcommit_and_releases_on_drop() {
+        let budget = Arc::new(SharedSubagentBudget::new(0, 1000, Decimal::ZERO, None));
+        let r1 = budget.try_reserve(600, Decimal::ZERO).unwrap();
+        // Second concurrent sibling reserving 600 MUST be blocked before call starts!
+        assert!(budget.try_reserve(600, Decimal::ZERO).is_err());
+        // Dropping r1 without settling (e.g. timeout/cancel) releases its reservation cleanly!
+        drop(r1);
+        let r2 = budget.try_reserve(600, Decimal::ZERO).unwrap();
+        r2.settle(200, None);
+        // After settling 200 spent, 800 remains!
+        assert!(budget.try_reserve(700, Decimal::ZERO).is_ok());
     }
 }

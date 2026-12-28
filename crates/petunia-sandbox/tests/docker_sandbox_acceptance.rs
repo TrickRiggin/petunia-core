@@ -123,10 +123,10 @@ fn generate_ed25519_keypair(dir: &std::path::Path, name: &str) -> Ed25519Keypair
     Ed25519Keypair::from_openssh_private(&pem).expect("parse generated Ed25519 keypair")
 }
 
-fn current_rss_mib() -> Option<u64> {
+fn peak_rss_mib() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return Some(kb / 1024);
         }
@@ -336,8 +336,7 @@ async fn docker_petunia_sandbox_full_phase2_acceptance() {
         .unwrap();
     assert_eq!(prov_b.workspace, format!("/workspaces/{profile_bob}"));
 
-    // 3. Exact 128 MiB chunked streaming round-trip with bounded RSS!
-    let rss_before = current_rss_mib().unwrap_or(0);
+    // 3. Exact 128 MiB chunked streaming round-trip with bounded TRUE peak RSS (`VmHWM`)!
     let (pattern_reader, sent_sha_cell) = PatternStreamReader::new(MAX_ARTIFACT_BYTES);
     let put_meta = backend
         .put_reader(
@@ -361,11 +360,10 @@ async fn docker_petunia_sandbox_full_phase2_acceptance() {
     assert_eq!(got_bytes, MAX_ARTIFACT_BYTES as u64);
     assert_eq!(got_sha, expected_sha);
     assert_eq!(get_meta.sha256, expected_sha);
-    if let Some(rss_after) = current_rss_mib() {
-        let delta = rss_after.saturating_sub(rss_before);
+    if let Some(hwm_mib) = peak_rss_mib() {
         assert!(
-            delta < 256,
-            "128 MiB chunked streaming must keep RSS bounded (before={rss_before}MiB, after={rss_after}MiB, delta={delta}MiB)"
+            hwm_mib < 96,
+            "128 MiB chunked streaming must keep TRUE peak RSS (VmHWM) well below 128 MiB (observed VmHWM={hwm_mib}MiB)"
         );
     }
 
@@ -516,6 +514,22 @@ async fn docker_petunia_sandbox_full_phase2_acceptance() {
     assert!(report.removed_tmp >= 1);
     assert!(report.removed_inputs >= 1);
 
+    // 8. Live GNU `find` predicate-injection regression (`./-delete` MUST NOT delete `keep.txt`
+    //    and MUST exit non-zero under `set -o pipefail`!).
+    let find_inject = backend
+        .exec_stream(
+            profile_alice,
+            ExecRequest::shell(
+                "set -o pipefail; find -P './-delete' -maxdepth 4 -not -path './.tokens' -not -path './.tokens/*' -printf '%P\\n' | sort | head -n 500",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        find_inject.exit_code, 0,
+        "prefixed './-delete' must fail as non-existent path instead of running GNU find -delete"
+    );
     // Symlink target `keep.txt` MUST still exist intact!
     let (_meta, keep_bytes) = backend.get_bytes(profile_alice, "keep.txt").await.unwrap();
     assert_eq!(keep_bytes, b"KEEP_ME");

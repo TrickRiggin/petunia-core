@@ -82,15 +82,25 @@ pub fn compute_confirmation_token(
     )
 }
 
-/// Extracts `CONFIRM <64-hex-sha256>` tokens strictly from trusted user text (never call on
-/// `ingested_untrusted_external = true` requests or tool outputs!).
+/// Extracts `CONFIRM <64-hex-sha256>` tokens strictly from standalone, unquoted lines in
+/// trusted owner text (never call on `ingested_untrusted_external = true` requests, admin steers,
+/// or tool outputs!). Rejects quoted lines (`>`), fenced code blocks (```` ``` ````), and inline prose.
 pub fn extract_confirmation_tokens(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    for pair in tokens.windows(2) {
-        if pair[0].eq_ignore_ascii_case("CONFIRM") {
-            let candidate = pair[1]
-                .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '"' | '\''));
+    let mut in_code_fence = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() || trimmed.starts_with('>') {
+            continue;
+        }
+        let cleaned_line = trimmed.strip_suffix('.').unwrap_or(trimmed).trim();
+        let parts: Vec<&str> = cleaned_line.split_whitespace().collect();
+        if parts.len() == 2 && parts[0].eq_ignore_ascii_case("CONFIRM") {
+            let candidate = parts[1];
             if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
                 out.insert(candidate.to_ascii_lowercase());
             }
@@ -369,6 +379,24 @@ impl PetuniaDb {
                             effect_claim_id: cid,
                         });
                     }
+                    if input.ownership_mode == OwnershipMode::Engine
+                        && input.effect_class == EffectClass::Irreversible
+                    {
+                        let existing_challenge: Option<PendingConfirmationChallenge> = row
+                            .get::<Option<Value>, _>("confirmation_challenge")
+                            .and_then(|v| serde_json::from_value(v).ok());
+                        if let Some(ch) = existing_challenge
+                            && ch.verify(
+                                &lease.user_email,
+                                input.canonical_tool_id,
+                                input.arguments_sha256,
+                                input.confirmed_tokens,
+                                now_unix,
+                            )
+                        {
+                            confirmation_satisfied_by_existing = true;
+                        }
+                    }
                     if reclaim_claim_id.is_none() {
                         reclaim_claim_id = Some(cid);
                     }
@@ -378,6 +406,24 @@ impl PetuniaDb {
                         && ex_sha == input.arguments_sha256
                         && reclaim_claim_id.is_none()
                     {
+                        if input.ownership_mode == OwnershipMode::Engine
+                            && input.effect_class == EffectClass::Irreversible
+                        {
+                            let existing_challenge: Option<PendingConfirmationChallenge> = row
+                                .get::<Option<Value>, _>("confirmation_challenge")
+                                .and_then(|v| serde_json::from_value(v).ok());
+                            if let Some(ch) = existing_challenge
+                                && ch.verify(
+                                    &lease.user_email,
+                                    input.canonical_tool_id,
+                                    input.arguments_sha256,
+                                    input.confirmed_tokens,
+                                    now_unix,
+                                )
+                            {
+                                confirmation_satisfied_by_existing = true;
+                            }
+                        }
                         reclaim_claim_id = Some(cid);
                     }
                 }
@@ -425,7 +471,6 @@ impl PetuniaDb {
             && input.effect_class == EffectClass::Irreversible
             && !confirmation_satisfied_by_existing
         {
-            let claim_id = format!("ec_{}", Uuid::now_v7().simple());
             let challenge = PendingConfirmationChallenge::new(
                 &lease.user_email,
                 input.canonical_tool_id,
@@ -434,24 +479,48 @@ impl PetuniaDb {
             );
             let ch_json = serde_json::to_value(&challenge)
                 .map_err(|e| DbError::InvalidData(e.to_string()))?;
-            sqlx::query(
-                "INSERT INTO effect_claims (
-                    effect_claim_id, run_id, request_id, effect_key, canonical_tool_id,
-                    arguments_sha256, ownership_mode, is_final_reply, last_worker_id,
-                    last_lease_epoch, status, confirmation_challenge
-                 ) VALUES ($1, $2, $3, $4, $5, $6, 'engine', false, $7, $8, 'pending_confirmation', $9)",
-            )
-            .bind(&claim_id)
-            .bind(lease.run_id)
-            .bind(&lease.request_id)
-            .bind(&effective_key)
-            .bind(input.canonical_tool_id)
-            .bind(input.arguments_sha256)
-            .bind(&lease.lease_owner)
-            .bind(lease.lease_epoch)
-            .bind(&ch_json)
-            .execute(&mut *tx)
-            .await?;
+            let claim_id = if let Some(cid) = reclaim_claim_id {
+                // Existing retryable/failed irreversible claim whose prior confirmation expired:
+                // refresh in place (avoiding SQLSTATE 23505 on `(run_id, effect_key)`).
+                sqlx::query(
+                    "UPDATE effect_claims
+                     SET status = 'pending_confirmation',
+                         confirmation_challenge = $2,
+                         last_worker_id = $3,
+                         last_lease_epoch = $4,
+                         completed_at = NULL,
+                         updated_at = clock_timestamp()
+                     WHERE effect_claim_id = $1",
+                )
+                .bind(&cid)
+                .bind(&ch_json)
+                .bind(&lease.lease_owner)
+                .bind(lease.lease_epoch)
+                .execute(&mut *tx)
+                .await?;
+                cid
+            } else {
+                let cid = format!("ec_{}", Uuid::now_v7().simple());
+                sqlx::query(
+                    "INSERT INTO effect_claims (
+                        effect_claim_id, run_id, request_id, effect_key, canonical_tool_id,
+                        arguments_sha256, ownership_mode, is_final_reply, last_worker_id,
+                        last_lease_epoch, status, confirmation_challenge
+                     ) VALUES ($1, $2, $3, $4, $5, $6, 'engine', false, $7, $8, 'pending_confirmation', $9)",
+                )
+                .bind(&cid)
+                .bind(lease.run_id)
+                .bind(&lease.request_id)
+                .bind(&effective_key)
+                .bind(input.canonical_tool_id)
+                .bind(input.arguments_sha256)
+                .bind(&lease.lease_owner)
+                .bind(lease.lease_epoch)
+                .bind(&ch_json)
+                .execute(&mut *tx)
+                .await?;
+                cid
+            };
 
             tx.commit().await?;
             return Ok(WriteClaimDecision::NeedsConfirmation {
@@ -462,6 +531,7 @@ impl PetuniaDb {
 
         // 4. Durable `credential_lane_guards` check & worst-case unit reservation (in `engine` mode).
         let mut reserved_units = 0i32;
+        let mut stored_guard_key: Option<String> = None;
         if input.ownership_mode == OwnershipMode::Engine
             && let Some(guard_key) = input.guard_key
         {
@@ -509,7 +579,9 @@ impl PetuniaDb {
             }
 
             let new_day: bool = grow.get("new_day");
-            let cur_reserved: i32 = if new_day { 0 } else { grow.get("reserved_units") };
+            // Daily rollover resets `consumed_units` ONLY; unresolved `reserved_units` from
+            // in-flight or reconciliation_required claims MUST stay held across midnight!
+            let cur_reserved: i32 = grow.get("reserved_units");
             let cur_consumed: i32 = if new_day { 0 } else { grow.get("consumed_units") };
             let limit: Option<i32> = grow
                 .get::<Option<i32>, _>("daily_limit_units")
@@ -543,6 +615,7 @@ impl PetuniaDb {
             .execute(&mut *tx)
             .await?;
             reserved_units = units;
+            stored_guard_key = Some(guard_key.to_string());
         }
 
         // 5. Insert or transition `effect_claims` to `'dispatching'` + append immutable attempt row!
@@ -552,6 +625,8 @@ impl PetuniaDb {
                  SET status = 'dispatching',
                      last_worker_id = $2,
                      last_lease_epoch = $3,
+                     guard_key = COALESCE($4, guard_key),
+                     reserved_units = $5,
                      safe_error = NULL,
                      completed_at = NULL,
                      updated_at = clock_timestamp()
@@ -560,6 +635,8 @@ impl PetuniaDb {
             .bind(&cid)
             .bind(&lease.lease_owner)
             .bind(lease.lease_epoch)
+            .bind(stored_guard_key.as_deref())
+            .bind(reserved_units)
             .execute(&mut *tx)
             .await?;
             cid
@@ -569,8 +646,8 @@ impl PetuniaDb {
                 "INSERT INTO effect_claims (
                     effect_claim_id, run_id, request_id, effect_key, canonical_tool_id,
                     arguments_sha256, ownership_mode, is_final_reply, last_worker_id,
-                    last_lease_epoch, status
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'dispatching')",
+                    last_lease_epoch, guard_key, reserved_units, status
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'dispatching')",
             )
             .bind(&cid)
             .bind(lease.run_id)
@@ -582,6 +659,8 @@ impl PetuniaDb {
             .bind(input.effect_class == EffectClass::FinalReply)
             .bind(&lease.lease_owner)
             .bind(lease.lease_epoch)
+            .bind(stored_guard_key.as_deref())
+            .bind(reserved_units)
             .execute(&mut *tx)
             .await?;
             cid
@@ -596,11 +675,13 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
+        // `boundary_crossed_at` stays NULL until transport dispatch actually crosses the wire
+        // (leaving `not_sent` attempts with `boundary_crossed_at IS NULL`!).
         sqlx::query(
             "INSERT INTO effect_claim_attempts (
                 effect_claim_id, attempt_no, worker_id, lease_epoch,
                 idempotency_key, phase, boundary_crossed_at
-             ) VALUES ($1, $2, $3, $4, $1, 'dispatching', clock_timestamp())",
+             ) VALUES ($1, $2, $3, $4, $1, 'claimed', NULL)",
         )
         .bind(&effect_claim_id)
         .bind(next_attempt_no)
@@ -644,17 +725,43 @@ impl PetuniaDb {
         let safe_error = input.safe_error.map(sanitize_safe_output);
         let safe_provider_req_id = input.provider_request_id.and_then(sanitize_receipt_id);
 
-        let (attempt_phase, claim_status) = match input.outcome {
-            ClaimAttemptOutcome::NotSent => ("not_sent", "retryable"),
-            ClaimAttemptOutcome::RespondedSuccess => ("responded", "completed"),
-            ClaimAttemptOutcome::RespondedError { .. } => ("responded", "failed"),
-            ClaimAttemptOutcome::SentNoResponse => ("sent_no_response", "reconciliation_required"),
-            ClaimAttemptOutcome::PartialBatch => ("partial_batch", "reconciliation_required"),
+        let (attempt_phase, claim_status, keep_reserved_on_claim) = match input.outcome {
+            ClaimAttemptOutcome::NotSent => ("not_sent", "retryable", false),
+            ClaimAttemptOutcome::RespondedSuccess => ("responded", "completed", false),
+            ClaimAttemptOutcome::RespondedError { .. } => ("responded", "failed", false),
+            ClaimAttemptOutcome::SentNoResponse => ("sent_no_response", "reconciliation_required", true),
+            ClaimAttemptOutcome::PartialBatch => ("partial_batch", "reconciliation_required", true),
         };
+
+        // Load durable DB-owned guard attribution & reservation units from the locked claim row.
+        let claim_guard_row = sqlx::query(
+            "SELECT guard_key, reserved_units
+             FROM effect_claims
+             WHERE effect_claim_id = $1 AND run_id = $2
+             FOR UPDATE",
+        )
+        .bind(input.effect_claim_id)
+        .bind(lease.run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let db_guard_key: Option<String> = claim_guard_row
+            .as_ref()
+            .and_then(|r| r.get::<Option<String>, _>("guard_key"))
+            .or_else(|| input.guard_key.map(ToString::to_string));
+        let db_reserved_units: i32 = claim_guard_row
+            .as_ref()
+            .map(|r| r.get::<i32, _>("reserved_units"))
+            .filter(|&u| u > 0)
+            .unwrap_or(input.reserved_units);
 
         sqlx::query(
             "UPDATE effect_claim_attempts
              SET phase = $3,
+                 boundary_crossed_at = CASE
+                     WHEN $3 = 'not_sent' THEN NULL
+                     ELSE COALESCE(boundary_crossed_at, clock_timestamp())
+                 END,
                  provider_request_id = COALESCE($4, provider_request_id),
                  receipt_ids = COALESCE($5, receipt_ids),
                  safe_error = COALESCE($6, safe_error),
@@ -670,6 +777,12 @@ impl PetuniaDb {
         .execute(&mut *tx)
         .await?;
 
+        let next_claim_reserved_units = if keep_reserved_on_claim {
+            db_reserved_units
+        } else {
+            0
+        };
+
         sqlx::query(
             "UPDATE effect_claims
              SET status = $2,
@@ -678,6 +791,7 @@ impl PetuniaDb {
                  outbound_message_count = COALESCE($5, outbound_message_count),
                  safe_output = COALESCE($6, safe_output),
                  safe_error = CASE WHEN $2 = 'completed' THEN NULL ELSE COALESCE($7, safe_error) END,
+                 reserved_units = $11,
                  last_worker_id = $8,
                  last_lease_epoch = $9,
                  completed_at = CASE WHEN $2 IN ('completed', 'failed', 'not_executed') THEN clock_timestamp() ELSE completed_at END,
@@ -694,11 +808,12 @@ impl PetuniaDb {
         .bind(&lease.lease_owner)
         .bind(lease.lease_epoch)
         .bind(lease.run_id)
+        .bind(next_claim_reserved_units)
         .execute(&mut *tx)
         .await?;
 
         // Update `credential_lane_guards` atomically when configured!
-        if let Some(guard_key) = input.guard_key {
+        if let Some(guard_key) = db_guard_key.as_deref() {
             let now_unix: i64 =
                 sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM clock_timestamp())::BIGINT")
                     .fetch_one(&mut *tx)
@@ -733,18 +848,23 @@ impl PetuniaDb {
 
                 match input.outcome {
                     ClaimAttemptOutcome::NotSent => {
-                        reserved = (reserved - input.reserved_units).max(0);
+                        reserved = (reserved - db_reserved_units).max(0);
                     }
                     ClaimAttemptOutcome::RespondedSuccess => {
-                        reserved = (reserved - input.reserved_units).max(0);
+                        reserved = (reserved - db_reserved_units).max(0);
                         let actual = input
                             .actual_mutation_units
-                            .unwrap_or(input.reserved_units)
+                            .unwrap_or(db_reserved_units)
                             .max(0);
                         consumed += actual;
                     }
                     ClaimAttemptOutcome::RespondedError { http_status } => {
-                        reserved = (reserved - input.reserved_units).max(0);
+                        reserved = (reserved - db_reserved_units).max(0);
+                        let is_disabled_404 = http_status == Some(404)
+                            && indicates_disabled_account(
+                                safe_output.as_ref(),
+                                safe_error.as_ref(),
+                            );
                         if http_status == Some(409) {
                             conflicts.push(now_unix);
                             let thresh = input.conflict_suspend_threshold.max(1) as usize;
@@ -754,6 +874,13 @@ impl PetuniaDb {
                                     "upstream HTTP 409 conflict threshold ({thresh} in {window}s) reached; operator clear required"
                                 ));
                             }
+                        } else if is_disabled_404 {
+                            // Disabled upstream credential/account reported via 404 -> suspend lane immediately!
+                            breaker_state = "suspended".to_string();
+                            suspended_reason = Some(
+                                "upstream HTTP 404 disabled-account refusal detected; operator clear required"
+                                    .to_string(),
+                            );
                         } else if matches!(http_status, Some(401 | 403)) {
                             refusals.push(now_unix);
                             if refusals.len() >= 3 && breaker_state != "suspended" {
@@ -823,6 +950,8 @@ impl PetuniaDb {
 
     /// Explicit operator reconciliation of a `reconciliation_required` claim (`SPEC.md` §6.3).
     /// Trigger `trg_effect_claims_guard` independently verifies active admin status and evidence.
+    /// Derives `guard_key` and `reserved_units` strictly from the locked `effect_claims` row
+    /// (never trusting caller-supplied guard identity or unit counts).
     #[allow(clippy::too_many_arguments)]
     pub async fn reconcile_claim_admin(
         &self,
@@ -831,7 +960,6 @@ impl PetuniaDb {
         action: ReconciliationAction,
         external_receipt_id: Option<&str>,
         evidence: &str,
-        guard_key_to_settle: Option<(&str, i32)>,
         requeue_run_if_clear: bool,
     ) -> Result<(), DbError> {
         let clean_evidence = redact_sensitive_text(evidence.trim());
@@ -850,7 +978,7 @@ impl PetuniaDb {
 
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT run_id, request_id, status
+            "SELECT run_id, request_id, status, guard_key, reserved_units
              FROM effect_claims
              WHERE effect_claim_id = $1
              FOR UPDATE",
@@ -863,6 +991,8 @@ impl PetuniaDb {
         let run_id: Uuid = row.get("run_id");
         let request_id: String = row.get("request_id");
         let cur_status: String = row.get("status");
+        let db_guard_key: Option<String> = row.get("guard_key");
+        let db_reserved_units: i32 = row.get("reserved_units");
         if cur_status != "reconciliation_required" {
             return Err(DbError::Conflict(format!(
                 "effect_claim {effect_claim_id} is '{cur_status}', not 'reconciliation_required'"
@@ -909,8 +1039,10 @@ impl PetuniaDb {
             .execute(&mut *tx)
             .await?;
 
-            if let Some((guard_key, units)) = guard_key_to_settle {
-                let u = units.max(0);
+            if let Some(guard_key) = db_guard_key.as_deref()
+                && db_reserved_units > 0
+            {
+                let u = db_reserved_units.max(0);
                 match action {
                     ReconciliationAction::ConfirmCompleted => {
                         sqlx::query(
@@ -994,6 +1126,7 @@ impl PetuniaDb {
     }
 
     /// Explicit operator reset of a `suspended` or `open` `credential_lane_guards` breaker.
+    /// Independently re-verifies active admin status against `users` inside the transaction.
     pub async fn clear_credential_lane_guard_admin(
         &self,
         admin: &AdminScope,
@@ -1007,6 +1140,22 @@ impl PetuniaDb {
             ));
         }
         let mut tx = self.pool.begin().await?;
+        let is_active_admin: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM users
+                WHERE email = $1 AND status = 'active' AND authority_rank >= 30
+            )",
+        )
+        .bind(admin.email())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !is_active_admin {
+            return Err(DbError::Forbidden(format!(
+                "operator {} is not an active admin",
+                admin.email()
+            )));
+        }
+
         let updated = sqlx::query(
             "UPDATE credential_lane_guards
              SET breaker_state = 'closed',
@@ -1140,15 +1289,17 @@ impl PetuniaDb {
         Ok(())
     }
 
-    /// Extracts all valid `CONFIRM <sha256>` tokens strictly from trusted user messages
-    /// (`User` rows on non-external requests + `Steer` rows) in this conversation.
+    /// Extracts all valid `CONFIRM <sha256>` tokens strictly from trusted owner messages:
+    /// - `User` rows on non-external (`ingested_untrusted_external = false`) requests by `user_email`
+    /// - `Steer` rows whose `provider_metadata` proves `sender_is_owner == true` AND
+    ///   `sender_email == user_email` (admin steers CANNOT confirm on behalf of the owner!).
     pub async fn load_trusted_confirmation_tokens(
         &self,
         conversation_id: Uuid,
         user_email: &str,
     ) -> Result<HashSet<String>, DbError> {
         let rows = sqlx::query(
-            "SELECT t.role, t.content, req.ingested_untrusted_external
+            "SELECT t.role, t.content, t.provider_metadata, req.ingested_untrusted_external
              FROM transcripts t
              JOIN runs r ON r.run_id = t.run_id
              JOIN requests req ON req.request_id = r.request_id
@@ -1170,6 +1321,17 @@ impl PetuniaDb {
             if role == "user" && untrusted {
                 // External untrusted mail can NEVER satisfy CONFIRM!
                 continue;
+            }
+            if role == "steer" {
+                let meta: Option<Value> = row.get("provider_metadata");
+                let owner_ok = meta.as_ref().is_some_and(|m| {
+                    m.get("sender_is_owner").and_then(Value::as_bool) == Some(true)
+                        && m.get("sender_email").and_then(Value::as_str) == Some(user_email)
+                });
+                if !owner_ok {
+                    // Admin steers or steers lacking owner provenance can NEVER satisfy owner CONFIRM!
+                    continue;
+                }
             }
             let content: Value = row.get("content");
             if let Some(arr) = content.as_array() {
@@ -1204,17 +1366,70 @@ impl PetuniaDb {
         Ok((toks.max(0) as u64, cost))
     }
 
-    /// Reads an active company skill (filtered by `UserScope` authority) or private user skill.
+    /// Reads an active private user skill or authority-gated company skill, honoring the
+    /// frozen version pinned in `conversations.frozen_skills_index` when available and
+    /// selecting the latest active version (`ORDER BY version DESC LIMIT 1`) otherwise.
     pub async fn read_skill_for_user(
         &self,
         scope: &petunia_types::UserScope,
+        conversation_id: Option<Uuid>,
         slug: &str,
     ) -> Result<Option<(String, String, String)>, DbError> {
+        let mut pinned_user_ver: Option<i32> = None;
+        let mut pinned_company_ver: Option<i32> = None;
+
+        if let Some(cid) = conversation_id
+            && let Some(frozen) = sqlx::query_scalar::<_, Option<Value>>(
+                "SELECT frozen_skills_index
+                 FROM conversations
+                 WHERE conversation_id = $1 AND user_email = $2",
+            )
+            .bind(cid)
+            .bind(scope.email())
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten()
+            && let Some(arr) = frozen.as_array()
+        {
+            for item in arr {
+                if item.get("slug").and_then(Value::as_str) == Some(slug)
+                    && let Some(ver) = item.get("version").and_then(Value::as_i64)
+                {
+                    match item.get("scope").and_then(Value::as_str) {
+                        Some("user") => pinned_user_ver = Some(ver as i32),
+                        Some("company") => pinned_company_ver = Some(ver as i32),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         // Check private user skill first, then company skill gated by min_authority_rank.
-        if let Some(row) = sqlx::query(
+        if let Some(ver) = pinned_user_ver {
+            if let Some(row) = sqlx::query(
+                "SELECT slug, description, body_markdown
+                 FROM user_skills
+                 WHERE user_email = $1 AND slug = $2 AND version = $3 AND active = true
+                 LIMIT 1",
+            )
+            .bind(scope.email())
+            .bind(slug)
+            .bind(ver)
+            .fetch_optional(&self.pool)
+            .await?
+            {
+                return Ok(Some((
+                    row.get("slug"),
+                    row.get("description"),
+                    row.get("body_markdown"),
+                )));
+            }
+        } else if let Some(row) = sqlx::query(
             "SELECT slug, description, body_markdown
              FROM user_skills
-             WHERE user_email = $1 AND slug = $2 AND active = true",
+             WHERE user_email = $1 AND slug = $2 AND active = true
+             ORDER BY version DESC
+             LIMIT 1",
         )
         .bind(scope.email())
         .bind(slug)
@@ -1228,10 +1443,31 @@ impl PetuniaDb {
             )));
         }
 
-        if let Some(row) = sqlx::query(
+        if let Some(ver) = pinned_company_ver {
+            if let Some(row) = sqlx::query(
+                "SELECT slug, description, body_markdown
+                 FROM company_skills
+                 WHERE slug = $1 AND version = $2 AND active = true AND min_authority_rank <= $3
+                 LIMIT 1",
+            )
+            .bind(slug)
+            .bind(ver)
+            .bind(scope.authority().rank())
+            .fetch_optional(&self.pool)
+            .await?
+            {
+                return Ok(Some((
+                    row.get("slug"),
+                    row.get("description"),
+                    row.get("body_markdown"),
+                )));
+            }
+        } else if let Some(row) = sqlx::query(
             "SELECT slug, description, body_markdown
              FROM company_skills
-             WHERE slug = $1 AND active = true AND min_authority_rank <= $2",
+             WHERE slug = $1 AND active = true AND min_authority_rank <= $2
+             ORDER BY version DESC
+             LIMIT 1",
         )
         .bind(slug)
         .bind(scope.authority().rank())
@@ -1265,13 +1501,25 @@ impl PetuniaDb {
         Ok(count)
     }
 
-    /// Re-queues a `waiting_confirmation` run cleanly once the user replies with `CONFIRM <sha256>`.
+    /// Re-queues a `waiting_confirmation` run cleanly once the active owner replies with `CONFIRM <sha256>`.
     pub async fn resume_waiting_confirmation_run(
         &self,
         run_id: Uuid,
         user_email: &str,
         confirmation_message: &str,
     ) -> Result<i64, DbError> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE email = $1 AND status = 'active')",
+        )
+        .bind(user_email)
+        .fetch_one(&self.pool)
+        .await?;
+        if !active {
+            return Err(DbError::Forbidden(format!(
+                "user {user_email} is not active"
+            )));
+        }
+
         let sig_id = self
             .enqueue_signal(
                 run_id,
@@ -1311,6 +1559,25 @@ impl PetuniaDb {
         tx.commit().await?;
         Ok(sig_id)
     }
+}
+
+fn indicates_disabled_account(safe_output: Option<&Value>, safe_error: Option<&Value>) -> bool {
+    for val in [safe_output, safe_error].into_iter().flatten() {
+        if val.get("disabled_account").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        let s = val.to_string().to_ascii_lowercase();
+        if s.contains("account_disabled")
+            || s.contains("account disabled")
+            || s.contains("user disabled")
+            || s.contains("deactivated")
+            || s.contains("account locked")
+            || s.contains("suspended account")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Ensures `RunKind` import stays wired for subagent transcript checks.

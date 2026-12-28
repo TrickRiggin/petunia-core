@@ -39,9 +39,37 @@ ROOT = Path("/opt/petunia/rootfs/workspaces")
 TEMPLATE = Path("/opt/petunia/rootfs")
 KEYS = Path("/etc/ssh/authorized_keys")
 MAX_BYTES = 128 * 1024 * 1024
+PROFILE_QUOTA_BYTES = int(os.environ.get("PETUNIA_SANDBOX_PROFILE_QUOTA_BYTES", str(512 * 1024 * 1024)))
 CHUNK_BYTES = 1024 * 1024
 MAX_CHUNK_LINE_BYTES = 2 * 1024 * 1024
 PROFILE_RE = re.compile(r"employee-[0-9a-f]{20}\Z")
+
+
+def _dir_usage_bytes_nofollow(dir_fd: int, max_depth: int = 12) -> int:
+    total = 0
+    if max_depth <= 0:
+        return 0
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+        elif stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                total += _dir_usage_bytes_nofollow(child_fd, max_depth - 1)
+            finally:
+                os.close(child_fd)
+    return total
 
 
 def profile_name(value: object) -> str:
@@ -223,10 +251,16 @@ def legacy_artifact(request: dict, profile: str) -> dict:
             raise ValueError("Invalid base64 content.") from exc
         if len(data) > MAX_BYTES:
             raise ValueError("Artifact exceeds the 128 MiB limit.")
-    directory, uid, gid = _workspace_fd(profile)
+    workspace_root_fd, uid, gid = _workspace_fd(profile)
+    directory = None
     try:
         _drop_privileges(uid, gid)
-        directory = _open_parent_dir_fd(directory, parts[:-1], create=putting)
+        if putting:
+            assert data is not None
+            current_usage = _dir_usage_bytes_nofollow(workspace_root_fd)
+            if current_usage + len(data) > PROFILE_QUOTA_BYTES:
+                raise ValueError("Workspace disk quota exceeded.")
+        directory = _open_parent_dir_fd(os.dup(workspace_root_fd), parts[:-1], create=putting)
         name = parts[-1]
         if putting:
             assert data is not None
@@ -284,7 +318,9 @@ def legacy_artifact(request: dict, profile: str) -> dict:
                 "content_base64": base64.b64encode(data).decode("ascii"),
             }
     finally:
-        os.close(directory)
+        if directory is not None:
+            os.close(directory)
+        os.close(workspace_root_fd)
 
 
 def chunked_put(request: dict, profile: str) -> dict:
@@ -294,10 +330,14 @@ def chunked_put(request: dict, profile: str) -> dict:
         if type(declared_size) is not int or declared_size < 0 or declared_size > MAX_BYTES:
             raise ValueError("Invalid declared artifact size.")
 
-    directory, uid, gid = _workspace_fd(profile)
+    workspace_root_fd, uid, gid = _workspace_fd(profile)
+    directory = None
     try:
         _drop_privileges(uid, gid)
-        directory = _open_parent_dir_fd(directory, parts[:-1], create=True)
+        current_usage = _dir_usage_bytes_nofollow(workspace_root_fd)
+        if declared_size is not None and current_usage + declared_size > PROFILE_QUOTA_BYTES:
+            raise ValueError("Workspace disk quota exceeded.")
+        directory = _open_parent_dir_fd(os.dup(workspace_root_fd), parts[:-1], create=True)
         name = parts[-1]
         temporary = ".petunia-upload-" + secrets.token_hex(16)
         fd = os.open(
@@ -339,6 +379,8 @@ def chunked_put(request: dict, profile: str) -> dict:
                         total += len(raw)
                         if total > MAX_BYTES:
                             raise ValueError("Artifact exceeds the 128 MiB limit.")
+                        if current_usage + total > PROFILE_QUOTA_BYTES:
+                            raise ValueError("Workspace disk quota exceeded.")
                         output.write(raw)
                         hasher.update(raw)
                     elif act == "put_end":
@@ -383,7 +425,9 @@ def chunked_put(request: dict, profile: str) -> dict:
             "sha256": digest,
         }
     finally:
-        os.close(directory)
+        if directory is not None:
+            os.close(directory)
+        os.close(workspace_root_fd)
 
 
 def chunked_get(request: dict, profile: str) -> None:
@@ -530,6 +574,8 @@ def prune(request: dict, profile: str) -> dict:
             "removed_tokens": removed_tokens,
             "removed_tmp": removed_tmp + removed_uploads,
             "removed_inputs": removed_inputs,
+            "workspace_bytes": _dir_usage_bytes_nofollow(directory),
+            "profile_quota_bytes": PROFILE_QUOTA_BYTES,
         }
     finally:
         os.close(directory)
@@ -557,6 +603,7 @@ def main() -> int:
                     "prune": True,
                     "max_raw": MAX_BYTES,
                     "chunk_bytes": CHUNK_BYTES,
+                    "profile_quota_bytes": PROFILE_QUOTA_BYTES,
                 }
             )
             return 0

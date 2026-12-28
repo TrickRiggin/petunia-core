@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub mod crypto;
 pub mod mock;
 pub mod ssh;
 
+pub use crypto::{decrypt_profile_private_key, encrypt_profile_private_key};
 pub use mock::MockSandboxBackend;
 pub use ssh::{
-    Ed25519Keypair, ProfileKeyProvider, SshSandboxBackend, SshSandboxConfig,
-    StaticProfileKeyProvider,
+    parse_ed25519_private_key, Ed25519Keypair, ProfileKeyProvider, SshPrivateKey,
+    SshSandboxBackend, SshSandboxConfig, StaticProfileKeyProvider,
 };
 
 use async_trait::async_trait;
