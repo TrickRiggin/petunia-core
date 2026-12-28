@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use async_trait::async_trait;
+use petunia_db::RunLease;
 use petunia_types::{sanitize_safe_output, sha256_hex, Authority, EffectClass, ToolDefinition};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -16,6 +18,12 @@ pub struct ToolExecutionContext {
     pub turn_index: i32,
     pub lease_owner: String,
     pub lease_epoch: i64,
+    /// Active run lease for fenced claim/subagent DB writes inside `CompositeToolExecutor`.
+    pub lease: Option<RunLease>,
+    /// Verified `CONFIRM <sha256>` tokens extracted strictly from trusted user/steer messages.
+    pub confirmed_tokens: HashSet<String>,
+    /// Server-side locked arguments (e.g., opaque `context_handle`), never authored by the model.
+    pub locked_arguments: HashMap<String, Value>,
     /// Pre-reserved `effect_claims.effect_claim_id` (set atomically for `EffectClass::FinalReply`).
     pub reserved_effect_claim_id: Option<String>,
 }

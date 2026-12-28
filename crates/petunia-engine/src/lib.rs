@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod compaction;
+pub mod composite_tools;
 pub mod executor;
 pub mod prefix;
+pub mod subagent;
 pub mod tools;
 pub mod worker;
 
 pub use compaction::*;
+pub use composite_tools::*;
 pub use executor::*;
 pub use prefix::*;
+pub use subagent::*;
 pub use tools::*;
 pub use worker::*;
 

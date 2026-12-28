@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::authority::{Authority, EffectClass, OwnershipMode};
 use crate::message::ModelSpec;
 use crate::pricing::PricingTable;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -205,6 +207,204 @@ pub struct AuxiliaryModelConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    /// `"disabled"` (default when omitted) or `"ssh_chroot"`.
+    #[serde(default = "default_sandbox_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_sandbox_host")]
+    pub host: String,
+    #[serde(default = "default_sandbox_port")]
+    pub port: u16,
+    #[serde(default = "default_control_user")]
+    pub control_username: String,
+    /// Optional inline pinned `ssh-ed25519 AAAA...` host public key (or set via `host_key_env`).
+    #[serde(default)]
+    pub pinned_host_public_key: String,
+    #[serde(default = "default_host_key_env")]
+    pub host_key_env: String,
+    /// Environment variable holding the OpenSSH Ed25519 private key for `petunia-control`.
+    #[serde(default = "default_control_key_env")]
+    pub control_private_key_env: String,
+    #[serde(default = "default_exec_timeout")]
+    pub exec_timeout_seconds: u64,
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_seconds: u64,
+    #[serde(default = "default_control_timeout")]
+    pub control_timeout_seconds: u64,
+}
+
+fn default_sandbox_backend() -> String {
+    "disabled".to_string()
+}
+fn default_host_key_env() -> String {
+    "PETUNIA_SANDBOX_HOST_KEY".to_string()
+}
+fn default_control_timeout() -> u64 {
+    300
+}
+fn default_sandbox_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_sandbox_port() -> u16 {
+    22
+}
+fn default_control_user() -> String {
+    "petunia-control".to_string()
+}
+fn default_control_key_env() -> String {
+    "PETUNIA_SANDBOX_CONTROL_KEY".to_string()
+}
+fn default_exec_timeout() -> u64 {
+    120
+}
+fn default_connect_timeout() -> u64 {
+    15
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_sandbox_backend(),
+            enabled: false,
+            host: default_sandbox_host(),
+            port: default_sandbox_port(),
+            control_username: default_control_user(),
+            pinned_host_public_key: String::new(),
+            host_key_env: default_host_key_env(),
+            control_private_key_env: default_control_key_env(),
+            exec_timeout_seconds: default_exec_timeout(),
+            connect_timeout_seconds: default_connect_timeout(),
+            control_timeout_seconds: default_control_timeout(),
+        }
+    }
+}
+
+impl SandboxConfig {
+    pub fn is_ssh_enabled(&self) -> bool {
+        self.enabled || self.backend.eq_ignore_ascii_case("ssh_chroot")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolPolicyOverride {
+    #[serde(default)]
+    pub effect_class: Option<EffectClass>,
+    #[serde(default)]
+    pub min_authority: Option<Authority>,
+    #[serde(default)]
+    pub read_cache_ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub mutation_units: Option<i32>,
+    #[serde(default)]
+    pub confirmation_ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpPackConfig {
+    pub id: String,
+    pub url: String,
+    /// Optional environment variable holding the raw bearer token (without `"Bearer "` prefix).
+    #[serde(default, alias = "token_env")]
+    pub bearer_token_env: Option<String>,
+    #[serde(default = "default_ownership_engine", alias = "receipt_mode")]
+    pub ownership_mode: OwnershipMode,
+    /// Optional credential lane guard key (`credential_lane_guards.guard_key`).
+    #[serde(default)]
+    pub guard_key: Option<String>,
+    #[serde(default)]
+    pub daily_limit_units: Option<i32>,
+    #[serde(default = "default_conflict_suspend_threshold")]
+    pub conflict_suspend_threshold: u32,
+    #[serde(default = "default_conflict_window_seconds")]
+    pub conflict_window_seconds: u64,
+    #[serde(default = "default_mcp_timeout_seconds", alias = "tool_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_mcp_max_response_bytes")]
+    pub max_json_response_bytes: usize,
+    /// Server-side locked argument keys stripped from the model-facing schema and injected
+    /// strictly by the harness (e.g., `["context_handle"]`).
+    #[serde(default)]
+    pub locked_argument_keys: Vec<String>,
+    /// Per-upstream-tool policy overrides. Unknown tools default to `EffectClass::Write`.
+    #[serde(default)]
+    pub tool_overrides: BTreeMap<String, McpToolPolicyOverride>,
+}
+
+fn default_ownership_engine() -> OwnershipMode {
+    OwnershipMode::Engine
+}
+fn default_conflict_suspend_threshold() -> u32 {
+    2
+}
+fn default_conflict_window_seconds() -> u64 {
+    600
+}
+fn default_mcp_timeout_seconds() -> u64 {
+    300
+}
+fn default_mcp_max_response_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_children", alias = "max_children_per_call")]
+    pub max_children: usize,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default = "default_subagent_max_turns")]
+    pub max_turns: u32,
+    #[serde(default = "default_subagent_timeout_secs", alias = "max_wall_seconds")]
+    pub wall_timeout_seconds: u64,
+    #[serde(default = "default_subagent_max_output_bytes")]
+    pub max_output_bytes: usize,
+    /// Optional total USD budget cap across all subagent calls in a single parent run.
+    #[serde(default)]
+    pub max_run_subagent_cost_usd: Option<rust_decimal::Decimal>,
+    /// Optional total token budget cap across all subagent calls in a single parent run.
+    #[serde(default = "default_subagent_max_tokens")]
+    pub max_run_subagent_tokens: u64,
+}
+
+fn default_max_children() -> usize {
+    5
+}
+fn default_max_concurrency() -> usize {
+    4
+}
+fn default_subagent_max_turns() -> u32 {
+    12
+}
+fn default_subagent_timeout_secs() -> u64 {
+    180
+}
+fn default_subagent_max_output_bytes() -> usize {
+    32_768
+}
+fn default_subagent_max_tokens() -> u64 {
+    500_000
+}
+
+impl Default for SubagentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_children: default_max_children(),
+            max_concurrency: default_max_concurrency(),
+            max_turns: default_subagent_max_turns(),
+            wall_timeout_seconds: default_subagent_timeout_secs(),
+            max_output_bytes: default_subagent_max_output_bytes(),
+            max_run_subagent_cost_usd: None,
+            max_run_subagent_tokens: default_subagent_max_tokens(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PetuniaConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -214,6 +414,12 @@ pub struct PetuniaConfig {
     pub worker: WorkerConfig,
     #[serde(default)]
     pub compaction: CompactionConfig,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub subagents: SubagentConfig,
+    #[serde(default, alias = "mcp_servers")]
+    pub mcp_packs: Vec<McpPackConfig>,
     pub roles: RolesModelConfig,
     pub auxiliary: AuxiliaryModelConfig,
     #[serde(default)]
@@ -260,6 +466,45 @@ impl PetuniaConfig {
             return Err(ConfigError::Validation(
                 "worker.stream_idle_timeout_seconds must be >= 1".into(),
             ));
+        }
+        if self.sandbox.enabled
+            && self.sandbox.pinned_host_public_key.trim().is_empty()
+            && self.sandbox.host_key_env.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "sandbox.pinned_host_public_key or sandbox.host_key_env is required when sandbox is enabled".into(),
+            ));
+        }
+        if self.subagents.max_children == 0 || self.subagents.max_children > 5 {
+            return Err(ConfigError::Validation(
+                "subagents.max_children must be between 1 and 5".into(),
+            ));
+        }
+        let mut pack_ids = std::collections::HashSet::new();
+        for pack in &self.mcp_packs {
+            if pack.id.trim().is_empty()
+                || !pack
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid mcp_packs.id '{}'",
+                    pack.id
+                )));
+            }
+            if !pack_ids.insert(pack.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate mcp_packs.id '{}'",
+                    pack.id
+                )));
+            }
+            if pack.timeout_seconds == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "mcp_packs[{}].timeout_seconds must be >= 1",
+                    pack.id
+                )));
+            }
         }
         Ok(())
     }

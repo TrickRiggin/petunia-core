@@ -1,0 +1,1253 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::subagent::{
+    delegate_read_tool_definition, DelegateReadInput, SubagentRunner, BUILTIN_FILE_LIST,
+    BUILTIN_FILE_READ, BUILTIN_FILE_WRITE, BUILTIN_READ_SKILL, BUILTIN_SHELL_EXEC,
+    DELEGATE_READ_TOOL_NAME,
+};
+use crate::tools::{ToolCallOutcome, ToolCallRequest, ToolExecutionContext, ToolExecutor};
+use async_trait::async_trait;
+use petunia_db::{
+    ClaimAttemptOutcome, FinalizeWriteClaimInput, PetuniaDb, PrepareWriteClaimInput,
+    WriteClaimDecision,
+};
+use petunia_mcp::{DispatchOutcome, McpCallRequest, McpRegistry, RegisteredMcpTool};
+use petunia_sandbox::{validate_relative_path, ExecRequest, SandboxBackend};
+use petunia_types::{
+    canonical_json_sha256, redact_sensitive_text, sandbox_profile_for_email, sanitize_receipt_id,
+    sanitize_safe_output, wrap_untrusted_content, Authority, EffectClass, OwnershipMode,
+    PetuniaConfig, RunStatus, ToolDefinition, UserScope,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Unified production `ToolExecutor` wiring together:
+/// 1. Isolated sandbox built-ins (`shell_exec`, `file_read`, `file_list`, `file_write`) + large-output offloading.
+/// 2. Scoped progressive-disclosure skill loading (`read_skill`).
+/// 3. Bounded read-only subagent fan-out (`delegate_read`).
+/// 4. Multi-MCP Streamable HTTP packs (`McpRegistry`) routed through the full Hybrid
+///    `effect_claims` + `effect_claim_attempts` + `CONFIRM <sha256>` + `credential_lane_guards`
+///    + `broker_passthrough` state machine (`SPEC.md` §§6.3, 6.4, 7.1, 7.2).
+pub struct CompositeToolExecutor {
+    db: PetuniaDb,
+    config: Arc<PetuniaConfig>,
+    sandbox: Option<Arc<dyn SandboxBackend>>,
+    mcp: Arc<McpRegistry>,
+    subagents: Option<Arc<SubagentRunner>>,
+}
+
+impl CompositeToolExecutor {
+    pub fn new(
+        db: PetuniaDb,
+        config: Arc<PetuniaConfig>,
+        sandbox: Option<Arc<dyn SandboxBackend>>,
+        mcp: Arc<McpRegistry>,
+        subagents: Option<Arc<SubagentRunner>>,
+    ) -> Self {
+        Self {
+            db,
+            config,
+            sandbox,
+            mcp,
+            subagents,
+        }
+    }
+
+    /// Creates a read-only self-reference adapter for `SubagentRunner` (without circular `Arc` leaks).
+    fn as_child_executor(&self) -> Arc<dyn ToolExecutor> {
+        Arc::new(CompositeToolExecutor {
+            db: self.db.clone(),
+            config: self.config.clone(),
+            sandbox: self.sandbox.clone(),
+            mcp: self.mcp.clone(),
+            // Never allow subagents to nest further subagents (max_depth = 1)!
+            subagents: None,
+        })
+    }
+
+    async fn execute_sandbox_shell(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        cancel: CancellationToken,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(sandbox) = &self.sandbox else {
+            return fail_closed_sandbox(BUILTIN_SHELL_EXEC, EffectClass::Write);
+        };
+        let Some(command) = call.arguments.get("command").and_then(Value::as_str) else {
+            return ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: BUILTIN_SHELL_EXEC.into(),
+                effect_class: EffectClass::Write,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing string 'command' argument"}),
+                safe_error: Some(json!({"code": "invalid_arguments"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let timeout_secs = call
+            .arguments
+            .get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.config.sandbox.exec_timeout_seconds)
+            .clamp(1, self.config.sandbox.exec_timeout_seconds.max(1));
+        let profile = sandbox_profile_for_email(&ctx.user_email);
+        let mut req = ExecRequest::shell(command);
+        req.timeout = Duration::from_secs(timeout_secs);
+
+        match sandbox.exec_stream(&profile, req, cancel).await {
+            Ok(res) => {
+                let stdout = redact_sensitive_text(&String::from_utf8_lossy(&res.stdout));
+                let stderr = redact_sensitive_text(&String::from_utf8_lossy(&res.stderr));
+                let is_err = res.exit_code != 0 || res.timed_out || res.cancelled;
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_SHELL_EXEC.into(),
+                    effect_class: EffectClass::Write,
+                    status: if is_err { "failed" } else { "succeeded" }.into(),
+                    is_error: is_err,
+                    output: json!({
+                        "exit_code": res.exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "stdout_truncated": res.stdout_truncated,
+                        "stderr_truncated": res.stderr_truncated,
+                    }),
+                    safe_error: is_err.then(|| json!({"exit_code": res.exit_code})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+            Err(e) => {
+                let safe_msg = redact_sensitive_text(&e.to_string());
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_SHELL_EXEC.into(),
+                    effect_class: EffectClass::Write,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": safe_msg}),
+                    safe_error: Some(json!({"code": "sandbox_error", "message": safe_msg})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+        }
+    }
+
+    async fn execute_file_read(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(sandbox) = &self.sandbox else {
+            return fail_closed_sandbox(BUILTIN_FILE_READ, EffectClass::Read);
+        };
+        let Some(rel_path) = call.arguments.get("path").and_then(Value::as_str) else {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_READ.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing string 'path' argument"}),
+                safe_error: Some(json!({"code": "invalid_arguments"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let profile = sandbox_profile_for_email(&ctx.user_email);
+        match sandbox.get_bytes(&profile, rel_path).await {
+            Ok((meta, bytes)) => {
+                let text = redact_sensitive_text(&String::from_utf8_lossy(&bytes));
+                let fenced = wrap_untrusted_content(&format!("sandbox:{rel_path}"), "workspace_file", &text);
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_FILE_READ.into(),
+                    effect_class: EffectClass::Read,
+                    status: "succeeded".into(),
+                    is_error: false,
+                    output: json!({
+                        "path": meta.path,
+                        "relative_path": meta.relative_path,
+                        "size": meta.size,
+                        "sha256": meta.sha256,
+                        "content": fenced,
+                    }),
+                    safe_error: None,
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+            Err(e) => {
+                let safe_msg = redact_sensitive_text(&e.to_string());
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_FILE_READ.into(),
+                    effect_class: EffectClass::Read,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": safe_msg}),
+                    safe_error: Some(json!({"code": "sandbox_read_error"})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+        }
+    }
+
+    async fn execute_file_list(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        cancel: CancellationToken,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(sandbox) = &self.sandbox else {
+            return fail_closed_sandbox(BUILTIN_FILE_LIST, EffectClass::Read);
+        };
+        let subdir = call
+            .arguments
+            .get("subdir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(sub) = subdir
+            && let Err(e) = validate_relative_path(sub)
+        {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_LIST.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": e.to_string()}),
+                safe_error: Some(json!({"code": "invalid_path"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        }
+        let target_arg = match subdir {
+            Some(sub) => format!("'{}'", sub.replace('\'', "'\\''")),
+            None => ".".to_string(),
+        };
+        let cmd = format!("find -P {target_arg} -maxdepth 4 -not -path '*/.tokens*' -not -path '*/.tmp*' -printf '%P\\n' 2>/dev/null | sort | head -n 500");
+        let profile = sandbox_profile_for_email(&ctx.user_email);
+        let mut req = ExecRequest::shell(cmd);
+        req.timeout = Duration::from_secs(15);
+        match sandbox.exec_stream(&profile, req, cancel).await {
+            Ok(res) => {
+                let text = String::from_utf8_lossy(&res.stdout);
+                let entries: Vec<String> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_FILE_LIST.into(),
+                    effect_class: EffectClass::Read,
+                    status: "succeeded".into(),
+                    is_error: false,
+                    output: json!({ "entries": entries }),
+                    safe_error: None,
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+            Err(e) => {
+                let safe_msg = redact_sensitive_text(&e.to_string());
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_FILE_LIST.into(),
+                    effect_class: EffectClass::Read,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": safe_msg}),
+                    safe_error: Some(json!({"code": "sandbox_list_error"})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+        }
+    }
+
+    async fn execute_file_write(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(sandbox) = &self.sandbox else {
+            return fail_closed_sandbox(BUILTIN_FILE_WRITE, EffectClass::Write);
+        };
+        let Some(rel_path) = call.arguments.get("path").and_then(Value::as_str) else {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_WRITE.into(),
+                effect_class: EffectClass::Write,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing string 'path' argument"}),
+                safe_error: Some(json!({"code": "invalid_arguments"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let Some(content) = call.arguments.get("content").and_then(Value::as_str) else {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_WRITE.into(),
+                effect_class: EffectClass::Write,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing string 'content' argument"}),
+                safe_error: Some(json!({"code": "invalid_arguments"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let profile = sandbox_profile_for_email(&ctx.user_email);
+        match sandbox.put_bytes(&profile, rel_path, content.as_bytes()).await {
+            Ok(meta) => ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_FILE_WRITE.into(),
+                effect_class: EffectClass::Write,
+                status: "succeeded".into(),
+                is_error: false,
+                output: json!({
+                    "path": meta.path,
+                    "relative_path": meta.relative_path,
+                    "size": meta.size,
+                    "sha256": meta.sha256,
+                }),
+                safe_error: None,
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            Err(e) => {
+                let safe_msg = redact_sensitive_text(&e.to_string());
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_FILE_WRITE.into(),
+                    effect_class: EffectClass::Write,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": safe_msg}),
+                    safe_error: Some(json!({"code": "sandbox_write_error"})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                }
+            }
+        }
+    }
+
+    async fn execute_read_skill(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(slug) = call.arguments.get("slug").and_then(Value::as_str) else {
+            return ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: BUILTIN_READ_SKILL.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing string 'slug' argument"}),
+                safe_error: Some(json!({"code": "invalid_arguments"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let scope = UserScope::new(&ctx.user_email, ctx.authority);
+        match self.db.read_skill_for_user(&scope, slug).await {
+            Ok(Some((found_slug, desc, body))) => ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: BUILTIN_READ_SKILL.into(),
+                effect_class: EffectClass::Read,
+                status: "succeeded".into(),
+                is_error: false,
+                output: json!({
+                    "slug": found_slug,
+                    "description": desc,
+                    "body": wrap_untrusted_content(&format!("skill:{slug}"), "skill", &body),
+                }),
+                safe_error: None,
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            Ok(None) => ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: BUILTIN_READ_SKILL.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": format!("skill '{slug}' not found or not authorized")}),
+                safe_error: Some(json!({"code": "skill_not_found"})),
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            Err(e) => ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: BUILTIN_READ_SKILL.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": format!("failed to load skill: {e}")}),
+                safe_error: Some(json!({"code": "db_error"})),
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+        }
+    }
+
+    async fn execute_delegate_read(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        cancel: CancellationToken,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(runner) = &self.subagents else {
+            return ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: DELEGATE_READ_TOOL_NAME.into(),
+                effect_class: EffectClass::Read,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({"denied": true, "reason": "nested delegate_read is forbidden"}),
+                safe_error: Some(json!({"code": "subagent_nesting_forbidden"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let Some(lease) = &ctx.lease else {
+            return ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: DELEGATE_READ_TOOL_NAME.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing active parent lease for delegate_read"}),
+                safe_error: Some(json!({"code": "missing_parent_lease"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        let parsed: DelegateReadInput = match serde_json::from_value(call.arguments.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return ToolCallOutcome {
+                    mcp_server: None,
+                    canonical_tool_id: DELEGATE_READ_TOOL_NAME.into(),
+                    effect_class: EffectClass::Read,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": format!("invalid delegate_read arguments: {e}")}),
+                    safe_error: Some(json!({"code": "invalid_arguments"})),
+                    effect_claim_id: None,
+                    duration_ms: 0,
+                    park_run_status: None,
+                };
+            }
+        };
+
+        match runner
+            .run_fanout(ctx, lease, self.as_child_executor(), parsed, cancel)
+            .await
+        {
+            Ok(out) => ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: DELEGATE_READ_TOOL_NAME.into(),
+                effect_class: EffectClass::Read,
+                status: "succeeded".into(),
+                is_error: false,
+                output: out,
+                safe_error: None,
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            Err(msg) => ToolCallOutcome {
+                mcp_server: None,
+                canonical_tool_id: DELEGATE_READ_TOOL_NAME.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": msg}),
+                safe_error: Some(json!({"code": "delegate_read_rejected"})),
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+        }
+    }
+
+    async fn execute_mcp_tool(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        tool: RegisteredMcpTool,
+        cancel: CancellationToken,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        if ctx.authority.rank() < tool.min_authority.rank() {
+            return ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({"denied": true, "reason": "insufficient user authority for MCP tool"}),
+                safe_error: Some(json!({"code": "insufficient_authority"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        }
+
+        // 1. Read-only MCP tool: direct dispatch with principal-scoped read cache & coalescing.
+        if tool.effect_class == EffectClass::Read {
+            return match self
+                .mcp
+                .call_tool(
+                    McpCallRequest {
+                        external_name: call.external_name.clone(),
+                        user_email: ctx.user_email.clone(),
+                        arguments: call.arguments.clone(),
+                        idempotency_key: None,
+                        locked_arguments: ctx.locked_arguments.clone(),
+                    },
+                    cancel,
+                )
+                .await
+            {
+                Ok(res) => ToolCallOutcome {
+                    mcp_server: Some(res.pack_id),
+                    canonical_tool_id: res.canonical_tool_id,
+                    effect_class: EffectClass::Read,
+                    status: if res.is_error { "failed" } else { "succeeded" }.into(),
+                    is_error: res.is_error,
+                    output: sanitize_safe_output(&res.output),
+                    safe_error: res
+                        .is_error
+                        .then(|| json!({"http_status": res.http_status, "error": res.error_message})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                },
+                Err(e) => {
+                    let safe = redact_sensitive_text(&e.to_string());
+                    ToolCallOutcome {
+                        mcp_server: Some(tool.pack_id),
+                        canonical_tool_id: tool.canonical_tool_id,
+                        effect_class: EffectClass::Read,
+                        status: "failed".into(),
+                        is_error: true,
+                        output: json!({"error": safe}),
+                        safe_error: Some(json!({"code": "mcp_error"})),
+                        effect_claim_id: None,
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: None,
+                    }
+                }
+            };
+        }
+
+        // 2. FinalReply MCP tool: uses the `reserved_effect_claim_id` already atomically acquired
+        // under the run lock by `RunExecutor`, sending stable `Idempotency-Key`!
+        if tool.effect_class == EffectClass::FinalReply {
+            let claim_id = ctx.reserved_effect_claim_id.clone();
+            return match self
+                .mcp
+                .call_tool(
+                    McpCallRequest {
+                        external_name: call.external_name.clone(),
+                        user_email: ctx.user_email.clone(),
+                        arguments: call.arguments.clone(),
+                        idempotency_key: claim_id.clone(),
+                        locked_arguments: ctx.locked_arguments.clone(),
+                    },
+                    cancel,
+                )
+                .await
+            {
+                Ok(res) => {
+                    let mut safe_out = sanitize_safe_output(&res.output);
+                    let receipts = extract_and_scrub_receipts(&mut safe_out);
+                    if let Some(first_rcpt) = receipts.first()
+                        && let Some(obj) = safe_out.as_object_mut()
+                    {
+                        obj.entry("receipt_id".to_string())
+                            .or_insert_with(|| Value::String(first_rcpt.clone()));
+                    }
+                    let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse;
+                    ToolCallOutcome {
+                        mcp_server: Some(res.pack_id),
+                        canonical_tool_id: res.canonical_tool_id,
+                        effect_class: EffectClass::FinalReply,
+                        status: if ambiguous {
+                            "reconciliation_required"
+                        } else if res.is_error {
+                            "failed"
+                        } else {
+                            "succeeded"
+                        }
+                        .into(),
+                        is_error: res.is_error || ambiguous,
+                        output: safe_out,
+                        safe_error: (res.is_error || ambiguous).then(|| {
+                            json!({
+                                "dispatch_outcome": res.dispatch_outcome,
+                                "http_status": res.http_status,
+                            })
+                        }),
+                        effect_claim_id: claim_id,
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: ambiguous.then_some(RunStatus::ReconciliationRequired),
+                    }
+                }
+                Err(e) => {
+                    let safe = redact_sensitive_text(&e.to_string());
+                    ToolCallOutcome {
+                        mcp_server: Some(tool.pack_id),
+                        canonical_tool_id: tool.canonical_tool_id,
+                        effect_class: EffectClass::FinalReply,
+                        status: "reconciliation_required".into(),
+                        is_error: true,
+                        output: json!({"error": safe}),
+                        safe_error: Some(json!({"code": "mcp_final_reply_ambiguous"})),
+                        effect_claim_id: claim_id,
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: Some(RunStatus::ReconciliationRequired),
+                    }
+                }
+            };
+        }
+
+        // 3. Write / Irreversible MCP tool: Full Hybrid Claim-Before-Write state machine!
+        let Some(lease) = &ctx.lease else {
+            return ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing active run lease for mutating tool"}),
+                safe_error: Some(json!({"code": "missing_lease"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+
+        // Logical effect key scoped to `(canonical_tool_id, args_sha)` inside `run_id` so:
+        // - Re-invoking an irreversible tool after user `CONFIRM <sha256>` matches `pending_confirmation`!
+        // - Re-invoking an already-completed identical write returns idempotent replay with 0 upstream calls!
+        // - Retrying after `NotSent` reuses the EXACT SAME `effect_claim_id` as `Idempotency-Key`!
+        let args_sha = canonical_json_sha256(&call.arguments);
+        let effect_key = format!("op:{}:{}", tool.canonical_tool_id, args_sha);
+
+        let decision = match self
+            .db
+            .prepare_write_claim_fenced(
+                lease,
+                PrepareWriteClaimInput {
+                    effect_key: &effect_key,
+                    canonical_tool_id: &tool.canonical_tool_id,
+                    arguments_sha256: &args_sha,
+                    effect_class: tool.effect_class,
+                    ownership_mode: tool.ownership_mode,
+                    guard_key: tool.guard_key.as_deref(),
+                    daily_limit_units: tool.daily_limit_units,
+                    mutation_units: tool.mutation_units,
+                    confirmation_ttl_seconds: tool.confirmation_ttl_seconds,
+                    confirmed_tokens: &ctx.confirmed_tokens,
+                },
+            )
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let safe = redact_sensitive_text(&e.to_string());
+                return ToolCallOutcome {
+                    mcp_server: Some(tool.pack_id),
+                    canonical_tool_id: tool.canonical_tool_id,
+                    effect_class: tool.effect_class,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": safe}),
+                    safe_error: Some(json!({"code": "claim_prepare_error"})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: None,
+                };
+            }
+        };
+
+        match decision {
+            WriteClaimDecision::AlreadyCompleted {
+                effect_claim_id,
+                safe_output,
+                external_receipt_id,
+            } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "succeeded".into(),
+                is_error: false,
+                output: safe_output.unwrap_or_else(|| {
+                    json!({
+                        "deduplicated": true,
+                        "effect_claim_id": effect_claim_id,
+                        "receipt_id": external_receipt_id,
+                    })
+                }),
+                safe_error: None,
+                effect_claim_id: Some(effect_claim_id),
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            WriteClaimDecision::NeedsConfirmation {
+                effect_claim_id,
+                challenge,
+            } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "waiting_confirmation".into(),
+                is_error: false,
+                output: json!({
+                    "waiting_confirmation": true,
+                    "effect_claim_id": effect_claim_id,
+                    "instruction": format!("Ask the user to confirm by replying: CONFIRM {}", challenge.token),
+                    "confirmation_token": challenge.token,
+                    "expires_at_unix": challenge.expires_at_unix,
+                }),
+                safe_error: None,
+                effect_claim_id: Some(effect_claim_id),
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: Some(RunStatus::WaitingConfirmation),
+            },
+            WriteClaimDecision::ReconciliationRequired {
+                effect_claim_id,
+                reason,
+            } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "reconciliation_required".into(),
+                is_error: true,
+                output: json!({
+                    "reconciliation_required": true,
+                    "effect_claim_id": effect_claim_id,
+                    "reason": reason,
+                }),
+                safe_error: Some(json!({"code": "reconciliation_required", "reason": reason})),
+                effect_claim_id: Some(effect_claim_id),
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: Some(RunStatus::ReconciliationRequired),
+            },
+            WriteClaimDecision::ActionMismatch { effect_claim_id } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({"denied": true, "reason": "pending claim targets different arguments"}),
+                safe_error: Some(json!({"code": "claim_action_mismatch"})),
+                effect_claim_id: Some(effect_claim_id),
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            WriteClaimDecision::GuardSuspended { guard_key, reason } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({
+                    "denied": true,
+                    "code": "credential_lane_suspended",
+                    "guard_key": guard_key,
+                    "reason": reason,
+                }),
+                safe_error: Some(json!({"code": "credential_lane_suspended", "guard_key": guard_key})),
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            WriteClaimDecision::GuardOpen { guard_key } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({
+                    "denied": true,
+                    "code": "credential_lane_open",
+                    "guard_key": guard_key,
+                }),
+                safe_error: Some(json!({"code": "credential_lane_open", "guard_key": guard_key})),
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            WriteClaimDecision::DailyCapExceeded {
+                guard_key,
+                limit,
+                used,
+            } => ToolCallOutcome {
+                mcp_server: Some(tool.pack_id),
+                canonical_tool_id: tool.canonical_tool_id,
+                effect_class: tool.effect_class,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({
+                    "denied": true,
+                    "code": "daily_mutation_cap_exceeded",
+                    "guard_key": guard_key,
+                    "limit": limit,
+                    "used": used,
+                }),
+                safe_error: Some(json!({"code": "daily_mutation_cap_exceeded", "guard_key": guard_key})),
+                effect_claim_id: None,
+                duration_ms: started.elapsed().as_millis() as i32,
+                park_run_status: None,
+            },
+            WriteClaimDecision::Dispatched {
+                effect_claim_id,
+                attempt_no,
+                reserved_units,
+            } => {
+                let call_res = self
+                    .mcp
+                    .call_tool(
+                        McpCallRequest {
+                            external_name: call.external_name.clone(),
+                            user_email: ctx.user_email.clone(),
+                            arguments: call.arguments.clone(),
+                            idempotency_key: Some(effect_claim_id.clone()),
+                            locked_arguments: ctx.locked_arguments.clone(),
+                        },
+                        cancel,
+                    )
+                    .await;
+
+                let (attempt_outcome, mut safe_out, safe_err, http_status, is_err, park_status) =
+                    match call_res {
+                        Ok(res) => {
+                            let mut cleaned = sanitize_safe_output(&res.output);
+                            let partial_batch = cleaned
+                                .get("partial_failure")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                || cleaned
+                                    .get("work_outcome")
+                                    .and_then(|w| w.get("status"))
+                                    .and_then(Value::as_str)
+                                    == Some("partial");
+                            match res.dispatch_outcome {
+                                DispatchOutcome::NotSent => (
+                                    ClaimAttemptOutcome::NotSent,
+                                    cleaned,
+                                    Some(json!({"code": "not_sent_retryable"})),
+                                    None,
+                                    true,
+                                    None,
+                                ),
+                                DispatchOutcome::SentNoResponse => (
+                                    ClaimAttemptOutcome::SentNoResponse,
+                                    cleaned,
+                                    Some(json!({"code": "sent_no_response"})),
+                                    None,
+                                    true,
+                                    Some(RunStatus::ReconciliationRequired),
+                                ),
+                                DispatchOutcome::Responded if partial_batch => (
+                                    ClaimAttemptOutcome::PartialBatch,
+                                    cleaned,
+                                    Some(json!({"code": "partial_batch_mutation"})),
+                                    res.http_status,
+                                    true,
+                                    Some(RunStatus::ReconciliationRequired),
+                                ),
+                                DispatchOutcome::Responded if !res.is_error => (
+                                    ClaimAttemptOutcome::RespondedSuccess,
+                                    cleaned,
+                                    None,
+                                    res.http_status,
+                                    false,
+                                    None,
+                                ),
+                                DispatchOutcome::Responded => {
+                                    // Check if upstream returned an embedded 4xx/5xx status inside an MCP isError payload too!
+                                    let embedded_status = cleaned
+                                        .get("http_status")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|n| u16::try_from(n).ok())
+                                        .filter(|&c| (400..=599).contains(&c));
+                                    let detected_status = match res.http_status {
+                                        Some(200) | None => embedded_status.or(res.http_status),
+                                        other => other,
+                                    };
+                                    let err_json = json!({
+                                        "code": "upstream_error",
+                                        "http_status": detected_status,
+                                    });
+                                    // Scrub any rejected receipt_id inside error outputs too.
+                                    let _ = extract_and_scrub_receipts(&mut cleaned);
+                                    (
+                                        ClaimAttemptOutcome::RespondedError {
+                                            http_status: detected_status,
+                                        },
+                                        cleaned,
+                                        Some(err_json),
+                                        detected_status,
+                                        true,
+                                        None,
+                                    )
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let safe = redact_sensitive_text(&e.to_string());
+                            let outcome = if matches!(e, petunia_mcp::McpError::Cancelled) {
+                                ClaimAttemptOutcome::NotSent
+                            } else {
+                                ClaimAttemptOutcome::SentNoResponse
+                            };
+                            let park = (outcome == ClaimAttemptOutcome::SentNoResponse)
+                                .then_some(RunStatus::ReconciliationRequired);
+                            (
+                                outcome,
+                                json!({"error": safe}),
+                                Some(json!({"code": "mcp_transport_error"})),
+                                None,
+                                true,
+                                park,
+                            )
+                        }
+                    };
+
+                let receipts = extract_and_scrub_receipts(&mut safe_out);
+                let actual_mutations = safe_out
+                    .get("provider_mutation_count")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32);
+                let outbound_count = safe_out
+                    .get("outbound_message_count")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32);
+
+                let guard_key_for_finalize = if tool.ownership_mode == OwnershipMode::Engine {
+                    tool.guard_key.as_deref()
+                } else {
+                    None
+                };
+
+                if let Err(db_err) = self
+                    .db
+                    .finalize_write_claim_fenced(
+                        lease,
+                        FinalizeWriteClaimInput {
+                            effect_claim_id: &effect_claim_id,
+                            attempt_no,
+                            outcome: attempt_outcome,
+                            guard_key: guard_key_for_finalize,
+                            reserved_units,
+                            actual_mutation_units: actual_mutations,
+                            outbound_message_count: outbound_count,
+                            conflict_suspend_threshold: tool.conflict_suspend_threshold,
+                            conflict_window_seconds: tool.conflict_window_seconds,
+                            provider_request_id: None,
+                            receipt_ids: &receipts,
+                            safe_output: Some(&safe_out),
+                            safe_error: safe_err.as_ref(),
+                        },
+                    )
+                    .await
+                {
+                    let safe_db = redact_sensitive_text(&db_err.to_string());
+                    return ToolCallOutcome {
+                        mcp_server: Some(tool.pack_id),
+                        canonical_tool_id: tool.canonical_tool_id,
+                        effect_class: tool.effect_class,
+                        status: "reconciliation_required".into(),
+                        is_error: true,
+                        output: json!({"error": safe_db}),
+                        safe_error: Some(json!({"code": "claim_finalize_failed"})),
+                        effect_claim_id: Some(effect_claim_id),
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: Some(RunStatus::ReconciliationRequired),
+                    };
+                }
+
+                let status_str = match attempt_outcome {
+                    ClaimAttemptOutcome::RespondedSuccess => "succeeded",
+                    ClaimAttemptOutcome::SentNoResponse | ClaimAttemptOutcome::PartialBatch => {
+                        "reconciliation_required"
+                    }
+                    ClaimAttemptOutcome::NotSent | ClaimAttemptOutcome::RespondedError { .. } => {
+                        "failed"
+                    }
+                };
+                let _ = http_status;
+                ToolCallOutcome {
+                    mcp_server: Some(tool.pack_id),
+                    canonical_tool_id: tool.canonical_tool_id,
+                    effect_class: tool.effect_class,
+                    status: status_str.into(),
+                    is_error: is_err,
+                    output: safe_out,
+                    safe_error: safe_err,
+                    effect_claim_id: Some(effect_claim_id),
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    park_run_status: park_status,
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for CompositeToolExecutor {
+    async fn list_tools(&self, authority: Authority) -> Vec<ToolDefinition> {
+        let mut tools = Vec::new();
+        if self.sandbox.is_some() {
+            tools.push(ToolDefinition {
+                name: BUILTIN_SHELL_EXEC.into(),
+                description: "Execute a bash command inside the user's isolated chroot workspace."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "timeout_seconds": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["command"]
+                }),
+            });
+            tools.push(ToolDefinition {
+                name: BUILTIN_FILE_READ.into(),
+                description: "Read a file from the user's isolated workspace by relative path."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            });
+            tools.push(ToolDefinition {
+                name: BUILTIN_FILE_LIST.into(),
+                description: "List files inside the user's isolated workspace.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "subdir": { "type": "string" } }
+                }),
+            });
+            tools.push(ToolDefinition {
+                name: BUILTIN_FILE_WRITE.into(),
+                description: "Write a new immutable file inside the user's isolated workspace."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
+                }),
+            });
+        }
+
+        tools.push(ToolDefinition {
+            name: BUILTIN_READ_SKILL.into(),
+            description: "Load the full markdown body of an authorized company or private user skill by slug.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "slug": { "type": "string" } },
+                "required": ["slug"]
+            }),
+        });
+
+        if self.subagents.is_some() && self.config.subagents.enabled {
+            tools.push(delegate_read_tool_definition(
+                self.config.subagents.max_children,
+                self.config.subagents.max_turns,
+            ));
+        }
+
+        for mcp_tool in self.mcp.list_tools_for_authority(authority).await {
+            tools.push(mcp_tool.to_tool_definition());
+        }
+
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
+    }
+
+    async fn classify_tool(&self, external_name: &str) -> (String, EffectClass) {
+        match external_name {
+            BUILTIN_SHELL_EXEC => (BUILTIN_SHELL_EXEC.into(), EffectClass::Write),
+            BUILTIN_FILE_WRITE => (BUILTIN_FILE_WRITE.into(), EffectClass::Write),
+            BUILTIN_FILE_READ => (BUILTIN_FILE_READ.into(), EffectClass::Read),
+            BUILTIN_FILE_LIST => (BUILTIN_FILE_LIST.into(), EffectClass::Read),
+            BUILTIN_READ_SKILL => (BUILTIN_READ_SKILL.into(), EffectClass::Read),
+            DELEGATE_READ_TOOL_NAME => (DELEGATE_READ_TOOL_NAME.into(), EffectClass::Read),
+            other => match self.mcp.get_tool(other).await {
+                Some(t) => (t.canonical_tool_id, t.effect_class),
+                None => (other.to_string(), EffectClass::Write),
+            },
+        }
+    }
+
+    async fn execute_tool(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+        cancel: CancellationToken,
+    ) -> ToolCallOutcome {
+        match call.external_name.as_str() {
+            BUILTIN_SHELL_EXEC => self.execute_sandbox_shell(ctx, call, cancel).await,
+            BUILTIN_FILE_READ => self.execute_file_read(ctx, call).await,
+            BUILTIN_FILE_LIST => self.execute_file_list(ctx, call, cancel).await,
+            BUILTIN_FILE_WRITE => self.execute_file_write(ctx, call).await,
+            BUILTIN_READ_SKILL => self.execute_read_skill(ctx, call).await,
+            DELEGATE_READ_TOOL_NAME => self.execute_delegate_read(ctx, call, cancel).await,
+            other => match self.mcp.get_tool(other).await {
+                Some(tool) => self.execute_mcp_tool(ctx, call, tool, cancel).await,
+                None => ToolCallOutcome {
+                    mcp_server: None,
+                    canonical_tool_id: other.to_string(),
+                    effect_class: EffectClass::Write,
+                    status: "denied".into(),
+                    is_error: true,
+                    output: json!({"error": "unknown tool", "tool": other}),
+                    safe_error: Some(json!({"code": "unknown_tool"})),
+                    effect_claim_id: None,
+                    duration_ms: 0,
+                    park_run_status: None,
+                },
+            },
+        }
+    }
+
+    async fn offload_large_output(
+        &self,
+        ctx: &ToolExecutionContext,
+        _tool_call_id: &str,
+        bytes: &[u8],
+        sha256: &str,
+    ) -> Option<String> {
+        let sandbox = self.sandbox.as_ref()?;
+        let profile = sandbox_profile_for_email(&ctx.user_email);
+        let rel = format!("outputs/offload_{}.txt", &sha256[..sha256.len().min(20)]);
+        match sandbox.put_bytes(&profile, &rel, bytes).await {
+            Ok(meta) => Some(meta.path),
+            Err(_) => None,
+        }
+    }
+}
+
+fn fail_closed_sandbox(tool: &str, eff: EffectClass) -> ToolCallOutcome {
+    ToolCallOutcome {
+        mcp_server: Some("sandbox".into()),
+        canonical_tool_id: tool.to_string(),
+        effect_class: eff,
+        status: "failed".into(),
+        is_error: true,
+        output: json!({
+            "error": "sandbox backend is not configured or unavailable (fail-closed; zero host fallback)",
+            "code": "sandbox_unavailable",
+        }),
+        safe_error: Some(json!({"code": "sandbox_unavailable"})),
+        effect_claim_id: None,
+        duration_ms: 0,
+        park_run_status: None,
+    }
+}
+
+/// Extracts and validates upstream receipt IDs from either direct engine responses or
+/// `broker_passthrough` envelopes (`receipt_id`, `delivery.delivery_id`, `delivery.message_id`,
+/// `work_outcome.receipt_ids`), scrubbing any invalid/secret-bearing receipt field in place!
+pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
+    let mut receipts = Vec::new();
+    let mut push_checked = |raw: &str| -> bool {
+        if let Some(clean) = sanitize_receipt_id(raw) {
+            if !receipts.contains(&clean) {
+                receipts.push(clean);
+            }
+            true
+        } else {
+            false
+        }
+    };
+
+    if let Some(obj) = safe_out.as_object_mut() {
+        for key in [
+            "receipt_id",
+            "delivery_id",
+            "provider_delivery_id",
+            "message_id",
+            "workflow_run_id",
+            "correlation_id",
+        ] {
+            if let Some(val) = obj.get(key) {
+                let ok = val.as_str().is_some_and(&mut push_checked);
+                if !ok && key == "receipt_id" {
+                    obj.insert(key.to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
+                }
+            }
+        }
+        if let Some(del) = obj.get_mut("delivery").and_then(Value::as_object_mut) {
+            for key in ["delivery_id", "provider_delivery_id", "message_id", "workflow_run_id"] {
+                if let Some(val) = del.get(key) {
+                    let ok = val.as_str().is_some_and(&mut push_checked);
+                    if !ok {
+                        del.insert(key.to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
+                    }
+                }
+            }
+        }
+        if let Some(wo) = obj.get_mut("work_outcome").and_then(Value::as_object_mut)
+            && let Some(arr) = wo.get_mut("receipt_ids").and_then(Value::as_array_mut)
+        {
+            for item in arr.iter_mut() {
+                let ok = item.as_str().is_some_and(&mut push_checked);
+                if !ok {
+                    *item = json!("[REDACTED_INVALID_RECEIPT]");
+                }
+            }
+        }
+    }
+
+    receipts
+}

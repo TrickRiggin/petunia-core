@@ -3,9 +3,13 @@
 use axum::{routing::get, Json, Router};
 use clap::{Parser, Subcommand, ValueEnum};
 use petunia_db::PetuniaDb;
-use petunia_engine::{NoopToolExecutor, WorkerPool};
+use petunia_engine::{CompositeToolExecutor, SubagentRunner, WorkerPool};
+use petunia_mcp::McpRegistry;
 use petunia_providers::{
     AnthropicMessagesProvider, GoogleGeminiProvider, OpenAiResponsesProvider, ProviderRegistry,
+};
+use petunia_sandbox::{
+    SandboxBackend, SshSandboxBackend, SshSandboxConfig, StaticProfileKeyProvider,
 };
 use petunia_types::{PetuniaConfig, ServerRole};
 use serde_json::json;
@@ -137,7 +141,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(providers) = providers {
-                let tools = Arc::new(NoopToolExecutor);
+                // Connect configured Streamable HTTP MCP packs (fail-fast if configured pack is unreachable).
+                let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest()?));
+                for pack in &cfg.mcp_packs {
+                    let token = pack
+                        .bearer_token_env
+                        .as_deref()
+                        .and_then(|env_name| std::env::var(env_name).ok());
+                    mcp.connect_pack(pack.clone(), token).await?;
+                }
+
+                // Wire isolated SSH chroot sandbox when enabled (fail-closed; zero host fallback).
+                let sandbox: Option<Arc<dyn SandboxBackend>> = if cfg.sandbox.is_ssh_enabled() {
+                    let host_key = if !cfg.sandbox.pinned_host_public_key.trim().is_empty() {
+                        cfg.sandbox.pinned_host_public_key.clone()
+                    } else {
+                        std::env::var(&cfg.sandbox.host_key_env).map_err(|_| {
+                            format!(
+                                "sandbox enabled but {} is not set",
+                                cfg.sandbox.host_key_env
+                            )
+                        })?
+                    };
+                    let control_key =
+                        std::env::var(&cfg.sandbox.control_private_key_env).map_err(|_| {
+                            format!(
+                                "sandbox enabled but {} is not set",
+                                cfg.sandbox.control_private_key_env
+                            )
+                        })?;
+                    let backend = Arc::new(SshSandboxBackend::new(
+                        SshSandboxConfig {
+                            host: cfg.sandbox.host.clone(),
+                            port: cfg.sandbox.port,
+                            pinned_host_public_key: host_key,
+                            control_username: cfg.sandbox.control_username.clone(),
+                            control_private_key_openssh: control_key,
+                            connect_timeout: std::time::Duration::from_secs(
+                                cfg.sandbox.connect_timeout_seconds,
+                            ),
+                            control_timeout: std::time::Duration::from_secs(
+                                cfg.sandbox.control_timeout_seconds,
+                            ),
+                            force_legacy_protocol: false,
+                        },
+                        Arc::new(StaticProfileKeyProvider::new()),
+                    )?);
+                    let health = backend.health().await?;
+                    info!(
+                        protocol = %health.protocol,
+                        chunked = health.supports_chunked,
+                        prune = health.supports_prune,
+                        "SSH chroot sandbox healthy"
+                    );
+                    Some(backend)
+                } else {
+                    None
+                };
+
+                let subagents = Arc::new(SubagentRunner::new(
+                    db.clone(),
+                    cfg.clone(),
+                    providers.clone(),
+                ));
+                let tools = Arc::new(CompositeToolExecutor::new(
+                    db.clone(),
+                    cfg.clone(),
+                    sandbox,
+                    mcp,
+                    Some(subagents),
+                ));
                 let worker_prefix = format!("petunia-{}", uuid::Uuid::now_v7().simple());
                 let pool = WorkerPool::new(db, cfg.clone(), providers, tools, worker_prefix);
                 let worker_shutdown = shutdown.clone();

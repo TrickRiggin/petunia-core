@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+Port 22
+ListenAddress 0.0.0.0
+ListenAddress ::
+HostKey /opt/petunia/rootfs/workspaces/.host/ssh_host_ed25519_key
+PidFile /run/sshd.pid
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+PermitUserEnvironment no
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+DisableForwarding yes
+PermitTTY no
+StrictModes yes
+PrintMotd no
+AllowUsers petunia-control employee-*
+Subsystem sftp /usr/lib/openssh/sftp-server
+
+Match User petunia-control
+    ForceCommand sudo -n /usr/local/bin/petunia-sandbox-control
+
+Match User employee-*
+    ChrootDirectory /opt/petunia/rootfs
+    ForceCommand /usr/local/bin/petunia-profile-shell

@@ -332,6 +332,9 @@ fn base_test_config(context_window: u64, keep_recent_tokens: u64) -> PetuniaConf
             max_tool_result_bytes_shell: 1024,
             max_tool_result_bytes_mcp: 2048,
         },
+        sandbox: Default::default(),
+        subagents: Default::default(),
+        mcp_packs: Vec::new(),
         roles: RolesModelConfig {
             executive: main_model.clone(),
             employee: main_model,

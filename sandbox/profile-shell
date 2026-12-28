@@ -1,0 +1,9 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+set -eu
+umask 077
+export TMPDIR="$HOME/.tmp" PATH=/usr/local/bin:/usr/bin:/bin
+[ ! -L "$TMPDIR" ] || exit 1
+mkdir -p -m 700 -- "$TMPDIR"
+cd "$HOME"
+exec /bin/bash -c "${SSH_ORIGINAL_COMMAND:-exec /bin/bash}"

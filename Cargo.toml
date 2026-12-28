@@ -4,6 +4,8 @@ members = [
     "crates/petunia-types",
     "crates/petunia-db",
     "crates/petunia-providers",
+    "crates/petunia-sandbox",
+    "crates/petunia-mcp",
     "crates/petunia-engine",
     "crates/petunia-server",
 ]
@@ -19,20 +21,27 @@ repository = "https://github.com/trickriggin/petunia-core"
 petunia-types = { version = "0.1.0", path = "crates/petunia-types" }
 petunia-db = { version = "0.1.0", path = "crates/petunia-db" }
 petunia-providers = { version = "0.1.0", path = "crates/petunia-providers" }
+petunia-sandbox = { version = "0.1.0", path = "crates/petunia-sandbox" }
+petunia-mcp = { version = "0.1.0", path = "crates/petunia-mcp" }
 petunia-engine = { version = "0.1.0", path = "crates/petunia-engine" }
 
 async-trait = "0.1"
 axum = { version = "0.8.9", features = ["macros"] }
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
+http = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2", "gzip"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["base64", "client", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh"] }
 rust_decimal = { version = "1.37", features = ["serde", "serde-str", "db-postgres"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sse-stream = "0.2"
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "time", "uuid", "rust_decimal"] }
 thiserror = "2"
 time = { version = "0.3", features = ["serde-human-readable", "formatting", "parsing"] }

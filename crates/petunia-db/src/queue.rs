@@ -606,7 +606,7 @@ impl PetuniaDb {
         let mut tx = self.pool.begin().await?;
 
         let expired_runs = sqlx::query(
-            "SELECT run_id, request_id
+            "SELECT run_id, request_id, run_kind
              FROM runs
              WHERE status = 'running' AND lease_expires_at <= clock_timestamp()
              FOR NO KEY UPDATE SKIP LOCKED",
@@ -620,6 +620,25 @@ impl PetuniaDb {
         for row in expired_runs {
             let run_id: Uuid = row.get("run_id");
             let request_id: String = row.get("request_id");
+            let run_kind: String = row.get("run_kind");
+
+            // Expired child subagent runs are driven inline by their parent and NEVER requeued!
+            if run_kind == "subagent" {
+                sqlx::query(
+                    "UPDATE runs
+                     SET status = 'failed',
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         error = COALESCE(error, '{\"code\":\"subagent_lease_expired\"}'::jsonb),
+                         completed_at = clock_timestamp(),
+                         updated_at = clock_timestamp()
+                     WHERE run_id = $1",
+                )
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+                continue;
+            }
 
             let has_ambiguous_effect: bool = sqlx::query_scalar(
                 "SELECT EXISTS (

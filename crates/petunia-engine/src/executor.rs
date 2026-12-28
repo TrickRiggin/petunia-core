@@ -998,6 +998,11 @@ impl RunExecutor {
             let mut authorized_names: HashSet<String> =
                 authorized_tools.iter().map(|t| t.name.clone()).collect();
 
+            let confirmed_tokens = self
+                .db
+                .load_trusted_confirmation_tokens(lease.conversation_id, &lease.user_email)
+                .await?;
+
             let mut ctx = ToolExecutionContext {
                 run_id: lease.run_id,
                 request_id: lease.request_id.clone(),
@@ -1007,6 +1012,9 @@ impl RunExecutor {
                 turn_index,
                 lease_owner: lease.lease_owner.clone(),
                 lease_epoch: lease.lease_epoch,
+                lease: Some(lease.clone()),
+                confirmed_tokens,
+                locked_arguments: std::collections::HashMap::new(),
                 reserved_effect_claim_id: None,
             };
 
@@ -1599,6 +1607,15 @@ impl RunExecutor {
             let est = (res_json.to_string().len() / 4).max(1) as i32;
             let next_turn = turn_index + 1;
 
+            // ReconciliationRequired ALWAYS beats cancel; cancel beats WaitingConfirmation!
+            let effective_park = match parked_status {
+                Some(RunStatus::ReconciliationRequired) => Some(RunStatus::ReconciliationRequired),
+                Some(RunStatus::WaitingConfirmation) if !cancel_triggered => {
+                    Some(RunStatus::WaitingConfirmation)
+                }
+                _ => None,
+            };
+
             match self
                 .db
                 .commit_tool_batch_fenced(
@@ -1610,7 +1627,7 @@ impl RunExecutor {
                     &res_json,
                     Some(&provider_meta),
                     Some(est),
-                    parked_status,
+                    effective_park,
                 )
                 .await
             {
@@ -1619,7 +1636,7 @@ impl RunExecutor {
                 Err(e) => return Err(e.into()),
             }
 
-            if let Some(park) = parked_status {
+            if let Some(park) = effective_park {
                 return match park {
                     RunStatus::WaitingConfirmation => Ok(ExecutionOutcome::WaitingConfirmation),
                     RunStatus::ReconciliationRequired => {
