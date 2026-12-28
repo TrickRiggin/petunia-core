@@ -3,12 +3,13 @@
 use crate::models::{PendingSignal, RunLease, RunRow};
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    canonical_json_sha256, normalize_email, sanitize_safe_output, AdminScope, Authority,
-    ContentBlock, EffectClass, OwnershipMode, RequestStatus, RunKind, RunStatus, SignalType,
-    TranscriptRole, UserScope, UserStatus,
+    canonical_json_sha256, normalize_email, redact_sensitive_text, sanitize_safe_output,
+    AdminScope, Authority, ContentBlock, EffectClass, OwnershipMode, RequestStatus, RunKind,
+    RunStatus, SignalType, TranscriptRole, UserScope, UserStatus,
 };
 use serde_json::{json, Value};
 use sqlx::Row;
+use std::time::Instant;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -78,9 +79,13 @@ pub struct PreWriteSignalCheck {
 pub enum FinalReplyReservation {
     Reserved { effect_claim_id: String },
     AlreadyCompleted { effect_claim_id: String },
+    AmbiguousExisting { effect_claim_id: String },
+    AlreadyNotExecuted { effect_claim_id: String },
+    PendingConfirmation { effect_claim_id: String },
     BlockedByCancel,
     BlockedBySteer,
-    RequesterUnauthorized,
+    RequesterDisabled,
+    RequesterDemoted { new_authority: Authority },
 }
 
 impl PetuniaDb {
@@ -253,6 +258,7 @@ impl PetuniaDb {
             let authority = Authority::from_rank(rank)
                 .map_err(|e| DbError::InvalidData(e.to_string()))?;
 
+            let claimed_at_monotonic = Instant::now();
             let update_res = sqlx::query(
                 "UPDATE runs
                  SET status = 'running',
@@ -266,7 +272,7 @@ impl PetuniaDb {
                      started_at = COALESCE(started_at, clock_timestamp()),
                      updated_at = clock_timestamp()
                  WHERE run_id = $1 AND status = 'queued'
-                 RETURNING lease_epoch, attempt_count, turn_count, lease_expires_at",
+                 RETURNING lease_epoch, attempt_count, turn_count, lease_expires_at, clock_timestamp() AS db_now",
             )
             .bind(run_id)
             .bind(worker_id)
@@ -386,7 +392,8 @@ impl PetuniaDb {
                         .fetch_one(&mut *tx)
                         .await?;
 
-                        let initial_msg: String = req_row.get("initial_user_message");
+                        let initial_msg: String =
+                            redact_sensitive_text(&req_row.get::<String, _>("initial_user_message"));
                         let untrusted: bool = req_row.get("ingested_untrusted_external");
                         let channel: String = req_row.get("channel");
                         let user_blocks = json!([{"type": "text", "text": initial_msg}]);
@@ -432,6 +439,8 @@ impl PetuniaDb {
                         attempt_count: updated.get("attempt_count"),
                         turn_count: updated.get("turn_count"),
                         lease_expires_at: updated.get("lease_expires_at"),
+                        claimed_db_now: updated.get("db_now"),
+                        claimed_at_monotonic,
                     }));
                 }
                 Err(sqlx::Error::Database(db_err))
@@ -446,19 +455,18 @@ impl PetuniaDb {
         Ok(None)
     }
 
-    /// Fenced lease heartbeat executed on the dedicated `heartbeat_pool` using DB `clock_timestamp()`.
-    /// Evaluates `lease_expires_at > clock_timestamp()` after locking so expired leases can NEVER
-    /// be resurrected, and returns both `lease_expires_at` and `db_now` so callers compute exact
-    /// remaining TTL anchored to request-start monotonic time.
+    /// Fenced lease heartbeat executed on the dedicated `heartbeat_pool`.
+    /// Uses a two-statement lock-then-check transaction so `clock_timestamp()` is ALWAYS
+    /// evaluated strictly AFTER acquiring the `FOR NO KEY UPDATE` row lock!
     pub async fn renew_lease(
         &self,
         lease: &RunLease,
         lease_seconds: u64,
     ) -> Result<Option<LeaseRenewal>, DbError> {
-        let row = sqlx::query(
-            "UPDATE runs
-             SET lease_expires_at = clock_timestamp() + make_interval(secs => $7),
-                 updated_at = clock_timestamp()
+        let mut tx = self.heartbeat_pool.begin().await?;
+        let expires_at: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT lease_expires_at
+             FROM runs
              WHERE run_id = $1
                AND request_id = $2
                AND conversation_id = $3
@@ -466,8 +474,7 @@ impl PetuniaDb {
                AND lease_epoch = $5
                AND lease_owner = $6
                AND status = 'running'
-               AND lease_expires_at > clock_timestamp()
-             RETURNING lease_expires_at, clock_timestamp() AS db_now",
+             FOR NO KEY UPDATE",
         )
         .bind(lease.run_id)
         .bind(&lease.request_id)
@@ -475,13 +482,39 @@ impl PetuniaDb {
         .bind(&lease.user_email)
         .bind(lease.lease_epoch)
         .bind(&lease.lease_owner)
-        .bind(lease_seconds as f64)
-        .fetch_optional(&self.heartbeat_pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        Ok(row.map(|r| LeaseRenewal {
-            lease_expires_at: r.get("lease_expires_at"),
-            db_now: r.get("db_now"),
+        let Some(expires_at) = expires_at else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let still_valid: bool = sqlx::query_scalar("SELECT ($1 > clock_timestamp())")
+            .bind(expires_at)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !still_valid {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let row = sqlx::query(
+            "UPDATE runs
+             SET lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+                 updated_at = clock_timestamp()
+             WHERE run_id = $1
+             RETURNING lease_expires_at, clock_timestamp() AS db_now",
+        )
+        .bind(lease.run_id)
+        .bind(lease_seconds as f64)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(LeaseRenewal {
+            lease_expires_at: row.get("lease_expires_at"),
+            db_now: row.get("db_now"),
         }))
     }
 
@@ -1233,8 +1266,9 @@ impl PetuniaDb {
             return Ok(SteerConsumeOutcome::RejectedStale);
         }
 
-        let content = json!([{"type": "text", "text": steer_text}]);
-        let est = (steer_text.len() / 4).max(1) as i32;
+        let safe_steer = redact_sensitive_text(&steer_text);
+        let content = json!([{"type": "text", "text": safe_steer}]);
+        let est = (safe_steer.len() / 4).max(1) as i32;
         sqlx::query(
             "INSERT INTO transcripts (
                 conversation_id, run_id, run_kind, turn_index, role, content, token_estimate
@@ -1328,16 +1362,20 @@ impl PetuniaDb {
             .bind(&lease.user_email)
             .fetch_optional(&mut *tx)
             .await?;
-        let req_ok = match req_user {
-            Some(r) => {
-                r.get::<String, _>("status") == "active"
-                    && r.get::<i16, _>("authority_rank") >= min_authority_rank
-            }
-            None => false,
-        };
-        if !req_ok {
+        let Some(r) = req_user else {
             tx.commit().await?;
-            return Ok(FinalReplyReservation::RequesterUnauthorized);
+            return Ok(FinalReplyReservation::RequesterDisabled);
+        };
+        if r.get::<String, _>("status") != "active" {
+            tx.commit().await?;
+            return Ok(FinalReplyReservation::RequesterDisabled);
+        }
+        let live_rank: i16 = r.get("authority_rank");
+        if live_rank < min_authority_rank {
+            let new_authority = Authority::from_rank(live_rank)
+                .map_err(|e| DbError::InvalidData(e.to_string()))?;
+            tx.commit().await?;
+            return Ok(FinalReplyReservation::RequesterDemoted { new_authority });
         }
 
         let (authorized_cancel, authorized_steer) =
@@ -1352,29 +1390,74 @@ impl PetuniaDb {
             return Ok(FinalReplyReservation::BlockedBySteer);
         }
 
+        // Check ANY existing `is_final_reply = true` claim on this request (preventing duplicate
+        // outbound replies across turns, different call_ids, or slightly altered arguments!).
         let existing = sqlx::query(
             "SELECT effect_claim_id, status
              FROM effect_claims
-             WHERE run_id = $1 AND effect_key = $2
+             WHERE request_id = $1 AND is_final_reply = true
+             ORDER BY created_at ASC
+             LIMIT 1
              FOR UPDATE",
         )
-        .bind(lease.run_id)
-        .bind(effect_key)
+        .bind(&lease.request_id)
         .fetch_optional(&mut *tx)
         .await?;
 
         if let Some(ex) = existing {
             let cid: String = ex.get("effect_claim_id");
             let st: String = ex.get("status");
-            tx.commit().await?;
-            if st == "completed" {
-                return Ok(FinalReplyReservation::AlreadyCompleted {
-                    effect_claim_id: cid,
-                });
+            match st.as_str() {
+                "completed" => {
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::AlreadyCompleted {
+                        effect_claim_id: cid,
+                    });
+                }
+                "dispatching" | "reconciliation_required" => {
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::AmbiguousExisting {
+                        effect_claim_id: cid,
+                    });
+                }
+                "not_executed" => {
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::AlreadyNotExecuted {
+                        effect_claim_id: cid,
+                    });
+                }
+                "pending_confirmation" => {
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::PendingConfirmation {
+                        effect_claim_id: cid,
+                    });
+                }
+                "claimed" | "retryable" | "failed" => {
+                    sqlx::query(
+                        "UPDATE effect_claims
+                         SET status = 'dispatching',
+                             last_worker_id = $2,
+                             last_lease_epoch = $3,
+                             updated_at = clock_timestamp()
+                         WHERE effect_claim_id = $1",
+                    )
+                    .bind(&cid)
+                    .bind(&lease.lease_owner)
+                    .bind(lease.lease_epoch)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::Reserved {
+                        effect_claim_id: cid,
+                    });
+                }
+                _ => {
+                    tx.commit().await?;
+                    return Ok(FinalReplyReservation::AmbiguousExisting {
+                        effect_claim_id: cid,
+                    });
+                }
             }
-            return Ok(FinalReplyReservation::Reserved {
-                effect_claim_id: cid,
-            });
         }
 
         let claim_id = format!("ec_{}", Uuid::now_v7().simple());

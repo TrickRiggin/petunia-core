@@ -481,7 +481,7 @@ CREATE TRIGGER trg_tool_calls_append_only
 BEFORE UPDATE OR DELETE ON tool_calls
 FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
--- Trigger 4: effect_claims identity lock, lease-fenced updates, terminal immutability & admin reconciliation guard
+-- Trigger 4: effect_claims lease-fenced insert/update, identity lock, terminal immutability & admin reconciliation guard
 CREATE OR REPLACE FUNCTION fn_effect_claims_guard() RETURNS TRIGGER AS $$
 DECLARE
     res_action TEXT;
@@ -491,6 +491,26 @@ DECLARE
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'effect_claims rows cannot be deleted';
+    END IF;
+
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.last_worker_id IS NULL OR NEW.last_lease_epoch IS NULL THEN
+            RAISE EXCEPTION 'effect_claim % insert requires non-null last_worker_id and last_lease_epoch',
+                NEW.effect_claim_id;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM runs r
+            WHERE r.run_id = NEW.run_id
+              AND r.request_id = NEW.request_id
+              AND r.status = 'running'
+              AND r.lease_owner = NEW.last_worker_id
+              AND r.lease_epoch = NEW.last_lease_epoch
+              AND r.lease_expires_at > clock_timestamp()
+        ) THEN
+            RAISE EXCEPTION 'effect_claim % insert rejected: worker (%) epoch (%) does not hold active unexpired lease on run %',
+                NEW.effect_claim_id, NEW.last_worker_id, NEW.last_lease_epoch, NEW.run_id;
+        END IF;
+        RETURN NEW;
     END IF;
 
     IF OLD.effect_claim_id IS DISTINCT FROM NEW.effect_claim_id
@@ -514,22 +534,22 @@ BEGIN
         OR NEW.completed_at IS DISTINCT FROM OLD.completed_at
     );
 
-    -- Terminal claims are completely immutable.
+    -- Terminal claims are completely immutable across all columns.
     IF OLD.status IN ('completed', 'not_executed') THEN
-        IF NEW.status IS DISTINCT FROM OLD.status
-           OR evidence_changed
-           OR NEW.resolution IS DISTINCT FROM OLD.resolution
-           OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at THEN
+        IF NEW IS DISTINCT FROM OLD THEN
             RAISE EXCEPTION 'effect_claim % is terminal (%) and immutable',
                 OLD.effect_claim_id, OLD.status;
         END IF;
         RETURN NEW;
     END IF;
 
-    -- Reconciliation-parked claims: evidence cannot be mutated without audited active-admin resolution.
+    -- Reconciliation-parked claims: evidence and lease attribution cannot be mutated without audited active-admin resolution.
     IF OLD.status = 'reconciliation_required' THEN
         IF NEW.status = 'reconciliation_required' THEN
-            IF evidence_changed OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at THEN
+            IF evidence_changed
+               OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at
+               OR NEW.last_worker_id IS DISTINCT FROM OLD.last_worker_id
+               OR NEW.last_lease_epoch IS DISTINCT FROM OLD.last_lease_epoch THEN
                 RAISE EXCEPTION 'effect_claim % evidence cannot be modified while remaining in reconciliation_required',
                     OLD.effect_claim_id;
             END IF;
@@ -587,34 +607,35 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- Reaper / crash-park path: dispatching -> reconciliation_required with unchanged evidence.
-    IF OLD.status = 'dispatching' AND NEW.status = 'reconciliation_required' THEN
-        IF evidence_changed THEN
-            RAISE EXCEPTION 'effect_claim % cannot alter evidence when parking into reconciliation_required',
-                OLD.effect_claim_id;
-        END IF;
+    -- Active matching unexpired lease check FIRST (allows active worker to park into
+    -- reconciliation_required with safe_output/safe_error evidence, while strictly rejecting
+    -- NULL or stale worker/epoch!).
+    IF NEW.last_worker_id IS NOT NULL
+       AND NEW.last_lease_epoch IS NOT NULL
+       AND EXISTS (
+           SELECT 1 FROM runs r
+           WHERE r.run_id = OLD.run_id
+             AND r.status = 'running'
+             AND r.lease_owner = NEW.last_worker_id
+             AND r.lease_epoch = NEW.last_lease_epoch
+             AND r.lease_expires_at > clock_timestamp()
+       ) THEN
         RETURN NEW;
     END IF;
 
-    -- All other mutations on non-terminal claims require an active unexpired lease on the owning run.
-    IF NOT EXISTS (
-        SELECT 1 FROM runs r
-        WHERE r.run_id = OLD.run_id
-          AND r.status = 'running'
-          AND r.lease_expires_at > clock_timestamp()
-          AND (NEW.last_lease_epoch IS NULL OR r.lease_epoch = NEW.last_lease_epoch)
-          AND (NEW.last_worker_id IS NULL OR r.lease_owner = NEW.last_worker_id)
-    ) THEN
-        RAISE EXCEPTION 'effect_claim % mutation rejected: owning run % has no matching active unexpired lease',
-            OLD.effect_claim_id, OLD.run_id;
+    -- Lease-less reaper/drain/cancel sweep fallback: ONLY dispatching -> reconciliation_required
+    -- with unchanged evidence is allowed without an active matching lease!
+    IF OLD.status = 'dispatching' AND NEW.status = 'reconciliation_required' AND NOT evidence_changed THEN
+        RETURN NEW;
     END IF;
 
-    RETURN NEW;
+    RAISE EXCEPTION 'effect_claim % mutation rejected: owning run % has no matching active unexpired lease for worker (%) epoch (%)',
+        OLD.effect_claim_id, OLD.run_id, COALESCE(NEW.last_worker_id, '<null>'), COALESCE(NEW.last_lease_epoch::text, '<null>');
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER trg_effect_claims_guard
-BEFORE UPDATE OR DELETE ON effect_claims
+BEFORE INSERT OR UPDATE OR DELETE ON effect_claims
 FOR EACH ROW EXECUTE FUNCTION fn_effect_claims_guard();
 
 -- Trigger 4b: effect_claim_attempts lease-fenced insert/update & identity immutability guard

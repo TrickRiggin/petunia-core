@@ -208,8 +208,10 @@ impl PetuniaDb {
         Ok(event_id)
     }
 
-    pub async fn list_admin_events_after(
+    /// Admin-scoped Governance SSE event reader.
+    pub async fn list_admin_events_after_admin(
         &self,
+        _admin: &AdminScope,
         after_event_id: i64,
         limit: i64,
     ) -> Result<Vec<AdminEventRow>, DbError> {

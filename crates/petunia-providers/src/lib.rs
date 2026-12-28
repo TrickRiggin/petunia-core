@@ -11,6 +11,67 @@ pub use gemini::GoogleGeminiProvider;
 pub use openai::OpenAiResponsesProvider;
 pub use replay::adapt_messages_for_origin;
 
+const MAX_ERROR_BODY_BYTES: usize = 65_536;
+
+/// Reads a non-2xx HTTP error response body bounded to 64 KiB and 15 seconds while honoring
+/// cancellation. Returns `None` if `cancel` fired before reading finished.
+pub(crate) async fn read_bounded_error_body(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    use futures::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            if buf.is_empty() {
+                return Some("timed out reading provider error body".to_string());
+            }
+            break;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            r = tokio::time::timeout(rem, stream.next()) => {
+                match r {
+                    Ok(item) => item,
+                    Err(_) => {
+                        if buf.is_empty() {
+                            return Some("timed out reading provider error body".to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        match next {
+            Some(Ok(chunk)) => {
+                let space = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+                if space == 0 {
+                    break;
+                }
+                let take = chunk.len().min(space);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= MAX_ERROR_BODY_BYTES {
+                    break;
+                }
+            }
+            Some(Err(e)) => {
+                if buf.is_empty() {
+                    return Some(format!("error reading provider error body: {e}"));
+                }
+                break;
+            }
+            None => break,
+        }
+    }
+
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 use async_trait::async_trait;
 use futures::Stream;
 use petunia_types::{

@@ -10,7 +10,6 @@ use petunia_types::{
     NormalizedUsage, UsageStatus,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -202,7 +201,9 @@ enum ActiveBlock {
     ToolUse {
         raw_id: String,
         name: String,
+        initial_input: Option<Value>,
         json_buf: String,
+        saw_json_delta: bool,
     },
     Thinking {
         thinking_buf: String,
@@ -255,20 +256,10 @@ impl ModelProvider for AnthropicMessagesProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let (tx, rx) = mpsc::channel(2);
-                    let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
-                    return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
-                }
-                r = tokio::time::timeout(Duration::from_secs(15), resp.text()) => {
-                    match r {
-                        Ok(Ok(t)) => t,
-                        Ok(Err(e)) => format!("error reading error body: {e}"),
-                        Err(_) => "timed out reading provider error body".to_string(),
-                    }
-                }
+            let Some(text) = crate::read_bounded_error_body(resp, &cancel).await else {
+                let (tx, rx) = mpsc::channel(2);
+                let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
+                return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
             };
             return Err(ProviderError::ApiStatus {
                 status: status.as_u16(),
@@ -382,10 +373,13 @@ impl ModelProvider for AnthropicMessagesProvider {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
+                                        let initial_input = cb.get("input").cloned();
                                         active_block = Some(ActiveBlock::ToolUse {
                                             raw_id,
                                             name,
+                                            initial_input,
                                             json_buf: String::new(),
+                                            saw_json_delta: false,
                                         });
                                     }
                                     Some("thinking") => {
@@ -429,11 +423,15 @@ impl ModelProvider for AnthropicMessagesProvider {
                                         }
                                     }
                                     Some("input_json_delta") => {
-                                        if let Some(ActiveBlock::ToolUse { json_buf, .. }) =
-                                            &mut active_block
+                                        if let Some(ActiveBlock::ToolUse {
+                                            json_buf,
+                                            saw_json_delta,
+                                            ..
+                                        }) = &mut active_block
                                             && let Some(p) =
                                                 delta.get("partial_json").and_then(Value::as_str)
                                         {
+                                            *saw_json_delta = true;
                                             json_buf.push_str(p);
                                         }
                                     }
@@ -465,15 +463,26 @@ impl ModelProvider for AnthropicMessagesProvider {
                                     ActiveBlock::ToolUse {
                                         raw_id,
                                         name,
+                                        initial_input,
                                         json_buf,
+                                        saw_json_delta,
                                     } => {
-                                        let payload = if json_buf.trim().is_empty() {
-                                            "{}"
+                                        // Require an explicit JSON object: either parsed from
+                                        // streamed `input_json_delta`s or provided as `input: {}`
+                                        // on `content_block_start`. Never invent `{}` on malformed
+                                        // or non-object tool arguments.
+                                        let parsed_obj = if saw_json_delta {
+                                            if json_buf.trim().is_empty() {
+                                                initial_input.filter(|v| v.is_object())
+                                            } else {
+                                                serde_json::from_str::<Value>(&json_buf)
+                                                    .ok()
+                                                    .filter(|v| v.is_object())
+                                            }
                                         } else {
-                                            &json_buf
+                                            initial_input.filter(|v| v.is_object())
                                         };
-                                        if let Ok(arguments) =
-                                            serde_json::from_str::<Value>(payload)
+                                        if let Some(arguments) = parsed_obj
                                             && !raw_id.is_empty()
                                             && !name.is_empty()
                                         {

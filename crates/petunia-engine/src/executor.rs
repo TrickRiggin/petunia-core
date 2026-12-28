@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -67,42 +68,44 @@ impl ScopedTurnAbort {
         let stop_c = watcher_stop.clone();
 
         tokio::spawn(async move {
-            loop {
-                match &cancel_wakeup {
-                    Some(notify) => {
-                        tokio::select! {
-                            biased;
-                            _ = stop_c.cancelled() => return,
-                            _ = lease_c.cancelled() => {
-                                tok_c.cancel();
-                                return;
-                            }
-                            _ = sd_c.cancelled() => {
-                                tok_c.cancel();
-                                return;
-                            }
-                            _ = notify.notified() => {
-                                // Only abort the current turn if an active owner/admin cancel exists!
-                                if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
-                                    tok_c.cancel();
-                                    return;
-                                }
-                            }
+            if let Some(notify) = cancel_wakeup {
+                loop {
+                    // Register the Notify waiter BEFORE querying Postgres so a cancel
+                    // notification arriving before or during the DB query can NEVER be missed!
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
+                        tok_c.cancel();
+                        return;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        _ = stop_c.cancelled() => return,
+                        _ = lease_c.cancelled() => {
+                            tok_c.cancel();
+                            return;
+                        }
+                        _ = sd_c.cancelled() => {
+                            tok_c.cancel();
+                            return;
+                        }
+                        _ = notified => {
+                            // Re-check Postgres immediately at the top of the loop.
                         }
                     }
-                    None => {
-                        tokio::select! {
-                            biased;
-                            _ = stop_c.cancelled() => return,
-                            _ = lease_c.cancelled() => {
-                                tok_c.cancel();
-                                return;
-                            }
-                            _ = sd_c.cancelled() => {
-                                tok_c.cancel();
-                                return;
-                            }
-                        }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop_c.cancelled() => {}
+                    _ = lease_c.cancelled() => {
+                        tok_c.cancel();
+                    }
+                    _ = sd_c.cancelled() => {
+                        tok_c.cancel();
                     }
                 }
             }
@@ -179,14 +182,24 @@ impl RunExecutor {
             let hb_interval = Duration::from_secs(self.config.worker.heartbeat_seconds);
             let lease_secs = self.config.worker.lease_seconds;
             let safety_margin = Duration::from_secs((lease_secs / 6).clamp(1, 10));
-            let initial_safe_window =
-                Duration::from_secs(lease_secs).saturating_sub(safety_margin).max(Duration::from_secs(1));
+            // Anchor the initial local deadline directly to the DB-granted TTL from claim time
+            // (`claimed_at_monotonic`), accounting for any delay between claim and executor start!
+            let granted_db_ttl = (lease_clone.lease_expires_at - lease_clone.claimed_db_now)
+                .max(time::Duration::ZERO)
+                .unsigned_abs();
+            let initial_safe_ttl = granted_db_ttl.saturating_sub(safety_margin);
+            let initial_deadline = lease_clone.claimed_at_monotonic + initial_safe_ttl;
             let lease_cancel = lease_cancel.clone();
             let hb_stop = heartbeat_stop.clone();
 
             tokio::spawn(async move {
-                let mut local_deadline = Instant::now() + initial_safe_window;
-                let mut next_tick = Instant::now() + hb_interval;
+                let mut local_deadline = initial_deadline;
+                if Instant::now() >= local_deadline {
+                    warn!(run_id = %lease_clone.run_id, "claim-to-start delay exceeded safe lease window; self-aborting");
+                    lease_cancel.cancel();
+                    return;
+                }
+                let mut next_tick = (lease_clone.claimed_at_monotonic + hb_interval).max(Instant::now());
                 loop {
                     tokio::select! {
                         biased;
@@ -791,12 +804,20 @@ impl RunExecutor {
                 })
                 .collect();
 
-            // Scrub sensitive tokens/URLs inside model-generated tool arguments BEFORE appending to
-            // the immutable transcript so secrets cannot leak into audit history.
+            // Scrub sensitive tokens/URLs inside model-generated text AND tool arguments BEFORE
+            // appending to immutable transcripts or persisting `runs.final_output`.
+            let safe_final_text = redact_sensitive_text(&collected.text);
             let sanitized_blocks: Vec<ContentBlock> = collected
                 .blocks
                 .iter()
                 .map(|blk| match blk {
+                    ContentBlock::Text {
+                        text,
+                        thought_signature,
+                    } => ContentBlock::Text {
+                        text: redact_sensitive_text(text),
+                        thought_signature: thought_signature.clone(),
+                    },
                     ContentBlock::ToolCall {
                         call_id,
                         provider_call_id,
@@ -859,7 +880,7 @@ impl RunExecutor {
                         .complete_run_fenced(
                             lease,
                             turn_index + 1,
-                            &collected.text,
+                            &safe_final_text,
                             None,
                             RequestStatus::Completed,
                         )
@@ -925,10 +946,10 @@ impl RunExecutor {
                 active_authority = post_inf_user.authority;
                 authorized_tools = self.tools.list_tools(active_authority).await;
             }
-            let authorized_names: HashSet<String> =
+            let mut authorized_names: HashSet<String> =
                 authorized_tools.iter().map(|t| t.name.clone()).collect();
 
-            let ctx = ToolExecutionContext {
+            let mut ctx = ToolExecutionContext {
                 run_id: lease.run_id,
                 request_id: lease.request_id.clone(),
                 conversation_id: lease.conversation_id,
@@ -957,29 +978,37 @@ impl RunExecutor {
                 Some(cancel_wakeup.clone()),
             );
 
-            // 3a. Run authorized read-only calls concurrently with bounded semaphore.
+            // 3a. Run authorized read-only calls concurrently in a JoinSet (auto-aborts children on drop!).
             let read_sem = Arc::new(Semaphore::new(8));
-            let mut read_handles = Vec::new();
+            let mut read_set: JoinSet<IndexedToolOutcome> = JoinSet::new();
+            let mut read_task_meta: std::collections::HashMap<
+                tokio::task::Id,
+                (usize, String, Option<String>, String, String),
+            > = std::collections::HashMap::new();
+            let mut read_idx_map: std::collections::HashMap<tokio::task::Id, usize> =
+                std::collections::HashMap::new();
+
             for (idx, call_id, prov_id, name, canon, args, eff) in &classified {
                 if *eff == EffectClass::Read {
                     let idx = *idx;
-                    let call_id = call_id.clone();
-                    let prov_id = prov_id.clone();
-                    let name = name.clone();
-                    let canon = canon.clone();
-                    let args = args.clone();
+                    let call_id_c = call_id.clone();
+                    let prov_id_c = prov_id.clone();
+                    let name_c = name.clone();
+                    let canon_c = canon.clone();
+                    let args_c = args.clone();
                     let tools = self.tools.clone();
-                    let ctx = ctx.clone();
+                    let ctx_c = ctx.clone();
                     let cancel = tool_abort.token();
                     let sem = read_sem.clone();
-                    let is_allowed = !requester_disabled_mid_turn && authorized_names.contains(&name);
+                    let is_allowed =
+                        !requester_disabled_mid_turn && authorized_names.contains(name);
 
-                    read_handles.push(tokio::spawn(async move {
+                    let handle = read_set.spawn(async move {
                         let _permit = sem.acquire_owned().await;
                         let outcome = if !is_allowed {
                             synthetic_denied_outcome(
-                                &name,
-                                &canon,
+                                &name_c,
+                                &canon_c,
                                 EffectClass::Read,
                                 if requester_disabled_mid_turn {
                                     "user was disabled before tool dispatch"
@@ -988,27 +1017,67 @@ impl RunExecutor {
                                 },
                             )
                         } else if cancel.is_cancelled() {
-                            synthetic_cancelled_outcome(&name, EffectClass::Read)
+                            synthetic_cancelled_outcome(&name_c, EffectClass::Read)
                         } else {
                             tools
                                 .execute_tool(
-                                    &ctx,
+                                    &ctx_c,
                                     &ToolCallRequest {
-                                        tool_call_id: call_id.clone(),
-                                        external_name: name.clone(),
-                                        arguments: args,
+                                        tool_call_id: call_id_c.clone(),
+                                        external_name: name_c.clone(),
+                                        arguments: args_c,
                                     },
                                     cancel,
                                 )
                                 .await
                         };
-                        (idx, call_id, prov_id, name, outcome)
-                    }));
+                        (call_id_c, prov_id_c, name_c, outcome)
+                    });
+                    let tid = handle.id();
+                    read_idx_map.insert(tid, idx);
+                    read_task_meta.insert(
+                        tid,
+                        (idx, call_id.clone(), prov_id.clone(), name.clone(), canon.clone()),
+                    );
                 }
             }
-            for h in read_handles {
-                if let Ok((idx, call_id, prov_id, name, outcome)) = h.await {
-                    results[idx] = Some((call_id, prov_id, name, outcome));
+            while let Some(res) = read_set.join_next_with_id().await {
+                match res {
+                    Ok((tid, outcome_tuple)) => {
+                        if let Some(idx) = read_idx_map.remove(&tid) {
+                            read_task_meta.remove(&tid);
+                            results[idx] = Some(outcome_tuple);
+                        }
+                    }
+                    Err(join_err) => {
+                        let tid = join_err.id();
+                        if let Some((idx, call_id, prov_id, name, canon)) =
+                            read_task_meta.remove(&tid)
+                        {
+                            read_idx_map.remove(&tid);
+                            warn!(run_id = %lease.run_id, tool = %name, error = %join_err, "read tool task failed/panicked");
+                            results[idx] = Some((
+                                call_id,
+                                prov_id,
+                                name.clone(),
+                                ToolCallOutcome {
+                                    mcp_server: None,
+                                    canonical_tool_id: canon,
+                                    effect_class: EffectClass::Read,
+                                    status: "failed".to_string(),
+                                    is_error: true,
+                                    output: json!({
+                                        "error": format!("read tool task panicked: {join_err}"),
+                                        "tool": name,
+                                    }),
+                                    safe_error: Some(json!({"code": "tool_task_panic"})),
+                                    effect_claim_id: None,
+                                    duration_ms: 0,
+                                    park_run_status: None,
+                                },
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -1067,8 +1136,10 @@ impl RunExecutor {
                     }
 
                     let args_sha = canonical_json_sha256(args);
-                    let effect_key = format!("final_reply:{turn_index}:{call_id}:{args_sha}");
-                    let reservation = match self
+                    // Request-scoped effect key ensures a final reply can NEVER be dispatched
+                    // twice for the same request even across different turns, call IDs, or edits!
+                    let effect_key = format!("final_reply:{}:{}", lease.request_id, canon);
+                    let mut reservation = match self
                         .db
                         .reserve_final_reply_claim_fenced(
                             lease,
@@ -1086,6 +1157,49 @@ impl RunExecutor {
                         Err(e) => return Err(e.into()),
                     };
 
+                    // If the requester was demoted before FinalReply dispatch, immediately narrow
+                    // active authority, tool context, and allowlist for this AND all subsequent writes.
+                    if let FinalReplyReservation::RequesterDemoted { new_authority } = reservation {
+                        active_authority = new_authority;
+                        ctx.authority = active_authority;
+                        authorized_tools = self.tools.list_tools(active_authority).await;
+                        authorized_names =
+                            authorized_tools.iter().map(|t| t.name.clone()).collect();
+                        if !authorized_names.contains(name) {
+                            results[*idx] = Some((
+                                call_id.clone(),
+                                prov_id.clone(),
+                                name.clone(),
+                                synthetic_denied_outcome(
+                                    name,
+                                    canon,
+                                    *eff,
+                                    "user was demoted before final reply dispatch",
+                                ),
+                            ));
+                            continue;
+                        }
+                        reservation = match self
+                            .db
+                            .reserve_final_reply_claim_fenced(
+                                lease,
+                                turn_index,
+                                active_authority.rank(),
+                                &effect_key,
+                                canon,
+                                &args_sha,
+                                OwnershipMode::Engine,
+                            )
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(DbError::LeaseLost { .. }) => {
+                                return Ok(ExecutionOutcome::LeaseLost)
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
+                    }
+
                     let outcome = match reservation {
                         FinalReplyReservation::BlockedByCancel => {
                             cancel_triggered = true;
@@ -1094,13 +1208,26 @@ impl RunExecutor {
                         FinalReplyReservation::BlockedBySteer => {
                             synthetic_steered_final_reply_outcome(name)
                         }
-                        FinalReplyReservation::RequesterUnauthorized => {
+                        FinalReplyReservation::RequesterDisabled => {
                             requester_disabled_mid_turn = true;
                             synthetic_denied_outcome(
                                 name,
                                 canon,
                                 *eff,
-                                "requester disabled or demoted before final reply dispatch",
+                                "requester disabled before final reply dispatch",
+                            )
+                        }
+                        FinalReplyReservation::RequesterDemoted { new_authority } => {
+                            active_authority = new_authority;
+                            ctx.authority = active_authority;
+                            authorized_tools = self.tools.list_tools(active_authority).await;
+                            authorized_names =
+                                authorized_tools.iter().map(|t| t.name.clone()).collect();
+                            synthetic_denied_outcome(
+                                name,
+                                canon,
+                                *eff,
+                                "requester authority narrowed again before final reply dispatch",
                             )
                         }
                         FinalReplyReservation::AlreadyCompleted { effect_claim_id } => {
@@ -1113,11 +1240,65 @@ impl RunExecutor {
                                 output: json!({
                                     "deduplicated": true,
                                     "effect_claim_id": effect_claim_id,
+                                    "reason": "final reply already delivered for this request",
                                 }),
                                 safe_error: None,
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
                                 park_run_status: None,
+                            }
+                        }
+                        FinalReplyReservation::AmbiguousExisting { effect_claim_id } => {
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon.clone(),
+                                effect_class: EffectClass::FinalReply,
+                                status: "reconciliation_required".to_string(),
+                                is_error: true,
+                                output: json!({
+                                    "reconciliation_required": true,
+                                    "effect_claim_id": effect_claim_id,
+                                    "reason": "existing final reply claim is ambiguous; refusing to auto-replay",
+                                }),
+                                safe_error: Some(json!({"code": "ambiguous_existing_final_reply"})),
+                                effect_claim_id: Some(effect_claim_id),
+                                duration_ms: 0,
+                                park_run_status: Some(RunStatus::ReconciliationRequired),
+                            }
+                        }
+                        FinalReplyReservation::AlreadyNotExecuted { effect_claim_id } => {
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon.clone(),
+                                effect_class: EffectClass::FinalReply,
+                                status: "denied".to_string(),
+                                is_error: true,
+                                output: json!({
+                                    "denied": true,
+                                    "effect_claim_id": effect_claim_id,
+                                    "reason": "final reply claim was reconciled as not_executed",
+                                }),
+                                safe_error: Some(json!({"code": "reconciled_not_executed"})),
+                                effect_claim_id: Some(effect_claim_id),
+                                duration_ms: 0,
+                                park_run_status: None,
+                            }
+                        }
+                        FinalReplyReservation::PendingConfirmation { effect_claim_id } => {
+                            ToolCallOutcome {
+                                mcp_server: None,
+                                canonical_tool_id: canon.clone(),
+                                effect_class: EffectClass::FinalReply,
+                                status: "waiting_confirmation".to_string(),
+                                is_error: false,
+                                output: json!({
+                                    "waiting_confirmation": true,
+                                    "effect_claim_id": effect_claim_id,
+                                }),
+                                safe_error: None,
+                                effect_claim_id: Some(effect_claim_id),
+                                duration_ms: 0,
+                                park_run_status: Some(RunStatus::WaitingConfirmation),
                             }
                         }
                         FinalReplyReservation::Reserved { effect_claim_id } => {
@@ -1142,6 +1323,8 @@ impl RunExecutor {
                                 == Some(RunStatus::ReconciliationRequired)
                             {
                                 "reconciliation_required"
+                            } else if out.park_run_status == Some(RunStatus::WaitingConfirmation) {
+                                "pending_confirmation"
                             } else if out.is_error {
                                 "failed"
                             } else {
@@ -1211,8 +1394,10 @@ impl RunExecutor {
                 }
                 if sig_check.requester_authority.rank() < active_authority.rank() {
                     active_authority = sig_check.requester_authority;
-                    let updated_tools = self.tools.list_tools(active_authority).await;
-                    if !updated_tools.iter().any(|t| t.name == *name) {
+                    ctx.authority = active_authority;
+                    authorized_tools = self.tools.list_tools(active_authority).await;
+                    authorized_names = authorized_tools.iter().map(|t| t.name.clone()).collect();
+                    if !authorized_names.contains(name) {
                         results[*idx] = Some((
                             call_id.clone(),
                             prov_id.clone(),
@@ -1423,7 +1608,8 @@ impl RunExecutor {
                 if let Some(outcome) = self.finish_cancelled(lease, turn_index).await? {
                     return Ok(OverflowAction::Stop(outcome));
                 }
-                Ok(OverflowAction::Fail)
+                // Cancel was revoked mid-compaction; retry the turn cleanly instead of failing!
+                Ok(OverflowAction::RetryTurn)
             }
             Ok(CompactionOutcome::Failed(_) | CompactionOutcome::Skipped) => {
                 Ok(OverflowAction::Fail)

@@ -10,7 +10,6 @@ use petunia_types::{
     NormalizedUsage, UsageStatus,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -227,20 +226,10 @@ impl ModelProvider for GoogleGeminiProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let text = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let (tx, rx) = mpsc::channel(2);
-                    let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
-                    return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
-                }
-                r = tokio::time::timeout(Duration::from_secs(15), resp.text()) => {
-                    match r {
-                        Ok(Ok(t)) => t,
-                        Ok(Err(e)) => format!("error reading error body: {e}"),
-                        Err(_) => "timed out reading provider error body".to_string(),
-                    }
-                }
+            let Some(text) = crate::read_bounded_error_body(resp, &cancel).await else {
+                let (tx, rx) = mpsc::channel(2);
+                let _ = tx.send(Ok(TurnEvent::Cancelled)).await;
+                return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
             };
             return Err(ProviderError::ApiStatus {
                 status: status.as_u16(),
@@ -353,8 +342,11 @@ impl ModelProvider for GoogleGeminiProvider {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_string();
-                                    let args =
-                                        fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                                    let args = match fc.get("args") {
+                                        Some(v) if v.is_object() => v.clone(),
+                                        None => json!({}),
+                                        Some(_) => continue, // Reject non-object args!
+                                    };
                                     call_seq += 1;
                                     let native_id = fc
                                         .get("id")

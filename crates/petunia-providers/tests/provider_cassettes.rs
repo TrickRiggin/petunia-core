@@ -860,3 +860,272 @@ async fn gemini_keeps_unsigned_and_signed_text_parts_distinct_and_generates_uniq
     };
     assert_ne!(id1, id2, "fallback Gemini call_ids must never repeat across turns");
 }
+
+#[tokio::test]
+async fn gemini_empty_text_signature_carrier_replays_on_gemini_and_drops_on_anthropic() {
+    let sse = vec![
+        "data: {\"responseId\":\"g_empty_sig\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Visible answer.\"}]}}]}\n\n".to_string(),
+        "data: {\"responseId\":\"g_empty_sig\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_TRAILING_EMPTY\"}]}}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":5,\"totalTokenCount\":35}}\n\n".to_string(),
+    ];
+    let (base_url, _, _) =
+        spawn_mock_sse_server("/v1beta/models/gemini-2.5-pro:streamGenerateContent", sse, None)
+            .await;
+    let gem = GoogleGeminiProvider::with_base_url("gemini", base_url, test_http_client(), "k");
+    let gem_model = ModelSpec {
+        provider: "gemini".into(),
+        api_protocol: ApiProtocol::GoogleGemini,
+        model: "gemini-2.5-pro".into(),
+        reasoning_effort: None,
+        context_window: 1_000_000,
+        max_output_tokens: 1024,
+    };
+    let req = TurnRequest {
+        model: gem_model.clone(),
+        prompt_cache_key: "k".into(),
+        system_blocks: vec!["Sys".into()],
+        tools: vec![],
+        messages: vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("hi")],
+            origin: None,
+        }],
+        allow_parallel_tool_calls: true,
+    };
+    let out = collect_turn_stream(
+        gem.stream_turn(req, CancellationToken::new()).await.unwrap(),
+        "gemini-2.5-pro",
+        |_| {},
+    )
+    .await;
+    assert!(out.error.is_none());
+    assert_eq!(out.blocks.len(), 2);
+
+    let history = vec![
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("hi")],
+            origin: None,
+        },
+        CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            blocks: out.blocks.clone(),
+            origin: Some(gem_model.origin()),
+        },
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("next")],
+            origin: None,
+        },
+    ];
+
+    // Same-origin Gemini replay MUST preserve the empty-text signature carrier!
+    let gem_body = gem
+        .build_request_body(&TurnRequest {
+            model: gem_model,
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: history.clone(),
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let gem_parts = gem_body["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(gem_parts.len(), 2);
+    assert_eq!(gem_parts[1]["thoughtSignature"], "SIG_TRAILING_EMPTY");
+
+    // Cross-origin Anthropic replay MUST drop the empty text block so no `{"type":"text","text":""}` is emitted!
+    let ant = AnthropicMessagesProvider::new(test_http_client(), "k");
+    let ant_body = ant
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "anthropic".into(),
+                api_protocol: ApiProtocol::AnthropicMessages,
+                model: "claude-opus-4-6".into(),
+                reasoning_effort: None,
+                context_window: 200_000,
+                max_output_tokens: 1024,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: history,
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let ant_asst_blocks = ant_body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(ant_asst_blocks.len(), 1);
+    assert_eq!(ant_asst_blocks[0]["type"], "text");
+    assert_eq!(ant_asst_blocks[0]["text"], "Visible answer.");
+}
+
+#[tokio::test]
+async fn anthropic_and_gemini_reject_malformed_or_non_object_tool_arguments() {
+    // Anthropic: missing input with no deltas -> rejected; non-object JSON delta -> rejected;
+    // explicit `input: {}` on content_block_start with no deltas -> accepted!
+    let ant_sse = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_arg\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_missing\",\"name\":\"write_item\"}}\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_array\",\"name\":\"write_item\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[1,2,3]\"}}\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_valid_empty\",\"name\":\"read_status\",\"input\":{}}}\n\n".to_string(),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ];
+    let (u_ant, _, _) = spawn_mock_sse_server("/v1/messages", ant_sse, None).await;
+    let ant = AnthropicMessagesProvider::with_base_url("anthropic", u_ant, test_http_client(), "k");
+    let ant_out = collect_turn_stream(
+        ant.stream_turn(
+            TurnRequest {
+                model: ModelSpec {
+                    provider: "anthropic".into(),
+                    api_protocol: ApiProtocol::AnthropicMessages,
+                    model: "claude-opus-4-6".into(),
+                    reasoning_effort: None,
+                    context_window: 200_000,
+                    max_output_tokens: 1024,
+                },
+                prompt_cache_key: "k".into(),
+                system_blocks: vec![],
+                tools: vec![],
+                messages: vec![CanonicalMessage {
+                    role: CanonicalRole::User,
+                    blocks: vec![ContentBlock::text("go")],
+                    origin: None,
+                }],
+                allow_parallel_tool_calls: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+        "claude-opus-4-6",
+        |_| {},
+    )
+    .await;
+    assert!(ant_out.error.is_none());
+    let calls: Vec<_> = ant_out
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, vec!["tu_valid_empty"]);
+
+    // Gemini: non-object `args` array rejected, object `args` accepted!
+    let gem_sse = vec![
+        "data: {\"responseId\":\"g_args\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_bad\",\"name\":\"write_item\",\"args\":[\"not_obj\"]}},{\"functionCall\":{\"id\":\"fc_ok\",\"name\":\"read_status\",\"args\":{\"k\":1}}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"totalTokenCount\":25}}\n\n".to_string(),
+    ];
+    let (u_gem, _, _) =
+        spawn_mock_sse_server("/v1beta/models/gemini-2.5-pro:streamGenerateContent", gem_sse, None)
+            .await;
+    let gem = GoogleGeminiProvider::with_base_url("gemini", u_gem, test_http_client(), "k");
+    let gem_out = collect_turn_stream(
+        gem.stream_turn(
+            TurnRequest {
+                model: ModelSpec {
+                    provider: "gemini".into(),
+                    api_protocol: ApiProtocol::GoogleGemini,
+                    model: "gemini-2.5-pro".into(),
+                    reasoning_effort: None,
+                    context_window: 1_000_000,
+                    max_output_tokens: 1024,
+                },
+                prompt_cache_key: "k".into(),
+                system_blocks: vec![],
+                tools: vec![],
+                messages: vec![CanonicalMessage {
+                    role: CanonicalRole::User,
+                    blocks: vec![ContentBlock::text("go")],
+                    origin: None,
+                }],
+                allow_parallel_tool_calls: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+        "gemini-2.5-pro",
+        |_| {},
+    )
+    .await;
+    let gem_calls: Vec<_> = gem_out
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gem_calls, vec!["fc_ok"]);
+}
+
+#[tokio::test]
+async fn non_2xx_error_body_reader_caps_oversized_response_to_64kib() {
+    let app = Router::new().route(
+        "/responses",
+        post(|| async {
+            let huge = "X".repeat(256 * 1024);
+            Response::builder()
+                .status(500)
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Body::from(huge))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let oai = OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        format!("http://{addr}"),
+        test_http_client(),
+        "k",
+    );
+    let err = oai
+        .stream_turn(
+            TurnRequest {
+                model: ModelSpec {
+                    provider: "openai".into(),
+                    api_protocol: ApiProtocol::OpenAiResponses,
+                    model: "gpt-6.2-sol".into(),
+                    reasoning_effort: None,
+                    context_window: 200_000,
+                    max_output_tokens: 1024,
+                },
+                prompt_cache_key: "k".into(),
+                system_blocks: vec![],
+                tools: vec![],
+                messages: vec![CanonicalMessage {
+                    role: CanonicalRole::User,
+                    blocks: vec![ContentBlock::text("go")],
+                    origin: None,
+                }],
+                allow_parallel_tool_calls: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("500 response must fail");
+
+    match err {
+        ProviderError::ApiStatus { status, body, .. } => {
+            assert_eq!(status, 500);
+            assert!(
+                body.len() <= 65_536,
+                "error body must be bounded to 64 KiB, got {} bytes",
+                body.len()
+            );
+        }
+        other => panic!("expected ApiStatus, got {other:?}"),
+    }
+}

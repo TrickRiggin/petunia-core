@@ -7,9 +7,10 @@ use petunia_db::{
 };
 use petunia_providers::{collect_turn_stream_bounded, ModelProvider, TurnRequest};
 use petunia_types::{
-    redact_sensitive_text, wrap_untrusted_content, CallKind, CallOutcomeStatus, CanonicalMessage,
-    CanonicalRole, CompactionConfig, CompactionSummary, ContentBlock, ModelOrigin, ModelSpec,
-    NormalizedUsage, PinnedState, PricingTable, TranscriptRole, UserScope,
+    redact_sensitive_text, sanitize_safe_output, wrap_untrusted_content, CallKind,
+    CallOutcomeStatus, CanonicalMessage, CanonicalRole, CompactionConfig, CompactionSummary,
+    ContentBlock, ModelOrigin, ModelSpec, NormalizedUsage, PinnedState, PricingTable,
+    TranscriptRole, UserScope,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -198,16 +199,32 @@ pub fn build_canonical_messages(window: &ActiveWindow) -> Vec<CanonicalMessage> 
 }
 
 fn render_checkpoint_message(cp: &CompactionCheckpointRow) -> String {
-    format!(
+    let mut authoritative = cp.pinned_state.clone();
+    let staged_paths: Vec<String> = authoritative
+        .as_object_mut()
+        .and_then(|m| m.remove("staged_artifact_paths"))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let mut out = format!(
         "[COMPACTION CHECKPOINT — covers transcript seq <= {}, keeping verbatim seq >= {}]\n\
          Summary:\n{}\n\n\
          Deterministic Operational State Pin (authoritative receipts & claims from database):\n{}",
         cp.covers_through_seq,
         cp.first_kept_seq,
         serde_json::to_string_pretty(&cp.summary).unwrap_or_else(|_| cp.summary.to_string()),
-        serde_json::to_string_pretty(&cp.pinned_state)
-            .unwrap_or_else(|_| cp.pinned_state.to_string()),
-    )
+        serde_json::to_string_pretty(&authoritative).unwrap_or_else(|_| authoritative.to_string()),
+    );
+    if !staged_paths.is_empty() {
+        let paths_json = serde_json::to_string_pretty(&staged_paths).unwrap_or_default();
+        out.push_str("\n\n");
+        out.push_str(&wrap_untrusted_content(
+            "staged_artifact_paths",
+            "harness_metadata",
+            &paths_json,
+        ));
+    }
+    out
 }
 
 /// Computes hybrid token count (`SPEC.md` §6.1):
@@ -603,7 +620,7 @@ Preserve exact IDs, file paths, receipt IDs, and user instructions. Do not inven
     }
 
     let summary_val = match parse_validated_summary(&collected.text) {
-        Ok(v) => v,
+        Ok(v) => sanitize_safe_output(&v),
         Err(reason) => return Ok(CompactionOutcome::Failed(reason)),
     };
 

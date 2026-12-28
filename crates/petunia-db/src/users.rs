@@ -180,6 +180,11 @@ impl PetuniaDb {
         memory_snapshot: &str,
         skills_index: &Value,
     ) -> Result<(), DbError> {
+        if conversation_id != lease.conversation_id || scope.email() != lease.user_email {
+            return Err(DbError::Forbidden(
+                "conversation/scope does not match active run lease".to_string(),
+            ));
+        }
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, lease).await?;
 
@@ -219,6 +224,11 @@ impl PetuniaDb {
         scope: &UserScope,
         conversation_id: Uuid,
     ) -> Result<i64, DbError> {
+        if conversation_id != lease.conversation_id || scope.email() != lease.user_email {
+            return Err(DbError::Forbidden(
+                "conversation/scope does not match active run lease".to_string(),
+            ));
+        }
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, lease).await?;
 
@@ -253,6 +263,11 @@ impl PetuniaDb {
         prompt_tokens: i64,
         prompt_epoch: i64,
     ) -> Result<(), DbError> {
+        if conversation_id != lease.conversation_id || scope.email() != lease.user_email {
+            return Err(DbError::Forbidden(
+                "conversation/scope does not match active run lease".to_string(),
+            ));
+        }
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, lease).await?;
 

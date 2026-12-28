@@ -456,7 +456,7 @@ impl PetuniaDb {
 
         let mut pinned = PinnedState::default();
         for p in prior_staged_paths {
-            if !p.is_empty() && !pinned.staged_artifact_paths.contains(p) {
+            if is_valid_harness_artifact_path(p) && !pinned.staged_artifact_paths.contains(p) {
                 pinned.staged_artifact_paths.push(p.clone());
             }
         }
@@ -485,12 +485,18 @@ impl PetuniaDb {
             }
         }
 
-        // Include succeeded tool call receipts and any staged/offloaded artifact paths across the conversation.
+        // Extract ONLY trusted harness-offloaded artifact stubs (`offloaded == true`) with
+        // validated safe workspace paths; never promote arbitrary tool-returned paths or read
+        // tool calls into authoritative receipts!
         let tool_rows = sqlx::query(
-            "SELECT tc.tool_call_id, tc.safe_output
+            "SELECT tc.safe_output
              FROM tool_calls tc
              JOIN runs r ON r.run_id = tc.run_id
-             WHERE r.conversation_id = $1 AND r.user_email = $2 AND tc.status = 'succeeded'
+             WHERE r.conversation_id = $1
+               AND r.user_email = $2
+               AND tc.status = 'succeeded'
+               AND tc.safe_output IS NOT NULL
+               AND tc.safe_output->>'offloaded' = 'true'
              ORDER BY tc.created_at ASC",
         )
         .bind(conversation_id)
@@ -499,19 +505,12 @@ impl PetuniaDb {
         .await?;
 
         for row in tool_rows {
-            let id: String = row.get("tool_call_id");
-            if !pinned.completed_receipt_ids.contains(&id) {
-                pinned.completed_receipt_ids.push(id);
-            }
-            if let Some(out) = row.get::<Option<Value>, _>("safe_output") {
-                for key in ["offloaded_path", "artifact_path", "staged_path"] {
-                    if let Some(path) = out.get(key).and_then(Value::as_str)
-                        && !path.is_empty()
-                        && !pinned.staged_artifact_paths.contains(&path.to_string())
-                    {
-                        pinned.staged_artifact_paths.push(path.to_string());
-                    }
-                }
+            if let Some(out) = row.get::<Option<Value>, _>("safe_output")
+                && let Some(path) = out.get("offloaded_path").and_then(Value::as_str)
+                && is_valid_harness_artifact_path(path)
+                && !pinned.staged_artifact_paths.contains(&path.to_string())
+            {
+                pinned.staged_artifact_paths.push(path.to_string());
             }
         }
 
@@ -590,4 +589,14 @@ fn parse_transcript_row(r: &sqlx::postgres::PgRow) -> Result<TranscriptRow, DbEr
         token_estimate: r.get("token_estimate"),
         created_at: r.get("created_at"),
     })
+}
+
+fn is_valid_harness_artifact_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && (path.starts_with("/workspaces/") || path.starts_with("outputs/"))
+        && !path.contains("..")
+        && !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '\''))
 }

@@ -84,13 +84,19 @@ pub fn adapt_messages_for_origin(
                     text,
                     thought_signature,
                 } => {
+                    let sig = if msg_same_origin {
+                        thought_signature.clone()
+                    } else {
+                        None
+                    };
+                    // Drop empty signature-carrier text blocks once their signature is stripped
+                    // so foreign providers like Anthropic never receive invalid `{"type":"text","text":""}`.
+                    if text.is_empty() && sig.is_none() {
+                        continue;
+                    }
                     filtered_blocks.push(ContentBlock::Text {
                         text: text.clone(),
-                        thought_signature: if msg_same_origin {
-                            thought_signature.clone()
-                        } else {
-                            None
-                        },
+                        thought_signature: sig,
                     });
                 }
                 ContentBlock::ToolCall {

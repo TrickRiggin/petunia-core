@@ -146,8 +146,12 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
     "bearer_token",
     "x-api-key",
     "x-goog-api-key",
+    "cookie",
+    "set-cookie",
     "uploadurl",
     "upload_url",
+    "downloadurl",
+    "download_url",
     "presigned_url",
     "sas_url",
     "sas_token",
@@ -210,11 +214,106 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
     }
 
-    // Scrub `Bearer <token>` (case-insensitive), signed URL query tokens, and common secret prefixes.
+    // Scrub `Bearer <token>` (case-insensitive), signed URL query tokens, inline key/value secrets,
+    // and common secret prefixes.
     s = redact_bearer_tokens(&s);
     s = redact_url_query_secrets(&s);
+    s = redact_inline_kv_secrets(&s);
     for prefix in ["sk-ant-", "sk-proj-", "sk-or-", "sk-", "AIza", "ghp_", "gho_"] {
         s = redact_prefixed_tokens(&s, prefix, 16);
+    }
+    s
+}
+
+/// Scrubs JSON-like (`"context_handle": "secret"`, `\"context_handle\": \"secret\"`) and
+/// key=value (`context_handle=secret`) sensitive fields embedded inside plain strings or
+/// serialized provider error bodies.
+fn redact_inline_kv_secrets(input: &str) -> String {
+    let mut s = input.to_string();
+    for key in SENSITIVE_KEY_FRAGMENTS {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let k_bytes = key.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let prev_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_boundary
+                && i + k_bytes.len() <= bytes.len()
+                && bytes[i..i + k_bytes.len()].eq_ignore_ascii_case(k_bytes)
+            {
+                let mut j = i + k_bytes.len();
+                // Allow optional escaped or unescaped closing quote after key name.
+                let mut had_quote = false;
+                if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'') {
+                    had_quote = true;
+                    j += 2;
+                } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    had_quote = true;
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b':' | b'=') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j + 1 < bytes.len() && bytes[j] == b'\\' && matches!(bytes[j + 1], b'"' | b'\'')
+                    {
+                        let quote = bytes[j + 1];
+                        j += 2;
+                        let val_start = j;
+                        while j + 1 < bytes.len() && !(bytes[j] == b'\\' && bytes[j + 1] == quote) {
+                            j += 1;
+                        }
+                        if j + 1 < bytes.len() && j > val_start {
+                            out.push_str(&s[i..val_start]);
+                            out.push_str("[REDACTED]\\");
+                            out.push(quote as char);
+                            i = j + 2;
+                            continue;
+                        }
+                    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        let val_start = j;
+                        while j < bytes.len() && bytes[j] != quote {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if j < bytes.len() && j > val_start {
+                            out.push_str(&s[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            out.push(quote as char);
+                            i = j + 1;
+                            continue;
+                        }
+                    } else if !had_quote && j < bytes.len() {
+                        let val_start = j;
+                        while j < bytes.len()
+                            && !bytes[j].is_ascii_whitespace()
+                            && !matches!(bytes[j], b',' | b';' | b'&' | b'}' | b']' | b')' | b'"' | b'\'')
+                        {
+                            j += 1;
+                        }
+                        if j > val_start {
+                            out.push_str(&s[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        s = out;
     }
     s
 }
@@ -390,6 +489,12 @@ mod tests {
         assert!(!note.contains("sk-ant-1234567890abcdef"));
         assert!(!note.contains("deadbeef99"));
         assert!(note.contains("foo=1"));
+
+        // Structured secrets inside serialized error strings must also be scrubbed!
+        let err_str = r#"provider error: {"context_handle": "ctx_secret_888", "uploadUrl": "https://graph.ms/u1"}"#;
+        let clean_err = redact_sensitive_text(err_str);
+        assert!(!clean_err.contains("ctx_secret_888"));
+        assert!(!clean_err.contains("https://graph.ms/u1"));
     }
 
     #[test]

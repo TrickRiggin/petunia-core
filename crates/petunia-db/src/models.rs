@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use time::OffsetDateTime;
 use petunia_types::{Authority, RunKind, RunStatus, SignalType, TranscriptRole, UserStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Instant;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,10 @@ pub struct RunLease {
     pub attempt_count: i32,
     pub turn_count: i32,
     pub lease_expires_at: OffsetDateTime,
+    /// Postgres `clock_timestamp()` at the moment the lease was granted.
+    pub claimed_db_now: OffsetDateTime,
+    /// Local monotonic `Instant` captured BEFORE the claim transaction committed.
+    pub claimed_at_monotonic: Instant,
 }
 
 #[derive(Debug, Clone)]
