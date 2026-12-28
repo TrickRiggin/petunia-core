@@ -51,6 +51,19 @@ impl MockSandboxBackend {
         self.state.lock().unwrap().commands.clone()
     }
 
+    pub fn provisioned_profiles(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .profiles
+            .keys()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn list_files(&self, profile: &str, prefix: Option<&str>) -> Vec<String> {
         let st = self.state.lock().unwrap();
         let mut out: Vec<String> = st

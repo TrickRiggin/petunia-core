@@ -59,6 +59,155 @@ impl PetuniaDb {
         row.as_ref().map(parse_user_row).transpose()
     }
 
+    /// Looks up a user (active OR disabled) by deterministic `sandbox_profile` (`employee-<20hex>`).
+    pub async fn get_user_by_sandbox_profile(
+        &self,
+        sandbox_profile: &str,
+    ) -> Result<Option<UserRow>, DbError> {
+        let row = sqlx::query(
+            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences
+             FROM users WHERE sandbox_profile = $1",
+        )
+        .bind(sandbox_profile)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(parse_user_row).transpose()
+    }
+
+    /// Enrolls or updates an active user for `--compat-hermes` (`/plugins/petunia-profiles/ensure-profile`).
+    /// Strictly refuses (`DbError::Conflict("user_disabled")`) if an existing user is `disabled`
+    /// so profile enrollment can NEVER silently re-enable a disabled account (`SPEC.md` §9).
+    /// Also invalidates frozen conversation prefixes if the user's authority changes!
+    pub async fn enroll_compat_user(
+        &self,
+        email: &str,
+        authority: Authority,
+    ) -> Result<UserRow, DbError> {
+        let email = normalize_email(email);
+        let profile = sandbox_profile_for_email(&email);
+        let mut tx = self.pool.begin().await?;
+
+        let existing = sqlx::query(
+            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences
+             FROM users
+             WHERE email = $1
+             FOR UPDATE",
+        )
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = existing {
+            let user = parse_user_row(&row)?;
+            if user.status == UserStatus::Disabled {
+                tx.commit().await?;
+                return Err(DbError::Conflict("user_disabled".into()));
+            }
+            if user.authority == authority {
+                tx.commit().await?;
+                return Ok(user);
+            }
+            let updated = sqlx::query(
+                "UPDATE users
+                 SET authority = $2, authority_rank = $3, updated_at = now()
+                 WHERE email = $1
+                 RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
+            )
+            .bind(&email)
+            .bind(authority.as_str())
+            .bind(authority.rank())
+            .fetch_one(&mut *tx)
+            .await?;
+
+            // Invalidate frozen prefixes / skills snapshots on authority change.
+            sqlx::query(
+                "UPDATE conversations
+                 SET prompt_epoch = prompt_epoch + 1,
+                     frozen_system_hash = NULL,
+                     frozen_request_shape = NULL,
+                     frozen_tool_contract_hash = NULL,
+                     frozen_memory_snapshot = NULL,
+                     frozen_skills_index = NULL,
+                     last_prompt_tokens = NULL,
+                     last_usage_epoch = NULL,
+                     updated_at = now()
+                 WHERE user_email = $1",
+            )
+            .bind(&email)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            return parse_user_row(&updated);
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO users (email, display_name, authority, authority_rank, status, sandbox_profile)
+             VALUES ($1, NULL, $2, $3, 'active', $4)
+             ON CONFLICT (email) DO NOTHING
+             RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
+        )
+        .bind(&email)
+        .bind(authority.as_str())
+        .bind(authority.rank())
+        .bind(&profile)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = inserted {
+            tx.commit().await?;
+            return parse_user_row(&row);
+        }
+
+        // Concurrent insert won the race; re-read under lock and enforce identical disabled/authority logic.
+        let raced = sqlx::query(
+            "SELECT email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences
+             FROM users WHERE email = $1 FOR UPDATE",
+        )
+        .bind(&email)
+        .fetch_one(&mut *tx)
+        .await?;
+        let user = parse_user_row(&raced)?;
+        if user.status == UserStatus::Disabled {
+            tx.commit().await?;
+            return Err(DbError::Conflict("user_disabled".into()));
+        }
+        if user.authority == authority {
+            tx.commit().await?;
+            return Ok(user);
+        }
+        let updated = sqlx::query(
+            "UPDATE users
+             SET authority = $2, authority_rank = $3, updated_at = now()
+             WHERE email = $1
+             RETURNING email, display_name, authority_rank, status, sandbox_profile, soul_markdown, preferences",
+        )
+        .bind(&email)
+        .bind(authority.as_str())
+        .bind(authority.rank())
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE conversations
+             SET prompt_epoch = prompt_epoch + 1,
+                 frozen_system_hash = NULL,
+                 frozen_request_shape = NULL,
+                 frozen_tool_contract_hash = NULL,
+                 frozen_memory_snapshot = NULL,
+                 frozen_skills_index = NULL,
+                 last_prompt_tokens = NULL,
+                 last_usage_epoch = NULL,
+                 updated_at = now()
+             WHERE user_email = $1",
+        )
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        parse_user_row(&updated)
+    }
+
     /// Loads encrypted SSH key material for an active user's sandbox profile.
     pub async fn get_user_ssh_key_by_profile(
         &self,

@@ -17,6 +17,7 @@ petunia-providers.workspace = true
 petunia-sandbox.workspace = true
 petunia-mcp.workspace = true
 petunia-engine.workspace = true
+petunia-compat-hermes.workspace = true
 axum.workspace = true
 clap.workspace = true
 reqwest.workspace = true

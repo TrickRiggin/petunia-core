@@ -1827,6 +1827,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "petunia-compat-hermes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "http",
+ "petunia-db",
+ "petunia-engine",
+ "petunia-mcp",
+ "petunia-providers",
+ "petunia-sandbox",
+ "petunia-types",
+ "reqwest",
+ "ring",
+ "rust_decimal",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "petunia-db"
 version = "0.1.0"
 dependencies = [
@@ -1939,6 +1966,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "petunia-compat-hermes",
  "petunia-db",
  "petunia-engine",
  "petunia-mcp",

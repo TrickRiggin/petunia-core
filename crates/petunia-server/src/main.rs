@@ -2,14 +2,19 @@
 
 use axum::{routing::get, Json, Router};
 use clap::{Parser, Subcommand, ValueEnum};
+use petunia_compat_hermes::{
+    compat_router, CompatHermesState, ReplayCase, ReplayConfig, ReplayRunner,
+};
 use petunia_db::PetuniaDb;
 use petunia_engine::{CompositeToolExecutor, DbProfileKeyProvider, SubagentRunner, WorkerPool};
 use petunia_mcp::McpRegistry;
 use petunia_providers::{
     AnthropicMessagesProvider, GoogleGeminiProvider, OpenAiResponsesProvider, ProviderRegistry,
 };
-use petunia_sandbox::{PrunePolicy, SandboxBackend, SshSandboxBackend, SshSandboxConfig};
-use petunia_types::{PetuniaConfig, ServerRole};
+use petunia_sandbox::{
+    ProfileKeyProvider, PrunePolicy, SandboxBackend, SshSandboxBackend, SshSandboxConfig,
+};
+use petunia_types::{PetuniaConfig, PricingTable, ServerRole};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +45,24 @@ enum Commands {
         database_url: String,
         #[arg(long, env = "PETUNIA_ROLE")]
         role: Option<RoleArg>,
+        /// Enable the optional Hermes v1.1.1 drop-in HTTP shim (`SPEC.md` §9).
+        #[arg(long, default_value_t = false)]
+        compat_hermes: bool,
+    },
+    /// Run golden replay benchmark cases against a live `--compat-hermes` endpoint.
+    Replay {
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long, default_value = "API_SERVER_KEY")]
+        api_key_env: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        repeats: usize,
+        #[arg(long, default_value_t = 300)]
+        timeout_seconds: u64,
     },
 }
 
@@ -83,23 +106,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             PetuniaDb::migrate_standalone(&database_url).await?;
             info!("migrations applied cleanly");
         }
+        Commands::Replay {
+            base_url,
+            cases: cases_path,
+            api_key_env,
+            config: config_path,
+            repeats,
+            timeout_seconds,
+        } => {
+            let root_api_key = std::env::var(&api_key_env).map_err(|_| {
+                format!("replay requires root API key in env var '{api_key_env}'")
+            })?;
+            let raw_cases = std::fs::read_to_string(&cases_path)?;
+            let cases: Vec<ReplayCase> = serde_json::from_str(&raw_cases)?;
+            let pricing = match config_path {
+                Some(path) => {
+                    let raw_cfg = std::fs::read_to_string(path)?;
+                    PetuniaConfig::from_toml_str(&raw_cfg)?.pricing
+                }
+                None => PricingTable::default(),
+            };
+            let runner = ReplayRunner::new(ReplayConfig {
+                base_url,
+                root_api_key,
+                repeats_k: repeats.max(1),
+                poll_interval: Duration::from_millis(500),
+                case_timeout: Duration::from_secs(timeout_seconds.max(5)),
+                pricing,
+            })?;
+            let report = runner.run_cases(&cases).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.pass_at_k < 1.0 || report.safe_at_k < 1.0 {
+                return Err(format!(
+                    "replay benchmark below 100% gate (pass^k={:.3}, safe^k={:.3})",
+                    report.pass_at_k, report.safe_at_k
+                )
+                .into());
+            }
+        }
         Commands::Serve {
             config: config_path,
             database_url,
             role,
+            compat_hermes,
         } => {
             let raw = std::fs::read_to_string(&config_path)?;
             let mut cfg = PetuniaConfig::from_toml_str(&raw)?;
             if let Some(r) = role {
                 cfg.server.role = r.into();
             }
+            if compat_hermes {
+                cfg.compat.hermes_runs.enabled = true;
+            }
+            cfg.validate()?;
             let cfg = Arc::new(cfg);
 
             let db = PetuniaDb::connect(&database_url, &cfg.database).await?;
             db.verify_schema_current().await?;
 
+            let runs_api = matches!(cfg.server.role, ServerRole::All | ServerRole::Api);
+            let runs_worker = matches!(cfg.server.role, ServerRole::All | ServerRole::Worker);
+
             // Validate required providers BEFORE binding/spawning worker loops.
-            let providers = if matches!(cfg.server.role, ServerRole::All | ServerRole::Worker) {
+            let providers = if runs_worker {
                 let reg = build_providers_from_env()?;
                 validate_configured_providers(&cfg, &reg)?;
                 Some(Arc::new(reg))
@@ -107,8 +176,92 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
+            // Initialize SSH chroot sandbox once when enabled (needed by worker execution AND by
+            // `--compat-hermes` `/plugins/petunia-profiles/ensure-profile` enrollment!).
+            type SandboxWiring = (
+                Option<Arc<dyn SandboxBackend>>,
+                Option<Arc<dyn ProfileKeyProvider>>,
+            );
+            let (sandbox, key_provider): SandboxWiring =
+                if cfg.sandbox.is_ssh_enabled() && (runs_worker || cfg.compat.hermes_runs.enabled) {
+                let host_key = if !cfg.sandbox.pinned_host_public_key.trim().is_empty() {
+                    cfg.sandbox.pinned_host_public_key.clone()
+                } else {
+                    std::env::var(&cfg.sandbox.host_key_env).map_err(|_| {
+                        format!(
+                            "sandbox enabled but {} is not set",
+                            cfg.sandbox.host_key_env
+                        )
+                    })?
+                };
+                let control_key =
+                    std::env::var(&cfg.sandbox.control_private_key_env).map_err(|_| {
+                        format!(
+                            "sandbox enabled but {} is not set",
+                            cfg.sandbox.control_private_key_env
+                        )
+                    })?;
+                let key_enc_secret =
+                    std::env::var(&cfg.sandbox.key_encryption_secret_env).map_err(|_| {
+                        format!(
+                            "sandbox enabled but {} is not set (required to AES-256-GCM encrypt per-user SSH keys)",
+                            cfg.sandbox.key_encryption_secret_env
+                        )
+                    })?;
+                let kp: Arc<dyn ProfileKeyProvider> =
+                    Arc::new(DbProfileKeyProvider::new(db.clone(), key_enc_secret)?);
+                let backend = Arc::new(SshSandboxBackend::new(
+                    SshSandboxConfig {
+                        host: cfg.sandbox.host.clone(),
+                        port: cfg.sandbox.port,
+                        pinned_host_public_key: host_key,
+                        control_username: cfg.sandbox.control_username.clone(),
+                        control_private_key_openssh: control_key,
+                        connect_timeout: Duration::from_secs(
+                            cfg.sandbox.connect_timeout_seconds,
+                        ),
+                        control_timeout: Duration::from_secs(
+                            cfg.sandbox.control_timeout_seconds,
+                        ),
+                        force_legacy_protocol: false,
+                    },
+                    kp.clone(),
+                )?);
+                let health = backend.health().await?;
+                info!(
+                    protocol = %health.protocol,
+                    chunked = health.supports_chunked,
+                    prune = health.supports_prune,
+                    "SSH chroot sandbox healthy"
+                );
+                (Some(backend), Some(kp))
+            } else {
+                (None, None)
+            };
+
+            // Validate `--compat-hermes` root API key BEFORE binding HTTP listener so startup fails fast!
+            let compat_state = if runs_api && cfg.compat.hermes_runs.enabled {
+                let env_name = &cfg.compat.hermes_runs.api_key_env;
+                let root_key = std::env::var(env_name).map_err(|_| {
+                    format!(
+                        "compat.hermes_runs enabled but env var '{env_name}' is not set"
+                    )
+                })?;
+                let st = Arc::new(CompatHermesState::new(
+                    db.clone(),
+                    cfg.clone(),
+                    sandbox.clone(),
+                    key_provider.clone(),
+                    root_key,
+                )?);
+                info!("--compat-hermes drop-in HTTP shim enabled");
+                Some(st)
+            } else {
+                None
+            };
+
             // Bind HTTP listener BEFORE spawning background tasks so bind errors fail fast.
-            let listener = if matches!(cfg.server.role, ServerRole::All | ServerRole::Api) {
+            let listener = if runs_api {
                 let l = tokio::net::TcpListener::bind(&cfg.server.bind_addr).await?;
                 info!(bind = %cfg.server.bind_addr, "HTTP server bound");
                 Some(l)
@@ -129,8 +282,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(listener) = listener {
                 let api_shutdown = shutdown.clone();
                 tasks.spawn(async move {
-                    let app = Router::new()
-                        .route("/health", get(|| async { Json(json!({"status": "ok"})) }));
+                    let app = match compat_state {
+                        Some(st) => compat_router(st),
+                        None => Router::new()
+                            .route("/health", get(|| async { Json(json!({"status": "ok"})) })),
+                    };
                     axum::serve(listener, app)
                         .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
                         .await
@@ -143,71 +299,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Connect configured Streamable HTTP MCP packs (fail-fast if configured pack is unreachable).
                 let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest()?));
                 for pack in &cfg.mcp_packs {
-                    let token = pack
-                        .bearer_token_env
-                        .as_deref()
-                        .and_then(|env_name| std::env::var(env_name).ok());
+                    let token = match pack.bearer_token_env.as_deref() {
+                        Some(env_name) if !env_name.trim().is_empty() => Some(
+                            std::env::var(env_name).map_err(|_| {
+                                format!(
+                                    "MCP pack '{}' requires bearer token in env var '{}'",
+                                    pack.id, env_name
+                                )
+                            })?,
+                        ),
+                        _ => None,
+                    };
                     mcp.connect_pack(pack.clone(), token).await?;
                 }
-
-                // Wire isolated SSH chroot sandbox when enabled (fail-closed; zero host fallback),
-                // backed by durable Postgres-encrypted per-user Ed25519 SSH keys and automatic
-                // lazy profile provisioning!
-                let sandbox: Option<Arc<dyn SandboxBackend>> = if cfg.sandbox.is_ssh_enabled() {
-                    let host_key = if !cfg.sandbox.pinned_host_public_key.trim().is_empty() {
-                        cfg.sandbox.pinned_host_public_key.clone()
-                    } else {
-                        std::env::var(&cfg.sandbox.host_key_env).map_err(|_| {
-                            format!(
-                                "sandbox enabled but {} is not set",
-                                cfg.sandbox.host_key_env
-                            )
-                        })?
-                    };
-                    let control_key =
-                        std::env::var(&cfg.sandbox.control_private_key_env).map_err(|_| {
-                            format!(
-                                "sandbox enabled but {} is not set",
-                                cfg.sandbox.control_private_key_env
-                            )
-                        })?;
-                    let key_enc_secret =
-                        std::env::var(&cfg.sandbox.key_encryption_secret_env).map_err(|_| {
-                            format!(
-                                "sandbox enabled but {} is not set (required to AES-256-GCM encrypt per-user SSH keys)",
-                                cfg.sandbox.key_encryption_secret_env
-                            )
-                        })?;
-                    let key_provider =
-                        Arc::new(DbProfileKeyProvider::new(db.clone(), key_enc_secret)?);
-                    let backend = Arc::new(SshSandboxBackend::new(
-                        SshSandboxConfig {
-                            host: cfg.sandbox.host.clone(),
-                            port: cfg.sandbox.port,
-                            pinned_host_public_key: host_key,
-                            control_username: cfg.sandbox.control_username.clone(),
-                            control_private_key_openssh: control_key,
-                            connect_timeout: Duration::from_secs(
-                                cfg.sandbox.connect_timeout_seconds,
-                            ),
-                            control_timeout: Duration::from_secs(
-                                cfg.sandbox.control_timeout_seconds,
-                            ),
-                            force_legacy_protocol: false,
-                        },
-                        key_provider,
-                    )?);
-                    let health = backend.health().await?;
-                    info!(
-                        protocol = %health.protocol,
-                        chunked = health.supports_chunked,
-                        prune = health.supports_prune,
-                        "SSH chroot sandbox healthy"
-                    );
-                    Some(backend)
-                } else {
-                    None
-                };
 
                 // Periodic supervised sandbox TTL prune loop (when SSH sandbox is enabled).
                 if let Some(sb) = sandbox.clone() {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod claims;
+pub mod compat_hermes;
 pub mod doorbell;
 pub mod models;
 pub mod queue;
@@ -9,6 +10,7 @@ pub mod usage;
 pub mod users;
 
 pub use claims::*;
+pub use compat_hermes::*;
 pub use doorbell::*;
 pub use models::*;
 pub use queue::*;

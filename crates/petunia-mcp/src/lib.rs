@@ -355,6 +355,13 @@ impl McpRegistry {
             let upstream_name = t.name.to_string();
             let canonical_tool_id = format!("{}::{}", config.id, upstream_name);
             let external_name = external_tool_name(&config.id, &upstream_name);
+            if naming::is_reserved_builtin_tool_name(&external_name) {
+                return Err(McpError::NameCollision {
+                    external_name,
+                    existing_canonical: "builtin::reserved".to_string(),
+                    new_canonical: canonical_tool_id,
+                });
+            }
             if let Some(prev_canon) = seen_external.insert(external_name.clone(), canonical_tool_id.clone())
                 && prev_canon != canonical_tool_id
             {

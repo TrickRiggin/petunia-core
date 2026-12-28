@@ -852,11 +852,20 @@ finally:
                         .get("partial_failure")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
-                        || safe_out
-                            .get("work_outcome")
-                            .and_then(|w| w.get("status"))
-                            .and_then(Value::as_str)
-                            == Some("partial");
+                        || matches!(
+                            safe_out
+                                .get("work_outcome")
+                                .and_then(|w| w.get("status"))
+                                .and_then(Value::as_str),
+                            Some("partial" | "reconciliation_required" | "ambiguous")
+                        )
+                        || matches!(
+                            safe_out
+                                .get("delivery")
+                                .and_then(|d| d.get("status"))
+                                .and_then(Value::as_str),
+                            Some("partial" | "reconciliation_required" | "ambiguous")
+                        );
                     let ambiguous = res.dispatch_outcome == DispatchOutcome::SentNoResponse
                         || (res.dispatch_outcome == DispatchOutcome::Responded && partial_batch);
                     let not_sent = res.dispatch_outcome == DispatchOutcome::NotSent;
@@ -1144,11 +1153,20 @@ finally:
                                 .get("partial_failure")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false)
-                                || cleaned
-                                    .get("work_outcome")
-                                    .and_then(|w| w.get("status"))
-                                    .and_then(Value::as_str)
-                                    == Some("partial");
+                                || matches!(
+                                    cleaned
+                                        .get("work_outcome")
+                                        .and_then(|w| w.get("status"))
+                                        .and_then(Value::as_str),
+                                    Some("partial" | "reconciliation_required" | "ambiguous")
+                                )
+                                || matches!(
+                                    cleaned
+                                        .get("delivery")
+                                        .and_then(|d| d.get("status"))
+                                        .and_then(Value::as_str),
+                                    Some("partial" | "reconciliation_required" | "ambiguous")
+                                );
                             match res.dispatch_outcome {
                                 DispatchOutcome::NotSent => (
                                     ClaimAttemptOutcome::NotSent,
@@ -1241,12 +1259,32 @@ finally:
                 let receipts = extract_and_scrub_receipts(&mut safe_out);
                 let actual_mutations = safe_out
                     .get("provider_mutation_count")
+                    .or_else(|| {
+                        safe_out
+                            .get("work_outcome")
+                            .and_then(|w| w.get("provider_mutation_count").or_else(|| w.get("mutation_count")))
+                    })
                     .and_then(Value::as_i64)
                     .map(|n| n as i32);
                 let outbound_count = safe_out
                     .get("outbound_message_count")
+                    .or_else(|| {
+                        safe_out
+                            .get("delivery")
+                            .and_then(|d| d.get("outbound_message_count"))
+                    })
                     .and_then(Value::as_i64)
-                    .map(|n| n as i32);
+                    .map(|n| n as i32)
+                    .or_else(|| {
+                        matches!(
+                            safe_out
+                                .get("delivery")
+                                .and_then(|d| d.get("status"))
+                                .and_then(Value::as_str),
+                            Some("delivered" | "sent")
+                        )
+                        .then_some(1)
+                    });
 
                 let guard_key_for_finalize = if tool.ownership_mode == OwnershipMode::Engine {
                     tool.guard_key.as_deref()
@@ -1514,13 +1552,19 @@ pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
         ] {
             if let Some(val) = obj.get(key) {
                 let ok = val.as_str().is_some_and(&mut push_checked);
-                if !ok && key == "receipt_id" {
+                if !ok {
                     obj.insert(key.to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
                 }
             }
         }
         if let Some(del) = obj.get_mut("delivery").and_then(Value::as_object_mut) {
-            for key in ["delivery_id", "provider_delivery_id", "message_id", "workflow_run_id"] {
+            for key in [
+                "receipt_id",
+                "delivery_id",
+                "provider_delivery_id",
+                "message_id",
+                "workflow_run_id",
+            ] {
                 if let Some(val) = del.get(key) {
                     let ok = val.as_str().is_some_and(&mut push_checked);
                     if !ok {
@@ -1529,13 +1573,19 @@ pub fn extract_and_scrub_receipts(safe_out: &mut Value) -> Vec<String> {
                 }
             }
         }
-        if let Some(wo) = obj.get_mut("work_outcome").and_then(Value::as_object_mut)
-            && let Some(arr) = wo.get_mut("receipt_ids").and_then(Value::as_array_mut)
-        {
-            for item in arr.iter_mut() {
-                let ok = item.as_str().is_some_and(&mut push_checked);
+        if let Some(wo) = obj.get_mut("work_outcome").and_then(Value::as_object_mut) {
+            if let Some(val) = wo.get("receipt_id") {
+                let ok = val.as_str().is_some_and(&mut push_checked);
                 if !ok {
-                    *item = json!("[REDACTED_INVALID_RECEIPT]");
+                    wo.insert("receipt_id".to_string(), json!("[REDACTED_INVALID_RECEIPT]"));
+                }
+            }
+            if let Some(arr) = wo.get_mut("receipt_ids").and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    let ok = item.as_str().is_some_and(&mut push_checked);
+                    if !ok {
+                        *item = json!("[REDACTED_INVALID_RECEIPT]");
+                    }
                 }
             }
         }

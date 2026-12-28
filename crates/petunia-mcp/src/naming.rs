@@ -6,6 +6,20 @@ use sha2::{Digest, Sha256};
 
 const MAX_EXTERNAL_TOOL_NAME_LEN: usize = 64;
 
+/// Reserved built-in harness tool names that NO external MCP tool may ever claim.
+pub const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
+    "shell_exec",
+    "file_read",
+    "file_list",
+    "file_write",
+    "read_skill",
+    "delegate_read",
+];
+
+pub fn is_reserved_builtin_tool_name(name: &str) -> bool {
+    RESERVED_BUILTIN_TOOL_NAMES.contains(&name)
+}
+
 /// Deterministic RFC 4648 lowercase base32 encoding (no padding) of the first 5 bytes (40 bits -> 8 chars).
 fn base32_lower_8(digest: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -34,7 +48,8 @@ pub fn external_tool_name(pack_id: &str, upstream_name: &str) -> String {
     let unambiguous_short = candidate.len() <= MAX_EXTERNAL_TOOL_NAME_LEN
         && pack_id == clean_pack
         && upstream_name == clean_tool
-        && !pack_id.contains('_');
+        && !pack_id.contains('_')
+        && !is_reserved_builtin_tool_name(&candidate);
     if unambiguous_short {
         return candidate;
     }
@@ -159,6 +174,15 @@ mod tests {
             external_tool_name("alpha", "beta_gamma"),
             external_tool_name("alpha_beta", "gamma")
         );
+
+        // Built-in harness tool names MUST NEVER be claimed by an MCP pack (e.g., pack `file`, tool `read`)!
+        let file_read_mcp = external_tool_name("file", "read");
+        assert_ne!(file_read_mcp, "file_read");
+        assert!(file_read_mcp.starts_with("file_read_"));
+        assert!(file_read_mcp.len() <= 64);
+        assert_ne!(external_tool_name("shell", "exec"), "shell_exec");
+        assert_ne!(external_tool_name("read", "skill"), "read_skill");
+        assert_ne!(external_tool_name("delegate", "read"), "delegate_read");
     }
 
     #[test]

@@ -117,6 +117,7 @@ fn base_p2_config() -> PetuniaConfig {
             max_run_subagent_cost_usd: None,
             max_run_subagent_tokens: 500_000,
         },
+        compat: Default::default(),
         mcp_packs: Vec::new(),
         roles: RolesModelConfig {
             executive: main_model.clone(),

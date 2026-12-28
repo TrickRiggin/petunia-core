@@ -1531,31 +1531,13 @@ impl RunExecutor {
                                 .safe_error
                                 .as_ref()
                                 .map(|v| sanitize_safe_output_with_secrets(v, &secret_refs));
-                            let receipt = match safe_out_val.get("receipt_id") {
-                                Some(val) => {
-                                    let valid = val
-                                        .as_str()
-                                        .and_then(petunia_types::sanitize_receipt_id);
-                                    if valid.is_none() {
-                                        // Scrub rejected/invalid receipt_id from BOTH claim safe_output
-                                        // AND out.output before tool_calls/transcripts persistence!
-                                        if let Some(obj) = safe_out_val.as_object_mut() {
-                                            obj.insert(
-                                                "receipt_id".to_string(),
-                                                json!("[REDACTED_INVALID_RECEIPT]"),
-                                            );
-                                        }
-                                        if let Some(obj) = out.output.as_object_mut() {
-                                            obj.insert(
-                                                "receipt_id".to_string(),
-                                                json!("[REDACTED_INVALID_RECEIPT]"),
-                                            );
-                                        }
-                                    }
-                                    valid
-                                }
-                                None => None,
-                            };
+                            // Extract & validate ALL direct and nested `broker_passthrough` receipt IDs,
+                            // scrubbing any rejected/secret-bearing receipt field from BOTH `safe_out_val`
+                            // AND `out.output` before effect_claims / tool_calls / transcripts persistence!
+                            let receipts_vec =
+                                crate::composite_tools::extract_and_scrub_receipts(&mut safe_out_val);
+                            out.output = safe_out_val.clone();
+                            let receipt = receipts_vec.first().cloned();
 
                             if out.park_run_status == Some(RunStatus::WaitingConfirmation) {
                                 match self
@@ -1587,11 +1569,20 @@ impl RunExecutor {
                                         .get("partial_failure")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false)
-                                    || safe_out_val
-                                        .get("work_outcome")
-                                        .and_then(|w| w.get("status"))
-                                        .and_then(Value::as_str)
-                                        == Some("partial");
+                                    || matches!(
+                                        safe_out_val
+                                            .get("work_outcome")
+                                            .and_then(|w| w.get("status"))
+                                            .and_then(Value::as_str),
+                                        Some("partial" | "reconciliation_required" | "ambiguous")
+                                    )
+                                    || matches!(
+                                        safe_out_val
+                                            .get("delivery")
+                                            .and_then(|d| d.get("status"))
+                                            .and_then(Value::as_str),
+                                        Some("partial" | "reconciliation_required" | "ambiguous")
+                                    );
                                 if partial_batch && out.park_run_status.is_none() {
                                     out.park_run_status = Some(RunStatus::ReconciliationRequired);
                                     out.status = "reconciliation_required".to_string();
@@ -1617,18 +1608,38 @@ impl RunExecutor {
                                 } else {
                                     ClaimAttemptOutcome::RespondedSuccess
                                 };
-                                let receipts_vec: Vec<String> = receipt.into_iter().collect();
                                 let succeeded_cleanly =
                                     !out.is_error && out.park_run_status.is_none();
                                 let actual_mutations = safe_out_val
                                     .get("provider_mutation_count")
+                                    .or_else(|| {
+                                        safe_out_val.get("work_outcome").and_then(|w| {
+                                            w.get("provider_mutation_count")
+                                                .or_else(|| w.get("mutation_count"))
+                                        })
+                                    })
                                     .and_then(Value::as_i64)
                                     .map(|n| n as i32)
                                     .or_else(|| succeeded_cleanly.then_some(1));
                                 let outbound_cnt = safe_out_val
                                     .get("outbound_message_count")
+                                    .or_else(|| {
+                                        safe_out_val
+                                            .get("delivery")
+                                            .and_then(|d| d.get("outbound_message_count"))
+                                    })
                                     .and_then(Value::as_i64)
                                     .map(|n| n as i32)
+                                    .or_else(|| {
+                                        matches!(
+                                            safe_out_val
+                                                .get("delivery")
+                                                .and_then(|d| d.get("status"))
+                                                .and_then(Value::as_str),
+                                            Some("delivered" | "sent")
+                                        )
+                                        .then_some(1)
+                                    })
                                     .or_else(|| succeeded_cleanly.then_some(1));
                                 let gk = if ownership_mode == OwnershipMode::Engine {
                                     guard_info.as_ref().and_then(|g| g.guard_key.as_deref())

@@ -445,6 +445,38 @@ impl Default for SubagentConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompatConfig {
+    #[serde(default)]
+    pub hermes_runs: HermesCompatConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesCompatConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Environment variable holding the root Hermes API key (>= 32 chars required when enabled).
+    #[serde(default = "default_hermes_api_key_env")]
+    pub api_key_env: String,
+    /// Optional cap on concurrent non-terminal compat runs (returns HTTP 429 + Retry-After).
+    #[serde(default)]
+    pub max_concurrent_runs: Option<usize>,
+}
+
+fn default_hermes_api_key_env() -> String {
+    "API_SERVER_KEY".to_string()
+}
+
+impl Default for HermesCompatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key_env: default_hermes_api_key_env(),
+            max_concurrent_runs: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PetuniaConfig {
     #[serde(default)]
@@ -459,6 +491,8 @@ pub struct PetuniaConfig {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub subagents: SubagentConfig,
+    #[serde(default)]
+    pub compat: CompatConfig,
     #[serde(default, alias = "mcp_servers")]
     pub mcp_packs: Vec<McpPackConfig>,
     pub roles: RolesModelConfig,
@@ -524,6 +558,20 @@ impl PetuniaConfig {
         if self.subagents.max_output_bytes < 28 {
             return Err(ConfigError::Validation(
                 "subagents.max_output_bytes must be >= 28 (minimum valid JSON envelope size)".into(),
+            ));
+        }
+        if self.compat.hermes_runs.enabled
+            && self.compat.hermes_runs.api_key_env.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "compat.hermes_runs.api_key_env cannot be empty when hermes_runs is enabled".into(),
+            ));
+        }
+        if let Some(max_c) = self.compat.hermes_runs.max_concurrent_runs
+            && max_c == 0
+        {
+            return Err(ConfigError::Validation(
+                "compat.hermes_runs.max_concurrent_runs must be >= 1 when set".into(),
             ));
         }
         let mut pack_ids = std::collections::HashSet::new();
