@@ -134,6 +134,10 @@ struct BudgetState {
     spent_cost: Decimal,
     reserved_cost: Decimal,
     max_cost: Option<Decimal>,
+    /// True whenever a prior completed/billed subagent call on this parent run returned
+    /// `cost_usd = None` (e.g., an unpriced concrete `served_model`). Under an active `max_cost`,
+    /// fail closed on every subsequent reservation rather than treating unknown spend as `$0.00`!
+    unpriced_spend_recorded: bool,
 }
 
 struct SharedSubagentBudget {
@@ -153,6 +157,7 @@ impl SharedSubagentBudget {
         max_tokens: u64,
         prior_cost: Decimal,
         max_cost: Option<Decimal>,
+        unpriced_spend_recorded: bool,
     ) -> Self {
         Self {
             inner: Mutex::new(BudgetState {
@@ -162,6 +167,7 @@ impl SharedSubagentBudget {
                 spent_cost: prior_cost,
                 reserved_cost: Decimal::ZERO,
                 max_cost,
+                unpriced_spend_recorded,
             }),
         }
     }
@@ -185,6 +191,9 @@ impl SharedSubagentBudget {
             return Err("subagent_token_budget_exceeded");
         }
         let reserved_cost = if let Some(max_c) = st.max_cost {
+            if st.unpriced_spend_recorded {
+                return Err("subagent_cost_accounting_unavailable");
+            }
             // Fail closed whenever a USD budget cap is active but pricing for the child model is
             // missing — NEVER substitute $0.00!
             let Some(est_c) = est_cost else {
@@ -211,7 +220,12 @@ impl SharedSubagentBudget {
 }
 
 impl BudgetReservation {
-    fn settle(mut self, actual_tokens: u64, actual_cost: Option<Decimal>) {
+    fn settle(
+        mut self,
+        actual_tokens: u64,
+        actual_cost: Option<Decimal>,
+        completed_or_billed: bool,
+    ) {
         self.settled = true;
         let mut st = self.budget.inner.lock().unwrap();
         st.reserved_tokens = st.reserved_tokens.saturating_sub(self.reserved_tokens);
@@ -219,6 +233,11 @@ impl BudgetReservation {
         st.spent_tokens = st.spent_tokens.saturating_add(actual_tokens);
         if let Some(c) = actual_cost {
             st.spent_cost += c.max(Decimal::ZERO);
+        } else if st.max_cost.is_some() && (completed_or_billed || actual_tokens > 0) {
+            // Unpriced `served_model` or partial usage under an active USD cap: retain the
+            // conservative reserved cost AND fail closed on subsequent reservations!
+            st.spent_cost += self.reserved_cost;
+            st.unpriced_spend_recorded = true;
         }
     }
 }
@@ -270,7 +289,7 @@ impl SubagentRunner {
             return Ok(existing);
         }
         // Fail closed if Postgres budget totals cannot be read (never silently zero spent budget!).
-        let (prior_tokens, prior_cost) = self
+        let (prior_tokens, prior_cost, prior_unpriced) = self
             .db
             .subagent_usage_totals_for_parent(parent_run_id)
             .await
@@ -285,6 +304,7 @@ impl SubagentRunner {
             self.config.subagents.max_run_subagent_tokens,
             prior_cost,
             self.config.subagents.max_run_subagent_cost_usd,
+            prior_unpriced > 0,
         ));
         map.insert(parent_run_id, Arc::downgrade(&budget));
         Ok(budget)
@@ -776,30 +796,33 @@ async fn run_single_subagent(
         let reservation = match shared_budget.try_reserve(est_turn_toks, est_cost_opt) {
             Ok(r) => r,
             Err(code) => {
-                let is_pricing_missing = code == "subagent_cost_pricing_missing";
+                let is_accounting_err = matches!(
+                    code,
+                    "subagent_cost_pricing_missing" | "subagent_cost_accounting_unavailable"
+                );
                 return finalize_child_result(
                     &db,
                     &child_lease,
-                    if is_pricing_missing {
+                    if is_accounting_err {
                         RunStatus::Failed
                     } else {
                         RunStatus::Completed
                     },
                     turn_index,
-                    (!is_pricing_missing).then_some("stopped: shared subagent budget reached"),
-                    is_pricing_missing.then(|| json!({"code": code})).as_ref(),
+                    (!is_accounting_err).then_some("stopped: shared subagent budget reached"),
+                    is_accounting_err.then(|| json!({"code": code})).as_ref(),
                     &secret_refs,
                     config.subagents.max_output_bytes,
                     SubagentTaskResult {
                         child_run_id: child_run_id_str,
                         label,
-                        status: if is_pricing_missing {
+                        status: if is_accounting_err {
                             "failed"
                         } else {
                             "budget_exceeded"
                         }
                         .into(),
-                        summary: if is_pricing_missing {
+                        summary: if is_accounting_err {
                             String::new()
                         } else {
                             "Shared subagent budget reached before completion.".into()
@@ -811,7 +834,7 @@ async fn run_single_subagent(
                             cost_usd: has_cost.then_some(local_cost),
                         },
                         error: Some(code.into()),
-                        truncated: !is_pricing_missing,
+                        truncated: !is_accounting_err,
                     },
                 )
                 .await;
@@ -994,11 +1017,6 @@ async fn run_single_subagent(
         let (cost_usd, comp) = config
             .pricing
             .compute_cost(&collected.served_model, &collected.usage);
-        reservation.settle(call_toks, cost_usd);
-        if let Some(c) = cost_usd {
-            local_cost += c;
-            has_cost = true;
-        }
         let call_status = if collected.cancelled {
             CallOutcomeStatus::Cancelled
         } else if collected.timed_out {
@@ -1008,6 +1026,15 @@ async fn run_single_subagent(
         } else {
             CallOutcomeStatus::Completed
         };
+        let completed_or_billed = call_status == CallOutcomeStatus::Completed
+            || call_toks > 0
+            || collected.usage.output_tokens.unwrap_or(0) > 0
+            || collected.usage.uncached_input_tokens.unwrap_or(0) > 0;
+        reservation.settle(call_toks, cost_usd, completed_or_billed);
+        if let Some(c) = cost_usd {
+            local_cost += c;
+            has_cost = true;
+        }
 
         if let Err(e) = db
             .record_ai_usage(RecordUsageInput {
@@ -1400,7 +1427,7 @@ async fn run_single_subagent(
                 .tool_guard_info(&name)
                 .await
                 .map(|g| g.locked_argument_keys)
-                .unwrap_or_else(|| db.locked_argument_keys());
+                .unwrap_or_else(|| db.locked_argument_keys_for_tool(&name));
             let effective_args =
                 petunia_types::strip_locked_arguments_from_value(&args, &locked_keys);
 
@@ -1829,14 +1856,14 @@ mod tests {
 
     #[test]
     fn concurrent_budget_reservation_prevents_overcommit_and_releases_on_drop() {
-        let budget = Arc::new(SharedSubagentBudget::new(0, 1000, Decimal::ZERO, None));
+        let budget = Arc::new(SharedSubagentBudget::new(0, 1000, Decimal::ZERO, None, false));
         let r1 = budget.try_reserve(600, None).unwrap();
         // Second concurrent sibling reserving 600 MUST be blocked before call starts!
         assert!(budget.try_reserve(600, None).is_err());
         // Dropping r1 without settling (e.g. timeout/cancel) releases its reservation cleanly!
         drop(r1);
         let r2 = budget.try_reserve(600, None).unwrap();
-        r2.settle(200, None);
+        r2.settle(200, None, true);
         // After settling 200 spent, 800 remains!
         assert!(budget.try_reserve(700, None).is_ok());
 
@@ -1845,12 +1872,20 @@ mod tests {
             0,
             100_000,
             Decimal::ZERO,
-            Some(Decimal::new(1, 6)),
+            Some(Decimal::new(3, 2)), // $0.03
+            false,
         ));
         assert_eq!(
             capped.try_reserve(100, None).err(),
             Some("subagent_cost_pricing_missing")
         );
-        assert!(capped.try_reserve(100, Some(Decimal::new(1, 7))).is_ok());
+        // When a priced request returns an unpriced `served_model` (`actual_cost = None`),
+        // `settle` retains conservative spend AND locks out subsequent reservations fail-closed!
+        let r_unpriced = capped.try_reserve(100, Some(Decimal::new(1, 2))).unwrap();
+        r_unpriced.settle(100, None, true);
+        assert_eq!(
+            capped.try_reserve(100, Some(Decimal::new(1, 2))).err(),
+            Some("subagent_cost_accounting_unavailable")
+        );
     }
 }

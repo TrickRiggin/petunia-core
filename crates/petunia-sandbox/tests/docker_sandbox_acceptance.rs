@@ -757,32 +757,51 @@ finally:
         "15-deep expired input must no longer exist after prune"
     );
 
-    // 9c. Verify `ip6tables` binary is installed in the image and `start.py` enforces BOTH IPv4 + IPv6!
+    // 9c. LIVE dual-stack IPv4 (`iptables`) + IPv6 (`ip6tables`) enforcement inside Docker under
+    //     mixed IPv6 config (`all.disable_ipv6=1` + `lo.disable_ipv6=0`, proving `all=1` does NOT
+    //     silently bypass `ip6tables` when any interface still has IPv6 active)!
+    let image = std::env::var("PETUNIA_SANDBOX_TEST_IMAGE")
+        .unwrap_or_else(|_| "petunia-sandbox-test:phase2".to_string());
     let fw_check = Command::new("docker")
         .args([
-            "exec",
-            &guard.container_name,
+            "run",
+            "--rm",
+            "--cap-add",
+            "NET_ADMIN",
+            "--sysctl",
+            "net.ipv6.conf.all.disable_ipv6=1",
+            "--sysctl",
+            "net.ipv6.conf.lo.disable_ipv6=0",
+            "--entrypoint",
             "python3",
+            &image,
             "-c",
             concat!(
-                "import importlib.machinery, importlib.util, shutil\n",
-                "assert shutil.which('iptables'), 'iptables missing'\n",
-                "assert shutil.which('ip6tables'), 'ip6tables missing'\n",
+                "import importlib.machinery, importlib.util, subprocess\n",
                 "loader = importlib.machinery.SourceFileLoader('st', '/usr/local/bin/petunia-sandbox-start')\n",
                 "spec = importlib.util.spec_from_loader('st', loader)\n",
                 "m = importlib.util.module_from_spec(spec); loader.exec_module(m)\n",
-                "assert hasattr(m, '_ensure_firewall_rules') and hasattr(m, '_kernel_ipv6_enabled')\n",
-                "print('DUAL_STACK_OK')\n",
+                "info = m.configure_egress_policy()\n",
+                "assert info['ipv6_enabled'] is True, info\n",
+                "assert info['ipv4_enforced'] is True, info\n",
+                "assert info['ipv6_enforced'] is True, info\n",
+                "assert info['enforced_in_container'] is True, info\n",
+                "v4 = subprocess.check_output(['iptables', '-S', 'OUTPUT'], text=True)\n",
+                "v6 = subprocess.check_output(['ip6tables', '-S', 'OUTPUT'], text=True)\n",
+                "assert '20000-2147483647' in v4 and '-j REJECT' in v4, v4\n",
+                "assert '20000-2147483647' in v6 and '-j REJECT' in v6, v6\n",
+                "print('LIVE_DUAL_STACK_OK')\n",
             ),
         ])
         .output()
-        .expect("docker exec ip6tables check");
+        .expect("docker run live dual-stack firewall check");
     assert!(
         fw_check.status.success(),
-        "dual-stack firewall check failed: {}",
+        "live dual-stack firewall check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&fw_check.stdout),
         String::from_utf8_lossy(&fw_check.stderr)
     );
-    assert!(String::from_utf8_lossy(&fw_check.stdout).contains("DUAL_STACK_OK"));
+    assert!(String::from_utf8_lossy(&fw_check.stdout).contains("LIVE_DUAL_STACK_OK"));
 
     let _ = std::fs::remove_dir_all(&key_dir);
 }

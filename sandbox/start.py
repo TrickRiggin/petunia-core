@@ -61,14 +61,12 @@ def probe_kernel_isolation() -> dict:
 
 
 def _kernel_ipv6_enabled() -> bool:
-    try:
-        disabled_flag = Path("/proc/sys/net/ipv6/conf/all/disable_ipv6")
-        if disabled_flag.exists() and disabled_flag.read_text().strip() == "1":
-            return False
-        if_inet6 = Path("/proc/net/if_inet6")
-        return if_inet6.exists() and bool(if_inet6.read_text().strip())
-    except OSError:
-        return False
+    """Returns True whenever IPv6 is compiled into / present in the container kernel
+    (`/proc/sys/net/ipv6` or `/proc/net/if_inet6` exists).
+    We ALWAYS enforce `ip6tables` whenever the kernel supports IPv6—even if `all.disable_ipv6=1`
+    at startup—so mixed per-interface sysctls (`all=1` with `eth0=0`) or later IPv6 enablement
+    can NEVER bypass IPv6 egress firewall rules!"""
+    return Path("/proc/sys/net/ipv6").exists() or Path("/proc/net/if_inet6").exists()
 
 
 def _ensure_firewall_rules(binary: str, uid_range: str, allow_cidrs: list[str]) -> None:

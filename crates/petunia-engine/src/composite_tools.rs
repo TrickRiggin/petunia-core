@@ -111,7 +111,20 @@ impl CompositeToolExecutor {
         subagents: Option<Arc<SubagentRunner>>,
     ) -> Self {
         for pack in &config.mcp_packs {
-            db.register_locked_argument_keys(pack.locked_argument_keys.iter().cloned());
+            let mut keys = pack.locked_argument_keys.clone();
+            if pack.ownership_mode == OwnershipMode::BrokerPassthrough
+                && !keys.iter().any(|k| k == "context_handle")
+            {
+                keys.push("context_handle".to_string());
+            }
+            db.register_pack_locked_argument_keys(&pack.id, keys);
+        }
+        let snap = mcp.try_snapshot_locked_keys();
+        for (pack_id, keys) in snap.by_pack {
+            db.register_pack_locked_argument_keys(&pack_id, keys);
+        }
+        for (ext_tool, keys) in snap.by_tool {
+            db.register_tool_locked_argument_keys(&ext_tool, keys);
         }
         Self {
             db,
@@ -981,8 +994,7 @@ finally:
                 if let Some(ref rcpt) = external_receipt_id
                     && let Some(obj) = out.as_object_mut()
                 {
-                    obj.entry("receipt_id".to_string())
-                        .or_insert_with(|| Value::String(rcpt.clone()));
+                    obj.insert("receipt_id".to_string(), Value::String(rcpt.clone()));
                 }
                 ToolCallOutcome {
                     mcp_server: Some(tool.pack_id),

@@ -521,6 +521,11 @@ impl PetuniaConfig {
                 "subagents.max_children must be between 1 and 5".into(),
             ));
         }
+        if self.subagents.max_output_bytes < 28 {
+            return Err(ConfigError::Validation(
+                "subagents.max_output_bytes must be >= 28 (minimum valid JSON envelope size)".into(),
+            ));
+        }
         let mut pack_ids = std::collections::HashSet::new();
         for pack in &self.mcp_packs {
             if pack.id.trim().is_empty()

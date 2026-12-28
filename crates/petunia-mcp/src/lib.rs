@@ -69,6 +69,12 @@ pub enum DispatchOutcome {
     SentNoResponse,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LockedKeysSnapshot {
+    pub by_pack: Vec<(String, Vec<String>)>,
+    pub by_tool: Vec<(String, Vec<String>)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RegisteredMcpTool {
     pub pack_id: String,
@@ -445,6 +451,30 @@ impl McpRegistry {
             .collect();
         list.sort_by(|a, b| a.external_name.cmp(&b.external_name));
         list
+    }
+
+    /// Returns `(pack_id, effective_locked_argument_keys)` for every connected pack plus exact
+    /// `(external_name, locked_argument_keys)` mappings for every connected tool.
+    pub fn try_snapshot_locked_keys(&self) -> LockedKeysSnapshot {
+        let mut by_pack = Vec::new();
+        let mut by_tool = Vec::new();
+        if let Ok(packs) = self.packs.try_read() {
+            for (id, p) in packs.iter() {
+                let mut keys = p.config.locked_argument_keys.clone();
+                if p.config.ownership_mode == OwnershipMode::BrokerPassthrough
+                    && !keys.iter().any(|k| k == "context_handle")
+                {
+                    keys.push("context_handle".to_string());
+                }
+                by_pack.push((id.clone(), keys));
+            }
+        }
+        if let Ok(tools) = self.tools_by_external.try_read() {
+            for (ext, t) in tools.iter() {
+                by_tool.push((ext.clone(), t.locked_argument_keys.clone()));
+            }
+        }
+        LockedKeysSnapshot { by_pack, by_tool }
     }
 
     pub async fn list_read_only_tools_for_authority(

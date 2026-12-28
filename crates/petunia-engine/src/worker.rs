@@ -37,7 +37,13 @@ impl WorkerPool {
     ) -> Self {
         petunia_types::install_safe_panic_hook();
         for pack in &config.mcp_packs {
-            db.register_locked_argument_keys(pack.locked_argument_keys.iter().cloned());
+            let mut keys = pack.locked_argument_keys.clone();
+            if pack.ownership_mode == petunia_types::OwnershipMode::BrokerPassthrough
+                && !keys.iter().any(|k| k == "context_handle")
+            {
+                keys.push("context_handle".to_string());
+            }
+            db.register_pack_locked_argument_keys(&pack.id, keys);
         }
         Self {
             db,

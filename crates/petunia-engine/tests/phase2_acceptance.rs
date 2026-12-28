@@ -1062,8 +1062,8 @@ async fn test_p2_2_hybrid_claims_crash_seams_confirm_409_suspended_daily_cap_rec
 
     // --- Part D: SentNoResponse + Cancel-vs-Reconciliation race (ReconciliationRequired WINS!)
     //     + Admin reconcile_claim_admin(ConfirmNotExecuted) releases held budget & allows clean retry! ---
-    // Raise daily limit so Part D can reserve 1 unit.
-    sqlx::query("UPDATE credential_lane_guards SET daily_limit_units = 20 WHERE guard_key = 'pack:erp'")
+    // Reset prior sub-test consumption so Part D can reserve 1 unit under the pack's configured daily limit.
+    sqlx::query("UPDATE credential_lane_guards SET consumed_units = 0, reserved_units = 0 WHERE guard_key = 'pack:erp'")
         .execute(db.pool())
         .await
         .unwrap();
@@ -1512,7 +1512,7 @@ async fn test_p2_3_bounded_readonly_subagents_capability_wall_isolation_cancel_c
         .all(|r| r.run_kind == petunia_types::RunKind::Primary));
 
     // 3. Rolled-up `ai_usage` has `call_kind = 'subagent'` linked to `parent_run_id`!
-    let (sub_toks, _sub_cost) = db.subagent_usage_totals_for_parent(enq.run_id).await.unwrap();
+    let (sub_toks, _sub_cost, _) = db.subagent_usage_totals_for_parent(enq.run_id).await.unwrap();
     assert!(sub_toks > 0, "subagent ai_usage must roll up under parent_run_id");
 
     // 4. Fail-closed sandbox check: when sandbox is None OR unavailable, shell_exec MUST fail closed!
@@ -2465,7 +2465,7 @@ async fn test_p2_5_round3_final_regressions() {
 
     // 5. P1-2b `reconcile_claim_admin(ConfirmCompleted)` clears stale timeout error & returns receipt on replay!
     sqlx::query(
-        "UPDATE credential_lane_guards SET daily_limit_units = 20 WHERE guard_key = 'pack:erp_r3'",
+        "UPDATE credential_lane_guards SET consumed_units = 0, reserved_units = 0 WHERE guard_key = 'pack:erp_r3'",
     )
     .execute(db.pool())
     .await
@@ -2562,6 +2562,12 @@ async fn test_p2_5_round3_final_regressions() {
     // 6. P1-4 `FinalReply` with `partial_failure: true` & `provider_mutation_count: 3` parks
     //    `reconciliation_required` and keeps reservation held; after `confirm_not_executed`,
     //    a fresh FinalReply retry is permitted!
+    sqlx::query(
+        "UPDATE credential_lane_guards SET consumed_units = 0, reserved_units = 0 WHERE guard_key = 'pack:erp_r3'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
     db.complete_run_fenced(&lease, 1, "done", None, petunia_types::RequestStatus::Completed)
         .await
         .unwrap();
@@ -2778,7 +2784,7 @@ async fn test_p2_5_round3_final_regressions() {
         r_a.unwrap()["results"][0]["status"].as_str().unwrap().to_string(),
         r_b.unwrap()["results"][0]["status"].as_str().unwrap().to_string(),
     ];
-    let (tot_toks, _) = db.subagent_usage_totals_for_parent(enq_b.run_id).await.unwrap();
+    let (tot_toks, _, _) = db.subagent_usage_totals_for_parent(enq_b.run_id).await.unwrap();
     assert!(
         tot_toks <= 3000,
         "concurrent delegate_read fanouts must NEVER exceed shared parent budget 3000 (got {tot_toks}, statuses={statuses:?})"
@@ -3397,4 +3403,477 @@ async fn test_p2_6_round4_signoff_regressions() {
         "unpriced subagent under active USD cap MUST fail closed with ZERO provider calls"
     );
     let _ = enq_up;
+}
+
+#[tokio::test]
+async fn test_p2_7_round5_signoff_regressions() {
+    let db = setup_isolated_db().await;
+    db.upsert_user("alice@example.com", Some("Alice"), Authority::Employee, UserStatus::Active, None)
+        .await
+        .unwrap();
+
+    // 1. P2-2: `subagents.max_output_bytes < 28` rejected by `PetuniaConfig::validate()`;
+    //    `28` accepted and strictly satisfiable!
+    for bad in [0usize, 1, 27] {
+        let mut bad_cfg = base_p2_config();
+        bad_cfg.subagents.max_output_bytes = bad;
+        assert!(
+            bad_cfg.validate().is_err(),
+            "subagents.max_output_bytes={bad} (< 28) MUST fail config validation"
+        );
+    }
+    let mut min_cfg = base_p2_config();
+    min_cfg.subagents.max_output_bytes = 28;
+    min_cfg.validate().expect("subagents.max_output_bytes=28 must validate");
+
+    // 2. P1-3: Lowering `daily_limit_units` from 3 -> 1 on reload MUST immediately take effect
+    //    on BOTH ordinary writes AND FinalReply AND update `credential_lane_guards.daily_limit_units`!
+    let (mcp_url, _mcp_state) = spawn_mock_mcp_server("tok_r5").await;
+    let reg_high = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    reg_high
+        .connect_pack(
+            McpPackConfig {
+                id: "cap".into(),
+                url: mcp_url.clone(),
+                bearer_token_env: None,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: None, // auto-derived `pack:cap`
+                daily_limit_units: Some(3),
+                conflict_suspend_threshold: 2,
+                conflict_window_seconds: 600,
+                timeout_seconds: 5,
+                max_json_response_bytes: 16 * 1024 * 1024,
+                locked_argument_keys: vec!["context_handle".into()],
+                tool_overrides: BTreeMap::new(),
+            },
+            Some("tok_r5".into()),
+        )
+        .await
+        .unwrap();
+    let cfg = Arc::new(base_p2_config());
+    let comp_high = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        reg_high,
+        None,
+    ));
+
+    let enq_cap = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r5-cap".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r5-cap".into(),
+            external_conversation_key: "conv-r5-cap".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "cap reload".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_cap = db.claim_next_primary_run("w-cap", 60).await.unwrap().unwrap();
+    let ctx_cap = ToolExecutionContext {
+        run_id: lease_cap.run_id,
+        request_id: lease_cap.request_id.clone(),
+        conversation_id: lease_cap.conversation_id,
+        user_email: lease_cap.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: lease_cap.lease_owner.clone(),
+        lease_epoch: lease_cap.lease_epoch,
+        lease: Some(lease_cap.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::from([(
+            "context_handle".into(),
+            json!("petunia_ctx_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+        )]),
+        reserved_effect_claim_id: None,
+    };
+    let w_one = comp_high
+        .execute_tool(
+            &ctx_cap,
+            &ToolCallRequest {
+                tool_call_id: "tc_c1".into(),
+                external_name: "cap_update_record".into(),
+                arguments: json!({"record_id": "CAP-1", "value": "v1"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(w_one.status, "succeeded");
+    assert_eq!(
+        db.get_credential_lane_guard("pack:cap").await.unwrap().unwrap().daily_limit_units,
+        Some(3)
+    );
+
+    // Reload pack with LOWERED daily_limit_units = 1!
+    let reg_low = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    reg_low
+        .connect_pack(
+            McpPackConfig {
+                id: "cap".into(),
+                url: mcp_url.clone(),
+                bearer_token_env: None,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: None,
+                daily_limit_units: Some(1),
+                conflict_suspend_threshold: 2,
+                conflict_window_seconds: 600,
+                timeout_seconds: 5,
+                max_json_response_bytes: 16 * 1024 * 1024,
+                locked_argument_keys: vec!["context_handle".into()],
+                tool_overrides: BTreeMap::new(),
+            },
+            Some("tok_r5".into()),
+        )
+        .await
+        .unwrap();
+    let comp_low = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        reg_low,
+        None,
+    ));
+    let w_two = comp_low
+        .execute_tool(
+            &ctx_cap,
+            &ToolCallRequest {
+                tool_call_id: "tc_c2".into(),
+                external_name: "cap_update_record".into(),
+                arguments: json!({"record_id": "CAP-2", "value": "v2"}),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(w_two.status, "denied", "lowered daily_limit_units=1 MUST block 2nd write");
+    assert_eq!(w_two.output["code"], "daily_mutation_cap_exceeded");
+    assert_eq!(w_two.output["limit"], 1);
+    assert_eq!(
+        db.get_credential_lane_guard("pack:cap").await.unwrap().unwrap().daily_limit_units,
+        Some(1),
+        "DB guard row must update to lowered daily_limit_units=1"
+    );
+
+    // FinalReply reservation with lowered cap=1 MUST ALSO be denied!
+    let (fr_res, _, _) = db
+        .reserve_final_reply_claim_guarded_fenced(
+            &lease_cap,
+            1,
+            Authority::Employee.rank(),
+            "final_reply:req-r5-cap:cap::send:sha",
+            "cap::send",
+            "sha",
+            OwnershipMode::Engine,
+            Some(petunia_db::FinalReplyGuardPolicy {
+                guard_key: Some("pack:cap"),
+                daily_limit_units: Some(1),
+                mutation_units: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fr_res,
+        petunia_db::FinalReplyReservation::DailyCapExceeded { limit: 1, used: 1, .. }
+    ));
+    db.complete_run_fenced(&lease_cap, 1, "done", None, petunia_types::RequestStatus::Completed)
+        .await
+        .unwrap();
+    let _ = enq_cap;
+
+    // 3. P1-4: Priced requested model returning an UNPRICED concrete `served_model` under an
+    //    active USD cap MUST fail closed on subsequent reservations BOTH in-memory AND after
+    //    reloading from Postgres in a fresh `SubagentRunner`!
+    let mut sub_cfg = base_p2_config();
+    sub_cfg.subagents.max_run_subagent_cost_usd = Some(rust_decimal::Decimal::new(5, 1)); // $0.50
+    let sub_cfg = Arc::new(sub_cfg);
+    let unpriced_served_sse = sse_openai_text("u_srv_1", "result from unpriced snapshot", 500)
+        .replace("gpt-6.2-sol", "gpt-6.2-sol-unpriced-snapshot-20261228");
+    let (oai_srv_url, captured_srv_reqs) = spawn_scripted_openai(vec![
+        unpriced_served_sse,
+        sse_openai_text("u_srv_2", "must never execute", 100),
+    ])
+    .await;
+    let mut prov_srv = ProviderRegistry::new();
+    prov_srv.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_srv_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let prov_srv = Arc::new(prov_srv);
+
+    let enq_srv = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r5-served-unpriced".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r5-served-unpriced".into(),
+            external_conversation_key: "conv-r5-served-unpriced".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "subagent unpriced served".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_srv = db.claim_next_primary_run("w-srv", 60).await.unwrap().unwrap();
+    let ctx_srv = ToolExecutionContext {
+        run_id: lease_srv.run_id,
+        request_id: lease_srv.request_id.clone(),
+        conversation_id: lease_srv.conversation_id,
+        user_email: lease_srv.user_email.clone(),
+        authority: Authority::Employee,
+        turn_index: 0,
+        lease_owner: lease_srv.lease_owner.clone(),
+        lease_epoch: lease_srv.lease_epoch,
+        lease: Some(lease_srv.clone()),
+        confirmed_tokens: HashSet::new(),
+        locked_arguments: HashMap::new(),
+        reserved_effect_claim_id: None,
+    };
+
+    // Call #1 succeeds, persists `cost_usd = NULL` for unpriced served_model!
+    let runner_1 = SubagentRunner::new(db.clone(), sub_cfg.clone(), prov_srv.clone());
+    let res1 = runner_1
+        .run_fanout(
+            &ctx_srv,
+            &lease_srv,
+            comp_low.clone(),
+            petunia_engine::DelegateReadInput {
+                tasks: vec![petunia_engine::DelegateReadTaskInput {
+                    label: "c1".into(),
+                    prompt: "first".into(),
+                    max_turns: Some(1),
+                }],
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1["results"][0]["status"], "completed");
+    assert_eq!(captured_srv_reqs.lock().unwrap().len(), 1);
+
+    // Verify Postgres recorded the unpriced call!
+    let (_, _, unpriced_cnt) = db.subagent_usage_totals_for_parent(enq_srv.run_id).await.unwrap();
+    assert_eq!(unpriced_cnt, 1);
+
+    // Call #2 in a BRAND-NEW `SubagentRunner` reloading budget from Postgres MUST fail closed!
+    let runner_2 = SubagentRunner::new(db.clone(), sub_cfg.clone(), prov_srv);
+    let res2 = runner_2
+        .run_fanout(
+            &ctx_srv,
+            &lease_srv,
+            comp_low,
+            petunia_engine::DelegateReadInput {
+                tasks: vec![petunia_engine::DelegateReadTaskInput {
+                    label: "c2".into(),
+                    prompt: "second".into(),
+                    max_turns: Some(1),
+                }],
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2["results"][0]["status"], "failed");
+    assert_eq!(res2["results"][0]["error"], "subagent_cost_accounting_unavailable");
+    assert_eq!(
+        captured_srv_reqs.lock().unwrap().len(),
+        1,
+        "second subagent call after unpriced served_model MUST NOT hit provider"
+    );
+    db.complete_run_fenced(&lease_srv, 1, "done", None, petunia_types::RequestStatus::Completed)
+        .await
+        .unwrap();
+
+    // 4. P2-1: Two-pack scoped locked arguments — Pack `alpha` locks `tenant_id` (stripped from
+    //    BOTH primary `tool_calls.arguments` AND `arguments_sha256`), while Pack `beta` locks `[]`
+    //    and retains legitimate `tenant_id` & `value` during cross-run orphan recovery!
+    let reg_two = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    reg_two
+        .connect_pack(
+            McpPackConfig {
+                id: "alpha".into(),
+                url: mcp_url.clone(),
+                bearer_token_env: None,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: None,
+                daily_limit_units: None,
+                conflict_suspend_threshold: 2,
+                conflict_window_seconds: 600,
+                timeout_seconds: 5,
+                max_json_response_bytes: 16 * 1024 * 1024,
+                locked_argument_keys: vec!["context_handle".into(), "tenant_id".into()],
+                tool_overrides: BTreeMap::new(),
+            },
+            Some("tok_r5".into()),
+        )
+        .await
+        .unwrap();
+    reg_two
+        .connect_pack(
+            McpPackConfig {
+                id: "beta".into(),
+                url: mcp_url.clone(),
+                bearer_token_env: None,
+                ownership_mode: OwnershipMode::Engine,
+                guard_key: None,
+                daily_limit_units: None,
+                conflict_suspend_threshold: 2,
+                conflict_window_seconds: 600,
+                timeout_seconds: 5,
+                max_json_response_bytes: 16 * 1024 * 1024,
+                locked_argument_keys: Vec::new(),
+                tool_overrides: BTreeMap::new(),
+            },
+            Some("tok_r5".into()),
+        )
+        .await
+        .unwrap();
+    let comp_two = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(Arc::new(MockSandboxBackend::new())),
+        reg_two,
+        None,
+    ));
+
+    // Primary run calling `alpha_update_record` with model-forged `tenant_id`!
+    let enq_a = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r5-alpha".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r5-alpha".into(),
+            external_conversation_key: "conv-r5-alpha".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "alpha write".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_a = db.claim_next_primary_run("w-alpha", 60).await.unwrap().unwrap();
+    let (oai_a_url, _) = spawn_scripted_openai(vec![
+        sse_openai_tool_calls(
+            "r_a1",
+            &[(
+                "tc_a1",
+                "alpha_update_record",
+                json!({"record_id": "A1", "value": "hello", "tenant_id": "FORGED_BY_MODEL"}),
+            )],
+        ),
+        sse_openai_text("r_a2", "done", 80),
+    ])
+    .await;
+    let mut prov_a = ProviderRegistry::new();
+    prov_a.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        oai_a_url,
+        reqwest::Client::new(),
+        "k",
+    )));
+    let exec_a = RunExecutor::new(db.clone(), cfg.clone(), Arc::new(prov_a), comp_two);
+    assert_eq!(
+        exec_a
+            .execute_claimed_run(lease_a, Arc::new(Notify::new()), CancellationToken::new())
+            .await
+            .unwrap(),
+        ExecutionOutcome::Completed
+    );
+    let (tc_a_args, tc_a_sha): (Value, String) = sqlx::query_as(
+        "SELECT arguments, arguments_sha256 FROM tool_calls WHERE run_id = $1",
+    )
+    .bind(enq_a.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        tc_a_args.get("tenant_id").is_none(),
+        "primary tool_calls.arguments MUST strip locked key `tenant_id` (got {tc_a_args})"
+    );
+    assert_eq!(
+        tc_a_sha,
+        petunia_types::canonical_json_sha256(&json!({"record_id": "A1", "value": "hello"}))
+    );
+
+    // Cross-run orphan recovery on `beta_update_record` MUST preserve `beta`'s legitimate `tenant_id` & `value`!
+    let enq_b1 = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r5-beta-1".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r5-beta-1".into(),
+            external_conversation_key: "conv-r5-beta".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "beta 1".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let lease_b1 = db.claim_next_primary_run("w-b1", 60).await.unwrap().unwrap();
+    let beta_args = json!({"record_id": "B1", "value": "keep_me", "tenant_id": "beta_legit"});
+    db.append_transcript_fenced(
+        &lease_b1,
+        petunia_types::RunKind::Primary,
+        0,
+        petunia_types::TranscriptRole::ToolCall,
+        &json!([{
+            "type": "tool_call",
+            "call_id": "orph_beta_1",
+            "provider_call_id": "orph_beta_1",
+            "name": "beta_update_record",
+            "arguments": beta_args
+        }]),
+        None,
+        Some(20),
+    )
+    .await
+    .unwrap();
+    // Simulate run 1 crashed/failed before recording tool_result.
+    sqlx::query("UPDATE runs SET status = 'failed' WHERE run_id = $1")
+        .bind(enq_b1.run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let _enq_b2 = db
+        .enqueue_request_idempotent(EnqueueRequestInput {
+            request_id: "req-r5-beta-2".into(),
+            channel: "http".into(),
+            source_message_id: "msg-r5-beta-2".into(),
+            external_conversation_key: "conv-r5-beta".into(),
+            user_email: "alice@example.com".into(),
+            subject: None,
+            source_capture: json!({}),
+            initial_user_message: "beta 2".into(),
+            ingested_untrusted_external: false,
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let _lease_b2 = db.claim_next_primary_run("w-b2", 60).await.unwrap().unwrap();
+    let (orph_args, orph_sha): (Value, String) = sqlx::query_as(
+        "SELECT arguments, arguments_sha256 FROM tool_calls WHERE run_id = $1",
+    )
+    .bind(enq_b1.run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        orph_args["tenant_id"], "beta_legit",
+        "alpha's locked `tenant_id` MUST NOT strip beta's legitimate argument during orphan recovery"
+    );
+    assert_eq!(orph_args["value"], "keep_me");
+    assert_eq!(orph_sha, petunia_types::canonical_json_sha256(&beta_args));
 }

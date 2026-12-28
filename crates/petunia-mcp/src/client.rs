@@ -37,16 +37,42 @@ pub enum HttpBoundaryTrace {
     Responded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraceEntry {
+    /// Active caller-cancelled tombstone awaiting `rmcp`'s background worker dequeue.
+    /// NEVER evicted by TTL (lives until `begin_send_or_abort` discards the queued message
+    /// or the pack transport itself is dropped).
+    AbortedPendingWorker,
+    /// Worker already dequeued and discarded the cancelled request; eligible for TTL pruning.
+    AbortedConsumed,
+    /// Request has entered `reqwest` and has not yet settled; NEVER evicted by TTL.
+    InFlight,
+    Terminal(HttpBoundaryTrace),
+}
+
+impl TraceEntry {
+    fn to_boundary_trace(self) -> HttpBoundaryTrace {
+        match self {
+            Self::AbortedPendingWorker | Self::AbortedConsumed => {
+                HttpBoundaryTrace::AbortedBeforeSend
+            }
+            Self::InFlight => HttpBoundaryTrace::InFlight,
+            Self::Terminal(t) => t,
+        }
+    }
+}
+
 /// Thin `StreamableHttpClient` wrapper around `reqwest::Client` (`SPEC.md` §7.2):
 /// 1. Extracts per-call `Idempotency-Key` from `_meta`, strips it from the JSON-RPC body,
 ///    and attaches it as an HTTP `Idempotency-Key` header.
 /// 2. Records exact pre-connect (`NotSent`) vs. HTTP status vs. post-send ambiguity
-///    (`SentNoResponse`) per `Idempotency-Key`, plus an atomic `AbortedBeforeSend` tombstone
-///    preventing queued `rmcp` background sends after caller cancel/timeout.
+///    (`SentNoResponse`) per unique `trace_id`, plus an un-evictable `AbortedPendingWorker`
+///    tombstone preventing queued `rmcp` background sends after caller cancel/timeout regardless
+///    of pack timeout duration or queue depth.
 #[derive(Clone)]
 pub struct PetuniaHttpMcpClient {
     inner: reqwest::Client,
-    traces: Arc<Mutex<HashMap<String, (Instant, HttpBoundaryTrace)>>>,
+    traces: Arc<Mutex<HashMap<String, (Instant, TraceEntry)>>>,
 }
 
 impl PetuniaHttpMcpClient {
@@ -62,66 +88,68 @@ impl PetuniaHttpMcpClient {
             .lock()
             .unwrap()
             .remove(trace_id)
-            .map(|(_, t)| t)
+            .map(|(_, t)| t.to_boundary_trace())
     }
 
     /// Atomically either removes and returns an existing trace (`InFlight`, `HttpStatus`, etc.)
     /// OR—if `post_message_with_response_limits` has not yet entered for `trace_id`—plants an
-    /// `AbortedBeforeSend` tombstone so `rmcp`'s background worker aborts locally BEFORE sending
-    /// bytes on the wire! Keyed strictly by unique per-attempt `trace_id` (NEVER the reusable
-    /// `Idempotency-Key`) so retries can neither erase nor collide with an aborted attempt's state.
+    /// `AbortedPendingWorker` tombstone that is NEVER evicted by TTL until `rmcp`'s background
+    /// worker dequeues and discards the request (or the pack transport is dropped).
+    /// Keyed strictly by unique per-attempt `trace_id` (NEVER the reusable `Idempotency-Key`).
     pub fn abort_or_take_trace(&self, trace_id: &str) -> Option<HttpBoundaryTrace> {
         let mut map = self.traces.lock().unwrap();
         Self::prune_expired_terminal(&mut map);
         if let Some((_, existing)) = map.remove(trace_id) {
-            Some(existing)
+            Some(existing.to_boundary_trace())
         } else {
             map.insert(
                 trace_id.to_string(),
-                (Instant::now(), HttpBoundaryTrace::AbortedBeforeSend),
+                (Instant::now(), TraceEntry::AbortedPendingWorker),
             );
             None
         }
     }
 
     /// Atomically transitions a per-attempt `trace_id` into `InFlight` unless an
-    /// `AbortedBeforeSend` tombstone was already planted by a cancelled/timed-out caller (in which
-    /// case keeps `AbortedBeforeSend` recorded with fresh timestamp and returns `false` so caller
-    /// aborts BEFORE crossing the wire and any late `take_trace` still observes `AbortedBeforeSend`).
+    /// `AbortedPendingWorker` tombstone was already planted by a cancelled/timed-out caller (in
+    /// which case transitions it to `AbortedConsumed`—now eligible for TTL cleanup—and returns
+    /// `false` so the worker aborts locally BEFORE touching the wire).
     fn begin_send_or_abort(&self, trace_id: &str) -> bool {
         let mut map = self.traces.lock().unwrap();
         Self::prune_expired_terminal(&mut map);
         if matches!(
             map.get(trace_id),
-            Some((_, HttpBoundaryTrace::AbortedBeforeSend))
+            Some((_, TraceEntry::AbortedPendingWorker | TraceEntry::AbortedConsumed))
         ) {
             map.insert(
                 trace_id.to_string(),
-                (Instant::now(), HttpBoundaryTrace::AbortedBeforeSend),
+                (Instant::now(), TraceEntry::AbortedConsumed),
             );
             return false;
         }
-        map.insert(
-            trace_id.to_string(),
-            (Instant::now(), HttpBoundaryTrace::InFlight),
-        );
+        map.insert(trace_id.to_string(), (Instant::now(), TraceEntry::InFlight));
         true
     }
 
     fn set_trace(&self, trace_id: &str, trace: HttpBoundaryTrace) {
         let mut map = self.traces.lock().unwrap();
         Self::prune_expired_terminal(&mut map);
-        map.insert(trace_id.to_string(), (Instant::now(), trace));
+        let entry = match trace {
+            HttpBoundaryTrace::InFlight => TraceEntry::InFlight,
+            HttpBoundaryTrace::AbortedBeforeSend => TraceEntry::AbortedConsumed,
+            other => TraceEntry::Terminal(other),
+        };
+        map.insert(trace_id.to_string(), (Instant::now(), entry));
     }
 
-    fn prune_expired_terminal(map: &mut HashMap<String, (Instant, HttpBoundaryTrace)>) {
+    fn prune_expired_terminal(map: &mut HashMap<String, (Instant, TraceEntry)>) {
         if map.len() <= 64 {
             return;
         }
         let now = Instant::now();
-        // NEVER evict active `InFlight` entries!
+        // NEVER evict active `InFlight` OR unconsumed `AbortedPendingWorker` entries!
         map.retain(|_, (ts, tr)| {
-            *tr == HttpBoundaryTrace::InFlight
+            matches!(tr, TraceEntry::InFlight | TraceEntry::AbortedPendingWorker)
                 || now.saturating_duration_since(*ts) < TERMINAL_TRACE_TTL
         });
     }
@@ -422,5 +450,44 @@ mod tests {
         assert!(client.begin_send_or_abort("tr_3"));
         client.set_trace("tr_3", HttpBoundaryTrace::Responded);
         assert_eq!(client.take_trace("tr_3"), Some(HttpBoundaryTrace::Responded));
+
+        // 1,024 queued cancellations aged past TERMINAL_TRACE_TTL MUST NEVER be evicted before
+        // `begin_send_or_abort` consumes them!
+        for i in 0..1024usize {
+            assert_eq!(client.abort_or_take_trace(&format!("aged_{i}")), None);
+        }
+        {
+            let mut map = client.traces.lock().unwrap();
+            let old = Instant::now() - Duration::from_secs(3600);
+            for (ts, _) in map.values_mut() {
+                *ts = old;
+            }
+            PetuniaHttpMcpClient::prune_expired_terminal(&mut map);
+            assert_eq!(
+                map.len(),
+                1024,
+                "AbortedPendingWorker tombstones MUST NEVER be evicted by TTL"
+            );
+        }
+        for i in 0..1024usize {
+            assert!(
+                !client.begin_send_or_abort(&format!("aged_{i}")),
+                "aged queued cancellation #{i} must STILL abort locally before wire"
+            );
+        }
+        // Once consumed by the worker, aged `AbortedConsumed` entries ARE pruned cleanly!
+        {
+            let mut map = client.traces.lock().unwrap();
+            let old = Instant::now() - Duration::from_secs(3600);
+            for (ts, _) in map.values_mut() {
+                *ts = old;
+            }
+            PetuniaHttpMcpClient::prune_expired_terminal(&mut map);
+            assert_eq!(
+                map.len(),
+                0,
+                "consumed AbortedConsumed tombstones must be reclaimed after TTL"
+            );
+        }
     }
 }

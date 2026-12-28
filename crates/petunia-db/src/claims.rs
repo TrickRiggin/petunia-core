@@ -609,13 +609,25 @@ impl PetuniaDb {
             // in-flight or reconciliation_required claims MUST stay held across midnight!
             let cur_reserved: i32 = grow.get("reserved_units");
             let cur_consumed: i32 = if new_day { 0 } else { grow.get("consumed_units") };
-            let limit: Option<i32> = grow
-                .get::<Option<i32>, _>("daily_limit_units")
-                .or(input.daily_limit_units);
+            // Configured `input.daily_limit_units` takes precedence over any older stored DB limit
+            // so lowering a pack's daily cap takes effect immediately on reload!
+            let db_limit: Option<i32> = grow.get::<Option<i32>, _>("daily_limit_units");
+            let limit: Option<i32> = input.daily_limit_units.or(db_limit);
 
             if let Some(cap) = limit
                 && cur_consumed + cur_reserved + units > cap
             {
+                if input.daily_limit_units.is_some() && db_limit != input.daily_limit_units {
+                    sqlx::query(
+                        "UPDATE credential_lane_guards
+                         SET daily_limit_units = $2, updated_at = clock_timestamp()
+                         WHERE guard_key = $1",
+                    )
+                    .bind(guard_key)
+                    .bind(input.daily_limit_units)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
                 return Ok(WriteClaimDecision::DailyCapExceeded {
                     guard_key: guard_key.to_string(),
@@ -630,7 +642,7 @@ impl PetuniaDb {
                      budget_day = CURRENT_DATE,
                      reserved_units = $2,
                      consumed_units = $3,
-                     daily_limit_units = COALESCE(daily_limit_units, $4),
+                     daily_limit_units = COALESCE($4, daily_limit_units),
                      updated_at = clock_timestamp()
                  WHERE guard_key = $1",
             )
@@ -1424,14 +1436,27 @@ impl PetuniaDb {
         Ok(tokens)
     }
 
-    /// Helper to sum subagent `ai_usage` tokens & cost under a parent run for shared budget enforcement.
+    /// Helper to sum subagent `ai_usage` tokens, priced USD cost, and count of completed/billed
+    /// calls lacking USD pricing (`cost_usd IS NULL`) under a parent run for fail-closed shared
+    /// budget enforcement.
     pub async fn subagent_usage_totals_for_parent(
         &self,
         parent_run_id: Uuid,
-    ) -> Result<(u64, rust_decimal::Decimal), DbError> {
+    ) -> Result<(u64, rust_decimal::Decimal, u64), DbError> {
         let row = sqlx::query(
             "SELECT COALESCE(SUM(COALESCE(total_tokens, 0)), 0)::BIGINT AS toks,
-                    COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost
+                    COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost,
+                    COUNT(*) FILTER (
+                        WHERE cost_usd IS NULL
+                          AND (
+                              status = 'completed'
+                              OR COALESCE(total_tokens, 0) > 0
+                              OR COALESCE(output_tokens, 0) > 0
+                              OR COALESCE(uncached_input_tokens, 0) > 0
+                              OR COALESCE(cache_read_tokens, 0) > 0
+                              OR COALESCE(cache_write_tokens, 0) > 0
+                          )
+                    )::BIGINT AS unpriced_calls
              FROM ai_usage
              WHERE parent_run_id = $1 AND call_kind = 'subagent'",
         )
@@ -1440,7 +1465,8 @@ impl PetuniaDb {
         .await?;
         let toks: i64 = row.get("toks");
         let cost: rust_decimal::Decimal = row.get("cost");
-        Ok((toks.max(0) as u64, cost))
+        let unpriced: i64 = row.get("unpriced_calls");
+        Ok((toks.max(0) as u64, cost, unpriced.max(0) as u64))
     }
 
     /// Reads an active private user skill or authority-gated company skill, honoring the

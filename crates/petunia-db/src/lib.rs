@@ -17,7 +17,7 @@ pub use usage::*;
 use petunia_types::DatabaseConfig;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Row, Transaction};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -50,6 +50,12 @@ pub enum DbError {
     InvalidData(String),
 }
 
+#[derive(Debug, Default)]
+struct LockedKeyRegistry {
+    by_tool: HashMap<String, Vec<String>>,
+    by_pack_prefix: HashMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PetuniaDb {
     pool: PgPool,
@@ -57,9 +63,9 @@ pub struct PetuniaDb {
     /// can never starve `renew_lease`.
     heartbeat_pool: PgPool,
     database_url: String,
-    /// Server-locked argument keys (always includes `"context_handle"` plus any pack-configured
-    /// keys) stripped before hashing `tool_calls.arguments_sha256` during cross-run orphan recovery.
-    locked_argument_keys: Arc<RwLock<HashSet<String>>>,
+    /// Scoped per-tool / per-pack server-locked argument keys so cross-run orphan recovery strips
+    /// ONLY the keys actually locked for that specific tool/pack (never a global cross-pack union).
+    locked_argument_keys: Arc<RwLock<LockedKeyRegistry>>,
 }
 
 impl PetuniaDb {
@@ -79,37 +85,66 @@ impl PetuniaDb {
             .connect(database_url)
             .await?;
 
-        let mut defaults = HashSet::new();
-        defaults.insert("context_handle".to_string());
-
         Ok(Self {
             pool,
             heartbeat_pool,
             database_url: database_url.to_string(),
-            locked_argument_keys: Arc::new(RwLock::new(defaults)),
+            locked_argument_keys: Arc::new(RwLock::new(LockedKeyRegistry::default())),
         })
     }
 
-    pub fn register_locked_argument_keys<I, S>(&self, keys: I)
+    /// Registers locked argument keys for a specific pack ID (`<pack_id>_*` external tool names).
+    pub fn register_pack_locked_argument_keys<I, S>(&self, pack_id: &str, keys: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if let Ok(mut set) = self.locked_argument_keys.write() {
-            for k in keys {
-                let s = k.into();
-                if !s.trim().is_empty() {
-                    set.insert(s);
-                }
-            }
+        let clean: Vec<String> = keys
+            .into_iter()
+            .map(Into::into)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if let Ok(mut reg) = self.locked_argument_keys.write() {
+            reg.by_pack_prefix.insert(pack_id.to_string(), clean);
         }
     }
 
-    pub fn locked_argument_keys(&self) -> Vec<String> {
-        self.locked_argument_keys
-            .read()
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_else(|_| vec!["context_handle".to_string()])
+    /// Registers locked argument keys for an exact external tool name (takes precedence over pack prefix).
+    pub fn register_tool_locked_argument_keys<I, S>(&self, external_tool_name: &str, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let clean: Vec<String> = keys
+            .into_iter()
+            .map(Into::into)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if let Ok(mut reg) = self.locked_argument_keys.write() {
+            reg.by_tool.insert(external_tool_name.to_string(), clean);
+        }
+    }
+
+    /// Returns the scoped locked argument keys for a specific external tool name.
+    /// Matches exact external name first, then longest matching `<pack_id>_` prefix; returns
+    /// empty for unknown/unregistered tools so one pack's keys NEVER strip another pack's arguments.
+    pub fn locked_argument_keys_for_tool(&self, external_tool_name: &str) -> Vec<String> {
+        let Ok(reg) = self.locked_argument_keys.read() else {
+            return Vec::new();
+        };
+        if let Some(exact) = reg.by_tool.get(external_tool_name) {
+            return exact.clone();
+        }
+        reg.by_pack_prefix
+            .iter()
+            .filter(|(pack_id, _)| {
+                external_tool_name
+                    .strip_prefix(pack_id.as_str())
+                    .is_some_and(|rest| rest.starts_with('_'))
+            })
+            .max_by_key(|(pack_id, _)| pack_id.len())
+            .map(|(_, keys)| keys.clone())
+            .unwrap_or_default()
     }
 
     pub fn pool(&self) -> &PgPool {

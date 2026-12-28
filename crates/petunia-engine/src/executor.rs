@@ -1807,7 +1807,7 @@ impl RunExecutor {
                     mcp_server: outcome.mcp_server,
                     canonical_tool_id: outcome.canonical_tool_id,
                     external_tool_name: name.clone(),
-                    arguments: sanitize_safe_output_with_secrets(&args, &secret_refs),
+                    arguments: sanitize_safe_output_with_secrets(&effective_args, &secret_refs),
                     arguments_sha256: args_sha,
                     effect_class: outcome.effect_class,
                     status: outcome.status,
@@ -2018,7 +2018,7 @@ impl RunExecutor {
                 .tool_guard_info(&name)
                 .await
                 .map(|g| g.locked_argument_keys)
-                .unwrap_or_else(|| self.db.locked_argument_keys());
+                .unwrap_or_else(|| self.db.locked_argument_keys_for_tool(&name));
             let effective_args =
                 petunia_types::strip_locked_arguments_from_value(&args, &locked_keys);
             let safe_out = json!({

@@ -351,7 +351,7 @@ impl PetuniaDb {
                                         orphan_turn,
                                         call_id
                                     );
-                                    let locked_keys = self.locked_argument_keys();
+                                    let locked_keys = self.locked_argument_keys_for_tool(&name);
                                     let effective_args =
                                         petunia_types::strip_locked_arguments_from_value(
                                             &arguments,
@@ -1760,13 +1760,25 @@ impl PetuniaDb {
             // Never erase unresolved in-flight/reconciliation reservations on daily rollover!
             let cur_reserved: i32 = grow.get("reserved_units");
             let cur_consumed: i32 = if new_day { 0 } else { grow.get("consumed_units") };
-            let limit: Option<i32> = grow
-                .get::<Option<i32>, _>("daily_limit_units")
-                .or(gp.daily_limit_units);
+            // Configured `gp.daily_limit_units` takes precedence over any older stored DB limit
+            // so lowering a pack's daily cap takes effect immediately on reload!
+            let db_limit: Option<i32> = grow.get::<Option<i32>, _>("daily_limit_units");
+            let limit: Option<i32> = gp.daily_limit_units.or(db_limit);
 
             if let Some(cap) = limit
                 && cur_consumed + cur_reserved + units > cap
             {
+                if gp.daily_limit_units.is_some() && db_limit != gp.daily_limit_units {
+                    sqlx::query(
+                        "UPDATE credential_lane_guards
+                         SET daily_limit_units = $2, updated_at = clock_timestamp()
+                         WHERE guard_key = $1",
+                    )
+                    .bind(guard_key)
+                    .bind(gp.daily_limit_units)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
                 return Ok((
                     FinalReplyReservation::DailyCapExceeded {
@@ -1785,7 +1797,7 @@ impl PetuniaDb {
                      budget_day = CURRENT_DATE,
                      reserved_units = $2,
                      consumed_units = $3,
-                     daily_limit_units = COALESCE(daily_limit_units, $4),
+                     daily_limit_units = COALESCE($4, daily_limit_units),
                      updated_at = clock_timestamp()
                  WHERE guard_key = $1",
             )
