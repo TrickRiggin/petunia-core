@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Thin native adapter for Anthropic Messages API (`POST /v1/messages`).
 /// Preserves strict `tools -> system -> messages` order, keeps cache breakpoints <= 4,
-/// and retains `message_start` 5m/1h cache-creation splits across `message_delta`.
+/// retains `message_start` 5m/1h cache-creation splits across `message_delta`, and
+/// requires an explicit `message_stop` with `stop_reason` in `{"end_turn", "tool_use"}`.
 pub struct AnthropicMessagesProvider {
     provider_id: String,
     base_url: String,
@@ -83,7 +84,9 @@ impl AnthropicMessagesProvider {
                         .blocks
                         .iter()
                         .filter_map(|blk| match blk {
-                            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+                            ContentBlock::Text { text, .. } => {
+                                Some(json!({"type": "text", "text": text}))
+                            }
                             _ => None,
                         })
                         .collect();
@@ -124,12 +127,15 @@ impl AnthropicMessagesProvider {
                         .iter()
                         .filter_map(|blk| match blk {
                             ContentBlock::OpaqueReasoning { raw, .. } => Some(raw.clone()),
-                            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+                            ContentBlock::Text { text, .. } => {
+                                Some(json!({"type": "text", "text": text}))
+                            }
                             ContentBlock::ToolCall {
                                 call_id,
                                 provider_call_id,
                                 name,
                                 arguments,
+                                ..
                             } => {
                                 let wire_id = provider_call_id.as_deref().unwrap_or(call_id);
                                 Some(json!({
@@ -151,22 +157,24 @@ impl AnthropicMessagesProvider {
             // Merge adjacent same-role messages (Anthropic requires alternating user/assistant).
             if let Some(prev) = messages_json.last_mut()
                 && prev.get("role").and_then(Value::as_str) == Some(role_str)
-                    && let Some(arr) = prev.get_mut("content").and_then(Value::as_array_mut) {
-                        arr.extend(blocks);
-                        continue;
-                    }
+                && let Some(arr) = prev.get_mut("content").and_then(Value::as_array_mut)
+            {
+                arr.extend(blocks);
+                continue;
+            }
             messages_json.push(json!({"role": role_str, "content": blocks}));
         }
 
         // Breakpoint #3 on trailing history block (total <= 3, safely below Anthropic's 4-marker limit).
         if let Some(last_msg) = messages_json.last_mut()
             && let Some(arr) = last_msg.get_mut("content").and_then(Value::as_array_mut)
-                && let Some(last_blk) = arr.last_mut() {
-                    let blk_type = last_blk.get("type").and_then(Value::as_str).unwrap_or("");
-                    if matches!(blk_type, "text" | "tool_result" | "tool_use") {
-                        last_blk["cache_control"] = json!({"type": "ephemeral"});
-                    }
-                }
+            && let Some(last_blk) = arr.last_mut()
+        {
+            let blk_type = last_blk.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(blk_type, "text" | "tool_result" | "tool_use") {
+                last_blk["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
 
         let mut body = json!({
             "model": req.model.model,
@@ -264,6 +272,7 @@ impl ModelProvider for AnthropicMessagesProvider {
             let mut start_usage: Option<Value> = None;
             let mut latest_usage: Option<NormalizedUsage> = None;
             let mut active_block: Option<ActiveBlock> = None;
+            let mut pending_stop_reason: Option<String> = None;
 
             loop {
                 let next_chunk = tokio::select! {
@@ -336,11 +345,15 @@ impl ModelProvider for AnthropicMessagesProvider {
                                     Some("text") => {
                                         active_block = Some(ActiveBlock::Text);
                                         if let Some(t) = cb.get("text").and_then(Value::as_str)
-                                            && !t.is_empty() {
-                                                let _ = tx
-                                                    .send(Ok(TurnEvent::TextDelta(t.to_string())))
-                                                    .await;
-                                            }
+                                            && !t.is_empty()
+                                        {
+                                            let _ = tx
+                                                .send(Ok(TurnEvent::TextDelta {
+                                                    text: t.to_string(),
+                                                    thought_signature: None,
+                                                }))
+                                                .await;
+                                        }
                                     }
                                     Some("tool_use") => {
                                         let raw_id = cb
@@ -392,7 +405,10 @@ impl ModelProvider for AnthropicMessagesProvider {
                                     Some("text_delta") => {
                                         if let Some(t) = delta.get("text").and_then(Value::as_str) {
                                             let _ = tx
-                                                .send(Ok(TurnEvent::TextDelta(t.to_string())))
+                                                .send(Ok(TurnEvent::TextDelta {
+                                                    text: t.to_string(),
+                                                    thought_signature: None,
+                                                }))
                                                 .await;
                                         }
                                     }
@@ -401,27 +417,27 @@ impl ModelProvider for AnthropicMessagesProvider {
                                             &mut active_block
                                             && let Some(p) =
                                                 delta.get("partial_json").and_then(Value::as_str)
-                                            {
-                                                json_buf.push_str(p);
-                                            }
+                                        {
+                                            json_buf.push_str(p);
+                                        }
                                     }
                                     Some("thinking_delta") => {
                                         if let Some(ActiveBlock::Thinking { thinking_buf, .. }) =
                                             &mut active_block
                                             && let Some(t) =
                                                 delta.get("thinking").and_then(Value::as_str)
-                                            {
-                                                thinking_buf.push_str(t);
-                                            }
+                                        {
+                                            thinking_buf.push_str(t);
+                                        }
                                     }
                                     Some("signature_delta") => {
                                         if let Some(ActiveBlock::Thinking { signature_buf, .. }) =
                                             &mut active_block
                                             && let Some(s) =
                                                 delta.get("signature").and_then(Value::as_str)
-                                            {
-                                                signature_buf.push_str(s);
-                                            }
+                                        {
+                                            signature_buf.push_str(s);
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -440,17 +456,21 @@ impl ModelProvider for AnthropicMessagesProvider {
                                         } else {
                                             &json_buf
                                         };
-                                        if let Ok(arguments) = serde_json::from_str::<Value>(payload)
-                                            && !raw_id.is_empty() && !name.is_empty() {
-                                                let _ = tx
-                                                    .send(Ok(TurnEvent::ToolCallComplete {
-                                                        call_id: normalize_tool_call_id(&raw_id),
-                                                        provider_call_id: Some(raw_id),
-                                                        name,
-                                                        arguments,
-                                                    }))
-                                                    .await;
-                                            }
+                                        if let Ok(arguments) =
+                                            serde_json::from_str::<Value>(payload)
+                                            && !raw_id.is_empty()
+                                            && !name.is_empty()
+                                        {
+                                            let _ = tx
+                                                .send(Ok(TurnEvent::ToolCallComplete {
+                                                    call_id: normalize_tool_call_id(&raw_id),
+                                                    provider_call_id: Some(raw_id),
+                                                    name,
+                                                    arguments,
+                                                    thought_signature: None,
+                                                }))
+                                                .await;
+                                        }
                                     }
                                     ActiveBlock::Thinking {
                                         thinking_buf,
@@ -492,13 +512,71 @@ impl ModelProvider for AnthropicMessagesProvider {
                                 latest_usage = Some(exact.clone());
                                 let _ = tx.send(Ok(TurnEvent::UsageSnapshot(exact))).await;
                             }
-                            let stop_reason = val
+                            if let Some(sr) = val
                                 .get("delta")
                                 .and_then(|d| d.get("stop_reason"))
                                 .and_then(Value::as_str)
-                                .map(ToString::to_string);
-                            if stop_reason.is_some() {
-                                let _ = tx.send(Ok(TurnEvent::Done { stop_reason })).await;
+                            {
+                                pending_stop_reason = Some(sr.to_string());
+                            }
+                        }
+                        "message_stop" => {
+                            match pending_stop_reason.as_deref() {
+                                Some("end_turn") | Some("tool_use") => {
+                                    let _ = tx
+                                        .send(Ok(TurnEvent::Done {
+                                            stop_reason: pending_stop_reason,
+                                        }))
+                                        .await;
+                                    return;
+                                }
+                                Some("refusal") => {
+                                    if let Some(ref mut u) = latest_usage
+                                        && u.usage_status == UsageStatus::Exact
+                                    {
+                                        u.usage_status = UsageStatus::Partial;
+                                    }
+                                    let _ = tx
+                                        .send(Err(ProviderError::Refusal {
+                                            reason: "anthropic stop_reason=refusal".to_string(),
+                                            provider_request_id,
+                                            partial_usage: latest_usage.map(Box::new),
+                                        }))
+                                        .await;
+                                    return;
+                                }
+                                Some(other) => {
+                                    if let Some(ref mut u) = latest_usage
+                                        && u.usage_status == UsageStatus::Exact
+                                    {
+                                        u.usage_status = UsageStatus::Partial;
+                                    }
+                                    let _ = tx
+                                        .send(Err(ProviderError::IncompleteResponse {
+                                            reason: format!("anthropic stop_reason={other}"),
+                                            provider_request_id,
+                                            partial_usage: latest_usage.map(Box::new),
+                                        }))
+                                        .await;
+                                    return;
+                                }
+                                None => {
+                                    if let Some(ref mut u) = latest_usage
+                                        && u.usage_status == UsageStatus::Exact
+                                    {
+                                        u.usage_status = UsageStatus::Partial;
+                                    }
+                                    let _ = tx
+                                        .send(Err(ProviderError::Stream {
+                                            message:
+                                                "anthropic message_stop received without stop_reason"
+                                                    .to_string(),
+                                            provider_request_id,
+                                            partial_usage: latest_usage.map(Box::new),
+                                        }))
+                                        .await;
+                                    return;
+                                }
                             }
                         }
                         "error" => {
@@ -523,6 +601,20 @@ impl ModelProvider for AnthropicMessagesProvider {
                     break;
                 }
             }
+
+            // Reaching loop exit means EOF arrived before any `message_stop` or `error` event.
+            if let Some(ref mut u) = latest_usage
+                && u.usage_status == UsageStatus::Exact
+            {
+                u.usage_status = UsageStatus::Partial;
+            }
+            let _ = tx
+                .send(Err(ProviderError::Stream {
+                    message: "unexpected EOF before Anthropic message_stop".to_string(),
+                    provider_request_id,
+                    partial_usage: latest_usage.map(Box::new),
+                }))
+                .await;
         });
 
         Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))

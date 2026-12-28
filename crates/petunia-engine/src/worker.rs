@@ -5,6 +5,7 @@ use crate::tools::ToolExecutor;
 use petunia_db::{DbDoorbell, DoorbellEvent, PetuniaDb, CHANNEL_RUNS, CHANNEL_SIGNALS};
 use petunia_providers::ProviderRegistry;
 use petunia_types::PetuniaConfig;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 /// Active worker pool backed by Postgres `FOR UPDATE SKIP LOCKED`, a dedicated `PgListener`
-/// doorbell, live in-flight cancellation routing, expired-lease reaping, and SIGTERM step drain.
+/// doorbell, authorized live in-flight cancellation routing + reconnect reconciliation,
+/// expired-lease reaping, and bounded SIGTERM step drain.
 pub struct WorkerPool {
     db: PetuniaDb,
     config: Arc<PetuniaConfig>,
@@ -45,7 +47,7 @@ impl WorkerPool {
     pub async fn run_until_shutdown(self, shutdown: CancellationToken) {
         let wakeup = Arc::new(Notify::new());
 
-        // 1. Dedicated non-pooled PgListener doorbell for runs + live cancel signals.
+        // 1. Dedicated non-pooled PgListener doorbell for runs + authorized live cancel signals.
         let doorbell_handle = {
             let db_url = self.db.database_url().to_string();
             let wakeup = wakeup.clone();
@@ -60,8 +62,10 @@ impl WorkerPool {
                     }
                     match DbDoorbell::connect(&db_url, &[CHANNEL_RUNS, CHANNEL_SIGNALS]).await {
                         Ok(mut bell) => {
-                            // Always trigger a rescan immediately after LISTEN (NOTIFY is hint only).
+                            // Always rescan queued runs AND active cancel signals after LISTEN!
                             wakeup.notify_waiters();
+                            reconcile_active_cancels(&db, &active_cancels).await;
+
                             loop {
                                 tokio::select! {
                                     _ = shutdown.cancelled() => return,
@@ -71,16 +75,18 @@ impl WorkerPool {
                                                 wakeup.notify_waiters();
                                             } else if channel == CHANNEL_SIGNALS
                                                 && let Ok(run_id) = Uuid::parse_str(payload.trim())
-                                                    && let Ok(true) = db.has_pending_cancel_signal(run_id).await {
-                                                        let guard = active_cancels.lock().await;
-                                                        if let Some(tok) = guard.get(&run_id) {
-                                                            tok.cancel();
-                                                        }
-                                                    }
+                                                && let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await
+                                            {
+                                                let guard = active_cancels.lock().await;
+                                                if let Some(tok) = guard.get(&run_id) {
+                                                    tok.cancel();
+                                                }
+                                            }
                                         }
                                         Ok(DoorbellEvent::ResyncRequired) => {
-                                            warn!("PgListener reconnected; triggering DB rescan");
+                                            warn!("PgListener reconnected; rescanning queued runs and active cancellations");
                                             wakeup.notify_waiters();
+                                            reconcile_active_cancels(&db, &active_cancels).await;
                                         }
                                         Err(e) => {
                                             warn!(error = %e, "PgListener error; reconnecting");
@@ -162,8 +168,14 @@ impl WorkerPool {
                                 guard.insert(run_id, cancel_tok.clone());
                             }
 
+                            // Reconcile once right after registration in case a cancel arrived
+                            // between claim and registration.
+                            if let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await {
+                                cancel_tok.cancel();
+                            }
+
                             let outcome = executor
-                                .execute_claimed_run(lease, cancel_tok, shutdown.clone())
+                                .execute_claimed_run(lease.clone(), cancel_tok, shutdown.clone())
                                 .await;
 
                             {
@@ -173,9 +185,17 @@ impl WorkerPool {
 
                             match outcome {
                                 Ok(o) => info!(%run_id, ?o, "run finished"),
-                                Err(e) => warn!(%run_id, error = %e, "run execution error"),
+                                Err(e) => {
+                                    warn!(%run_id, error = %e, "unrecoverable run error; transitioning run to failed");
+                                    let _ = db
+                                        .fail_run_fenced(
+                                            &lease,
+                                            lease.turn_count,
+                                            &json!({"code": "engine_error", "message": e.to_string()}),
+                                        )
+                                        .await;
+                                }
                             }
-                            // Immediately check for next queued run before sleeping.
                             continue;
                         }
                         Ok(None) => {
@@ -209,5 +229,25 @@ impl WorkerPool {
 
         doorbell_handle.abort();
         reaper_handle.abort();
+    }
+}
+
+/// Checks Postgres for authorized pending cancel signals across every locally running run.
+/// Called on initial `PgListener` connect and after every reconnect (`ResyncRequired`).
+async fn reconcile_active_cancels(
+    db: &PetuniaDb,
+    active_cancels: &Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+) {
+    let entries: Vec<(Uuid, CancellationToken)> = {
+        let guard = active_cancels.lock().await;
+        guard.iter().map(|(id, tok)| (*id, tok.clone())).collect()
+    };
+
+    for (run_id, tok) in entries {
+        if !tok.is_cancelled()
+            && let Ok(true) = db.has_authorized_pending_cancel_signal(run_id).await
+        {
+            tok.cancel();
+        }
     }
 }

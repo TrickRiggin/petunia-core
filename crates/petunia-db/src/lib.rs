@@ -14,7 +14,7 @@ pub use usage::*;
 
 use petunia_types::DatabaseConfig;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Row, Transaction};
 use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
@@ -28,8 +28,8 @@ pub enum DbError {
     Sqlx(#[from] sqlx::Error),
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
-    #[error("schema out of date: expected {expected} applied migrations, found {actual}")]
-    SchemaOutOfDate { expected: usize, actual: usize },
+    #[error("schema mismatch: {0}")]
+    SchemaOutOfDate(String),
     #[error("lease lost for run {run_id} (epoch {lease_epoch}, owner {lease_owner})")]
     LeaseLost {
         run_id: uuid::Uuid,
@@ -49,6 +49,9 @@ pub enum DbError {
 #[derive(Debug, Clone)]
 pub struct PetuniaDb {
     pool: PgPool,
+    /// Dedicated pool reserved exclusively for lease heartbeats so worker/API pool contention
+    /// can never starve `renew_lease`.
+    heartbeat_pool: PgPool,
     database_url: String,
 }
 
@@ -60,8 +63,18 @@ impl PetuniaDb {
             .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_seconds))
             .connect(database_url)
             .await?;
+
+        let hb_max = cfg.heartbeat_connections.max(1);
+        let heartbeat_pool = PgPoolOptions::new()
+            .max_connections(hb_max)
+            .min_connections(1)
+            .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_seconds.min(5)))
+            .connect(database_url)
+            .await?;
+
         Ok(Self {
             pool,
+            heartbeat_pool,
             database_url: database_url.to_string(),
         })
     }
@@ -70,8 +83,45 @@ impl PetuniaDb {
         &self.pool
     }
 
+    pub fn heartbeat_pool(&self) -> &PgPool {
+        &self.heartbeat_pool
+    }
+
     pub fn database_url(&self) -> &str {
         &self.database_url
+    }
+
+    /// Acquires a row-level `FOR NO KEY UPDATE` lock on the active, unexpired fenced `runs` row.
+    /// Must be called inside every fenced mutation transaction BEFORE checking signals or writing
+    /// dependent rows so concurrent lease reaping / reclaims cannot race under `READ COMMITTED`.
+    pub(crate) async fn lock_fenced_run(
+        tx: &mut Transaction<'_, Postgres>,
+        lease: &RunLease,
+    ) -> Result<(), DbError> {
+        let locked: Option<i32> = sqlx::query_scalar(
+            "SELECT 1
+             FROM runs
+             WHERE run_id = $1
+               AND lease_epoch = $2
+               AND lease_owner = $3
+               AND status = 'running'
+               AND lease_expires_at > now()
+             FOR NO KEY UPDATE",
+        )
+        .bind(lease.run_id)
+        .bind(lease.lease_epoch)
+        .bind(&lease.lease_owner)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        if locked.is_none() {
+            return Err(DbError::LeaseLost {
+                run_id: lease.run_id,
+                lease_epoch: lease.lease_epoch,
+                lease_owner: lease.lease_owner.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Runs migrations on a dedicated connection under a Postgres advisory lock.
@@ -97,9 +147,9 @@ impl PetuniaDb {
         Ok(())
     }
 
-    /// Read-only schema verification executed on `serve` boot.
+    /// Strict read-only schema verification executed on `serve` boot.
+    /// Rejects missing, extra, failed (`success = false`), or checksum-mismatched migrations.
     pub async fn verify_schema_current(&self) -> Result<(), DbError> {
-        let expected = MIGRATOR.migrations.len();
         let table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM information_schema.tables
@@ -110,20 +160,61 @@ impl PetuniaDb {
         .await?;
 
         if !table_exists {
-            return Err(DbError::SchemaOutOfDate {
-                expected,
-                actual: 0,
-            });
+            return Err(DbError::SchemaOutOfDate(
+                "table _sqlx_migrations does not exist; run `petunia-core migrate` first".into(),
+            ));
         }
 
-        let applied: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = true")
-                .fetch_one(&self.pool)
-                .await?;
-        let actual = applied as usize;
-        if actual < expected {
-            return Err(DbError::SchemaOutOfDate { expected, actual });
+        let applied_rows = sqlx::query(
+            "SELECT version, checksum, success
+             FROM _sqlx_migrations
+             ORDER BY version ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut expected: Vec<(i64, &[u8])> = MIGRATOR
+            .migrations
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .map(|m| (m.version, m.checksum.as_ref()))
+            .collect();
+        expected.sort_by_key(|(v, _)| *v);
+
+        let mut actual: Vec<(i64, Vec<u8>)> = Vec::with_capacity(applied_rows.len());
+        for row in applied_rows {
+            let version: i64 = row.get("version");
+            let checksum: Vec<u8> = row.get("checksum");
+            let success: bool = row.get("success");
+            if !success {
+                return Err(DbError::SchemaOutOfDate(format!(
+                    "dirty/failed migration version {version} present in _sqlx_migrations"
+                )));
+            }
+            actual.push((version, checksum));
         }
+
+        if actual.len() != expected.len() {
+            return Err(DbError::SchemaOutOfDate(format!(
+                "expected {} applied migrations, found {}",
+                expected.len(),
+                actual.len()
+            )));
+        }
+
+        for ((exp_v, exp_sum), (act_v, act_sum)) in expected.iter().zip(actual.iter()) {
+            if exp_v != act_v {
+                return Err(DbError::SchemaOutOfDate(format!(
+                    "migration version mismatch: expected {exp_v}, found {act_v}"
+                )));
+            }
+            if *exp_sum != act_sum.as_slice() {
+                return Err(DbError::SchemaOutOfDate(format!(
+                    "migration checksum mismatch for version {exp_v}"
+                )));
+            }
+        }
+
         Ok(())
     }
 }

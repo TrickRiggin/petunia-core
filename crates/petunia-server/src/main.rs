@@ -11,8 +11,9 @@ use petunia_types::{PetuniaConfig, ServerRole};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(name = "petunia-core", about = "Company-agnostic Rust AI agent harness")]
@@ -92,6 +93,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let db = PetuniaDb::connect(&database_url, &cfg.database).await?;
             db.verify_schema_current().await?;
 
+            // Validate required providers BEFORE binding/spawning worker loops.
+            let providers = if matches!(cfg.server.role, ServerRole::All | ServerRole::Worker) {
+                let reg = build_providers_from_env()?;
+                validate_configured_providers(&cfg, &reg)?;
+                Some(Arc::new(reg))
+            } else {
+                None
+            };
+
+            // Bind HTTP listener BEFORE spawning background tasks so bind errors fail fast.
+            let listener = if matches!(cfg.server.role, ServerRole::All | ServerRole::Api) {
+                let l = tokio::net::TcpListener::bind(&cfg.server.bind_addr).await?;
+                info!(bind = %cfg.server.bind_addr, "HTTP server bound");
+                Some(l)
+            } else {
+                None
+            };
+
             let shutdown = CancellationToken::new();
             let sig_tok = shutdown.clone();
             tokio::spawn(async move {
@@ -100,37 +119,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sig_tok.cancel();
             });
 
-            let mut tasks = Vec::new();
+            let mut tasks: JoinSet<Result<&'static str, String>> = JoinSet::new();
 
-            if matches!(cfg.server.role, ServerRole::All | ServerRole::Api) {
-                let bind = cfg.server.bind_addr.clone();
+            if let Some(listener) = listener {
                 let api_shutdown = shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     let app = Router::new()
                         .route("/health", get(|| async { Json(json!({"status": "ok"})) }));
-                    let listener = tokio::net::TcpListener::bind(&bind)
-                        .await
-                        .expect("failed to bind HTTP listener");
-                    info!(%bind, "HTTP server listening");
-                    let _ = axum::serve(listener, app)
+                    axum::serve(listener, app)
                         .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
-                        .await;
-                }));
+                        .await
+                        .map(|_| "api")
+                        .map_err(|e| format!("api server failed: {e}"))
+                });
             }
 
-            if matches!(cfg.server.role, ServerRole::All | ServerRole::Worker) {
-                let providers = Arc::new(build_providers_from_env()?);
+            if let Some(providers) = providers {
                 let tools = Arc::new(NoopToolExecutor);
                 let worker_prefix = format!("petunia-{}", uuid::Uuid::now_v7().simple());
                 let pool = WorkerPool::new(db, cfg.clone(), providers, tools, worker_prefix);
                 let worker_shutdown = shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     pool.run_until_shutdown(worker_shutdown).await;
-                }));
+                    Ok("worker")
+                });
             }
 
-            for t in tasks {
-                let _ = t.await;
+            let mut fatal_error: Option<String> = None;
+            while let Some(res) = tasks.join_next().await {
+                match res {
+                    Ok(Ok(name)) => {
+                        if !shutdown.is_cancelled() {
+                            error!(task = name, "supervised task exited unexpectedly; initiating shutdown");
+                            fatal_error = Some(format!("task `{name}` exited unexpectedly"));
+                            shutdown.cancel();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        error!(error = %err, "supervised task failed; initiating shutdown");
+                        fatal_error = Some(err);
+                        shutdown.cancel();
+                    }
+                    Err(join_err) => {
+                        error!(error = %join_err, "supervised task panicked; initiating shutdown");
+                        fatal_error = Some(format!("supervised task panicked: {join_err}"));
+                        shutdown.cancel();
+                    }
+                }
+            }
+
+            if let Some(err) = fatal_error {
+                return Err(err.into());
             }
             info!("petunia-core exited cleanly");
         }
@@ -139,37 +178,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn validate_configured_providers(
+    cfg: &PetuniaConfig,
+    reg: &ProviderRegistry,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (slot, spec) in [
+        ("roles.executive", &cfg.roles.executive),
+        ("roles.employee", &cfg.roles.employee),
+        ("auxiliary.compaction", &cfg.auxiliary.compaction),
+        ("auxiliary.review", &cfg.auxiliary.review),
+    ] {
+        reg.resolve(spec).map_err(|e| {
+            format!(
+                "missing provider credentials for `{slot}` ({}/{}) — set the corresponding API key env var: {e}",
+                spec.provider,
+                spec.api_protocol.as_str()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn build_providers_from_env() -> Result<ProviderRegistry, Box<dyn std::error::Error>> {
+    // Disable HTTP redirects on credentialed provider clients so custom API-key headers
+    // (`x-api-key`, `x-goog-api-key`, `Authorization`) can never leak across origins.
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut reg = ProviderRegistry::new();
 
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
-        && !key.trim().is_empty() {
-            reg.register(Arc::new(OpenAiResponsesProvider::openai(
-                client.clone(),
-                key,
-            )));
-        }
+        && !key.trim().is_empty()
+    {
+        reg.register(Arc::new(OpenAiResponsesProvider::openai(
+            client.clone(),
+            key,
+        )));
+    }
     if let Ok(key) = std::env::var("OPENROUTER_API_KEY")
-        && !key.trim().is_empty() {
-            reg.register(Arc::new(OpenAiResponsesProvider::openrouter(
-                client.clone(),
-                key,
-            )));
-        }
+        && !key.trim().is_empty()
+    {
+        reg.register(Arc::new(OpenAiResponsesProvider::openrouter(
+            client.clone(),
+            key,
+        )));
+    }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.trim().is_empty() {
-            reg.register(Arc::new(AnthropicMessagesProvider::new(
-                client.clone(),
-                key,
-            )));
-        }
+        && !key.trim().is_empty()
+    {
+        reg.register(Arc::new(AnthropicMessagesProvider::new(
+            client.clone(),
+            key,
+        )));
+    }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
-        && !key.trim().is_empty() {
-            reg.register(Arc::new(GoogleGeminiProvider::new(client, key)));
-        }
+        && !key.trim().is_empty()
+    {
+        reg.register(Arc::new(GoogleGeminiProvider::new(client, key)));
+    }
     Ok(reg)
 }
 

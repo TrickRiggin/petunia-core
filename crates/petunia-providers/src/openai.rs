@@ -89,7 +89,7 @@ impl OpenAiResponsesProvider {
                         .blocks
                         .iter()
                         .filter_map(|b| match b {
-                            ContentBlock::Text { text } => {
+                            ContentBlock::Text { text, .. } => {
                                 Some(json!({"type": "input_text", "text": text}))
                             }
                             _ => None,
@@ -104,9 +104,15 @@ impl OpenAiResponsesProvider {
                     for block in &msg.blocks {
                         match block {
                             ContentBlock::OpaqueReasoning { raw, .. } => {
+                                if !text_parts.is_empty() {
+                                    input.push(json!({
+                                        "role": "assistant",
+                                        "content": std::mem::take(&mut text_parts),
+                                    }));
+                                }
                                 input.push(raw.clone());
                             }
-                            ContentBlock::Text { text } => {
+                            ContentBlock::Text { text, .. } => {
                                 text_parts.push(json!({"type": "output_text", "text": text}));
                             }
                             ContentBlock::ToolCall {
@@ -114,6 +120,7 @@ impl OpenAiResponsesProvider {
                                 provider_call_id,
                                 name,
                                 arguments,
+                                ..
                             } => {
                                 if !text_parts.is_empty() {
                                     input.push(json!({
@@ -310,7 +317,9 @@ impl ModelProvider for OpenAiResponsesProvider {
                     match ev_type {
                         "response.created" => {
                             let resp_obj = val.get("response");
-                            if let Some(id) = resp_obj.and_then(|r| r.get("id")).and_then(Value::as_str) {
+                            if let Some(id) =
+                                resp_obj.and_then(|r| r.get("id")).and_then(Value::as_str)
+                            {
                                 provider_request_id = Some(id.to_string());
                             }
                             let served = resp_obj
@@ -326,7 +335,12 @@ impl ModelProvider for OpenAiResponsesProvider {
                         }
                         "response.output_text.delta" => {
                             if let Some(delta) = val.get("delta").and_then(Value::as_str) {
-                                let _ = tx.send(Ok(TurnEvent::TextDelta(delta.to_string()))).await;
+                                let _ = tx
+                                    .send(Ok(TurnEvent::TextDelta {
+                                        text: delta.to_string(),
+                                        thought_signature: None,
+                                    }))
+                                    .await;
                             }
                         }
                         "response.output_item.done" => {
@@ -355,20 +369,21 @@ impl ModelProvider for OpenAiResponsesProvider {
                                             .get("arguments")
                                             .and_then(Value::as_str)
                                             .unwrap_or("{}");
-                                        // Boundary 2: discard truncated/unparseable tool JSON rather than executing.
-                                        if let Ok(arguments) = serde_json::from_str::<Value>(args_raw)
-                                            && !name.is_empty() && !raw_call_id.is_empty() {
-                                                let _ = tx
-                                                    .send(Ok(TurnEvent::ToolCallComplete {
-                                                        call_id: normalize_tool_call_id(raw_call_id),
-                                                        provider_call_id: Some(
-                                                            raw_call_id.to_string(),
-                                                        ),
-                                                        name,
-                                                        arguments,
-                                                    }))
-                                                    .await;
-                                            }
+                                        if let Ok(arguments) =
+                                            serde_json::from_str::<Value>(args_raw)
+                                            && !name.is_empty()
+                                            && !raw_call_id.is_empty()
+                                        {
+                                            let _ = tx
+                                                .send(Ok(TurnEvent::ToolCallComplete {
+                                                    call_id: normalize_tool_call_id(raw_call_id),
+                                                    provider_call_id: Some(raw_call_id.to_string()),
+                                                    name,
+                                                    arguments,
+                                                    thought_signature: None,
+                                                }))
+                                                .await;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -391,30 +406,42 @@ impl ModelProvider for OpenAiResponsesProvider {
                                     }))
                                     .await;
                             }
+                            let resp_status = resp_obj
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or(if ev_type == "response.completed" {
+                                    "completed"
+                                } else if ev_type == "response.incomplete" {
+                                    "incomplete"
+                                } else {
+                                    "failed"
+                                });
+
                             if let Some(usage_val) = resp_obj.get("usage").filter(|u| !u.is_null())
                             {
-                                let cost = usage_val
-                                    .get("cost")
-                                    .and_then(|c| {
-                                        c.as_str()
-                                            .and_then(|s| Decimal::from_str(s).ok())
-                                            .or_else(|| {
-                                                c.as_f64()
-                                                    .and_then(|f| Decimal::from_str(&f.to_string()).ok())
-                                            })
-                                    });
-                                let u_status = if ev_type == "response.completed" {
+                                let cost = usage_val.get("cost").and_then(|c| {
+                                    c.as_str()
+                                        .and_then(|s| Decimal::from_str(s).ok())
+                                        .or_else(|| {
+                                            c.as_f64()
+                                                .and_then(|f| Decimal::from_str(&f.to_string()).ok())
+                                        })
+                                });
+                                let u_status = if ev_type == "response.completed"
+                                    && resp_status == "completed"
+                                {
                                     UsageStatus::Exact
                                 } else {
                                     UsageStatus::Partial
                                 };
-                                let normalized =
-                                    NormalizedUsage::from_openai_responses(usage_val, u_status, cost);
+                                let normalized = NormalizedUsage::from_openai_responses(
+                                    usage_val, u_status, cost,
+                                );
                                 latest_usage = Some(normalized.clone());
                                 let _ = tx.send(Ok(TurnEvent::UsageSnapshot(normalized))).await;
                             }
 
-                            if ev_type == "response.failed" {
+                            if ev_type == "response.failed" || resp_status == "failed" {
                                 let err_msg = resp_obj
                                     .get("error")
                                     .map(|e| e.to_string())
@@ -427,18 +454,40 @@ impl ModelProvider for OpenAiResponsesProvider {
                                     }))
                                     .await;
                                 return;
-                            } else {
+                            } else if ev_type == "response.incomplete" || resp_status != "completed"
+                            {
                                 let reason = resp_obj
-                                    .get("status")
+                                    .get("incomplete_details")
+                                    .and_then(|d| d.get("reason"))
                                     .and_then(Value::as_str)
-                                    .map(ToString::to_string);
-                                let _ = tx.send(Ok(TurnEvent::Done { stop_reason: reason })).await;
+                                    .unwrap_or(resp_status)
+                                    .to_string();
+                                let _ = tx
+                                    .send(Err(ProviderError::IncompleteResponse {
+                                        reason,
+                                        provider_request_id,
+                                        partial_usage: latest_usage.map(Box::new),
+                                    }))
+                                    .await;
+                                return;
+                            } else {
+                                let _ = tx
+                                    .send(Ok(TurnEvent::Done {
+                                        stop_reason: Some("completed".to_string()),
+                                    }))
+                                    .await;
+                                return;
                             }
                         }
                         "error" => {
                             let msg = val
                                 .get("message")
                                 .and_then(Value::as_str)
+                                .or_else(|| {
+                                    val.get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or("provider error event")
                                 .to_string();
                             let _ = tx
@@ -458,6 +507,20 @@ impl ModelProvider for OpenAiResponsesProvider {
                     break;
                 }
             }
+
+            // Reaching loop exit means EOF arrived before any terminal response event.
+            if let Some(ref mut u) = latest_usage
+                && u.usage_status == UsageStatus::Exact
+            {
+                u.usage_status = UsageStatus::Partial;
+            }
+            let _ = tx
+                .send(Err(ProviderError::Stream {
+                    message: "unexpected EOF before terminal OpenAI response event".to_string(),
+                    provider_request_id,
+                    partial_usage: latest_usage.map(Box::new),
+                }))
+                .await;
         });
 
         Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))

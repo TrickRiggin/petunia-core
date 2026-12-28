@@ -3,14 +3,32 @@
 use crate::models::{ActiveWindow, CompactionCheckpointRow, RunLease, TranscriptRow};
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    EffectClass, PinnedClaim, PinnedState, RunKind, TranscriptRole, UserScope,
+    EffectClass, PinnedClaim, PinnedState, RunKind, RunStatus, TranscriptRole, UserScope,
 };
 use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct ToolCallAuditRecord {
+    pub tool_call_id: String,
+    pub turn_index: i32,
+    pub mcp_server: Option<String>,
+    pub canonical_tool_id: String,
+    pub external_tool_name: String,
+    pub arguments: Value,
+    pub arguments_sha256: String,
+    pub effect_class: EffectClass,
+    pub status: String,
+    pub safe_output: Option<Value>,
+    pub safe_error: Option<Value>,
+    pub effect_claim_id: Option<String>,
+    pub duration_ms: Option<i32>,
+}
+
 impl PetuniaDb {
-    /// Appends a single immutable transcript row while verifying active lease ownership.
+    /// Appends a single immutable transcript row while holding a row-level `FOR NO KEY UPDATE`
+    /// lock on the active unexpired `runs` lease row.
     #[allow(clippy::too_many_arguments)]
     pub async fn append_transcript_fenced(
         &self,
@@ -23,24 +41,7 @@ impl PetuniaDb {
         token_estimate: Option<i32>,
     ) -> Result<i64, DbError> {
         let mut tx = self.pool.begin().await?;
-        let owns: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM runs
-                WHERE run_id = $1 AND lease_epoch = $2 AND lease_owner = $3 AND status = 'running'
-            )",
-        )
-        .bind(lease.run_id)
-        .bind(lease.lease_epoch)
-        .bind(&lease.lease_owner)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !owns {
-            return Err(DbError::LeaseLost {
-                run_id: lease.run_id,
-                lease_epoch: lease.lease_epoch,
-                lease_owner: lease.lease_owner.clone(),
-            });
-        }
+        Self::lock_fenced_run(&mut tx, lease).await?;
 
         let seq: i64 = sqlx::query_scalar(
             "INSERT INTO transcripts (
@@ -64,6 +65,115 @@ impl PetuniaDb {
         Ok(seq)
     }
 
+    /// Atomically commits all `tool_calls` audit records, the source-ordered `ToolResult`
+    /// transcript row, the durable `runs.turn_count` increment, and (when `park_status` is set)
+    /// the parked `waiting_confirmation` / `reconciliation_required` state on `runs` + `requests`
+    /// inside ONE fenced transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_tool_batch_fenced(
+        &self,
+        lease: &RunLease,
+        run_kind: RunKind,
+        turn_index: i32,
+        next_turn_count: i32,
+        audits: &[ToolCallAuditRecord],
+        result_blocks_json: &Value,
+        provider_metadata: Option<&Value>,
+        token_estimate: Option<i32>,
+        park_status: Option<RunStatus>,
+    ) -> Result<i64, DbError> {
+        if let Some(ps) = park_status
+            && !matches!(
+                ps,
+                RunStatus::WaitingConfirmation | RunStatus::ReconciliationRequired
+            )
+        {
+            return Err(DbError::InvalidData(format!("invalid park_status {ps:?}")));
+        }
+
+        let mut tx = self.pool.begin().await?;
+        Self::lock_fenced_run(&mut tx, lease).await?;
+
+        for rec in audits {
+            sqlx::query(
+                "INSERT INTO tool_calls (
+                    tool_call_id, run_id, turn_index, mcp_server, canonical_tool_id,
+                    external_tool_name, arguments, arguments_sha256, effect_class, status,
+                    safe_output, safe_error, effect_claim_id, duration_ms
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (tool_call_id) DO NOTHING",
+            )
+            .bind(&rec.tool_call_id)
+            .bind(lease.run_id)
+            .bind(rec.turn_index)
+            .bind(rec.mcp_server.as_deref())
+            .bind(&rec.canonical_tool_id)
+            .bind(&rec.external_tool_name)
+            .bind(&rec.arguments)
+            .bind(&rec.arguments_sha256)
+            .bind(rec.effect_class.as_str())
+            .bind(&rec.status)
+            .bind(rec.safe_output.as_ref())
+            .bind(rec.safe_error.as_ref())
+            .bind(rec.effect_claim_id.as_deref())
+            .bind(rec.duration_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO transcripts (
+                conversation_id, run_id, run_kind, turn_index, role,
+                content, provider_metadata, token_estimate
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING seq",
+        )
+        .bind(lease.conversation_id)
+        .bind(lease.run_id)
+        .bind(run_kind.as_str())
+        .bind(turn_index)
+        .bind(TranscriptRole::ToolResult.as_str())
+        .bind(result_blocks_json)
+        .bind(provider_metadata)
+        .bind(token_estimate)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if let Some(ps) = park_status {
+            sqlx::query(
+                "UPDATE runs
+                 SET status = $2,
+                     turn_count = $3,
+                     lease_owner = NULL,
+                     lease_expires_at = NULL,
+                     updated_at = now()
+                 WHERE run_id = $1",
+            )
+            .bind(lease.run_id)
+            .bind(ps.as_str())
+            .bind(next_turn_count)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE requests SET status = $2, updated_at = now() WHERE request_id = $1",
+            )
+            .bind(&lease.request_id)
+            .bind(ps.as_str())
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("UPDATE runs SET turn_count = $2, updated_at = now() WHERE run_id = $1")
+                .bind(lease.run_id)
+                .bind(next_turn_count)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(seq)
+    }
+
     /// Reconstructs the active primary-run prompt window using `compaction_checkpoints.first_kept_seq`.
     /// Strictly filters `run_kind = 'primary'` so child subagent rows never leak into parent context,
     /// and excludes `compaction_checkpoint` marker rows from the trailing sequence list.
@@ -72,7 +182,6 @@ impl PetuniaDb {
         scope: &UserScope,
         conversation_id: Uuid,
     ) -> Result<ActiveWindow, DbError> {
-        // Verify conversation ownership under UserScope.
         let owned: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM conversations WHERE conversation_id = $1 AND user_email = $2
@@ -171,7 +280,8 @@ impl PetuniaDb {
 
     /// Atomically appends a `compaction_checkpoint` transcript marker, inserts into
     /// `compaction_checkpoints` with explicit `covers_through_seq` & `first_kept_seq`,
-    /// and bumps `conversations.prompt_epoch`.
+    /// bumps `conversations.prompt_epoch`, and clears stale `frozen_*` columns so the
+    /// new epoch re-freezes cleanly on its first turn.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_compaction_checkpoint_fenced(
         &self,
@@ -192,28 +302,16 @@ impl PetuniaDb {
         }
 
         let mut tx = self.pool.begin().await?;
-        let owns: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM runs
-                WHERE run_id = $1 AND lease_epoch = $2 AND lease_owner = $3 AND status = 'running'
-            )",
-        )
-        .bind(lease.run_id)
-        .bind(lease.lease_epoch)
-        .bind(&lease.lease_owner)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !owns {
-            return Err(DbError::LeaseLost {
-                run_id: lease.run_id,
-                lease_epoch: lease.lease_epoch,
-                lease_owner: lease.lease_owner.clone(),
-            });
-        }
+        Self::lock_fenced_run(&mut tx, lease).await?;
 
         let new_epoch: i64 = sqlx::query_scalar(
             "UPDATE conversations
              SET prompt_epoch = prompt_epoch + 1,
+                 frozen_system_hash = NULL,
+                 frozen_request_shape = NULL,
+                 frozen_tool_contract_hash = NULL,
+                 frozen_memory_snapshot = NULL,
+                 frozen_skills_index = NULL,
                  last_prompt_tokens = NULL,
                  last_usage_epoch = NULL,
                  updated_at = now()
@@ -292,20 +390,32 @@ impl PetuniaDb {
         ))
     }
 
-    /// Deterministically extracts active claims, completed receipt IDs, and pending confirmations
-    /// directly from Postgres so compaction summaries can never lose operational receipts.
-    pub async fn extract_pinned_state(&self, run_id: Uuid) -> Result<PinnedState, DbError> {
+    /// Deterministically extracts active claims, completed receipt IDs, pending confirmations,
+    /// and staged artifact paths across the ENTIRE conversation (`conversation_id`), so later
+    /// runs never lose operational receipts from earlier runs during compaction.
+    pub async fn extract_pinned_state(
+        &self,
+        conversation_id: Uuid,
+        prior_staged_paths: &[String],
+    ) -> Result<PinnedState, DbError> {
         let claim_rows = sqlx::query(
-            "SELECT effect_claim_id, canonical_tool_id, status, external_receipt_id
-             FROM effect_claims
-             WHERE run_id = $1
-             ORDER BY created_at ASC",
+            "SELECT ec.effect_claim_id, ec.canonical_tool_id, ec.status, ec.external_receipt_id
+             FROM effect_claims ec
+             JOIN runs r ON r.run_id = ec.run_id
+             WHERE r.conversation_id = $1
+             ORDER BY ec.created_at ASC",
         )
-        .bind(run_id)
+        .bind(conversation_id)
         .fetch_all(&self.pool)
         .await?;
 
         let mut pinned = PinnedState::default();
+        for p in prior_staged_paths {
+            if !p.is_empty() && !pinned.staged_artifact_paths.contains(p) {
+                pinned.staged_artifact_paths.push(p.clone());
+            }
+        }
+
         for r in claim_rows {
             let status: String = r.get("status");
             let receipt: Option<String> = r.get("external_receipt_id");
@@ -317,10 +427,9 @@ impl PetuniaDb {
             };
             match status.as_str() {
                 "completed" => {
-                    if let Some(rid) = receipt {
-                        pinned.completed_receipt_ids.push(rid);
-                    } else {
-                        pinned.completed_receipt_ids.push(claim.effect_claim_id.clone());
+                    let id = receipt.unwrap_or_else(|| claim.effect_claim_id.clone());
+                    if !pinned.completed_receipt_ids.contains(&id) {
+                        pinned.completed_receipt_ids.push(id);
                     }
                 }
                 "pending_confirmation" => pinned.pending_confirmations.push(claim),
@@ -331,18 +440,32 @@ impl PetuniaDb {
             }
         }
 
-        // Also include completed read tool_call_ids for receipt citation continuity.
-        let read_receipts: Vec<String> = sqlx::query_scalar(
-            "SELECT tool_call_id FROM tool_calls
-             WHERE run_id = $1 AND status = 'succeeded'
-             ORDER BY created_at ASC",
+        // Include succeeded tool call receipts and any staged/offloaded artifact paths across the conversation.
+        let tool_rows = sqlx::query(
+            "SELECT tc.tool_call_id, tc.safe_output
+             FROM tool_calls tc
+             JOIN runs r ON r.run_id = tc.run_id
+             WHERE r.conversation_id = $1 AND tc.status = 'succeeded'
+             ORDER BY tc.created_at ASC",
         )
-        .bind(run_id)
+        .bind(conversation_id)
         .fetch_all(&self.pool)
         .await?;
-        for id in read_receipts {
+
+        for row in tool_rows {
+            let id: String = row.get("tool_call_id");
             if !pinned.completed_receipt_ids.contains(&id) {
                 pinned.completed_receipt_ids.push(id);
+            }
+            if let Some(out) = row.get::<Option<Value>, _>("safe_output") {
+                for key in ["offloaded_path", "artifact_path", "staged_path"] {
+                    if let Some(path) = out.get(key).and_then(Value::as_str)
+                        && !path.is_empty()
+                        && !pinned.staged_artifact_paths.contains(&path.to_string())
+                    {
+                        pinned.staged_artifact_paths.push(path.to_string());
+                    }
+                }
             }
         }
 
@@ -350,10 +473,10 @@ impl PetuniaDb {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn record_tool_call(
+    pub async fn record_tool_call_fenced(
         &self,
+        lease: &RunLease,
         tool_call_id: &str,
-        run_id: Uuid,
         turn_index: i32,
         mcp_server: Option<&str>,
         canonical_tool_id: &str,
@@ -367,6 +490,9 @@ impl PetuniaDb {
         effect_claim_id: Option<&str>,
         duration_ms: Option<i32>,
     ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_fenced_run(&mut tx, lease).await?;
+
         sqlx::query(
             "INSERT INTO tool_calls (
                 tool_call_id, run_id, turn_index, mcp_server, canonical_tool_id,
@@ -375,7 +501,7 @@ impl PetuniaDb {
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(tool_call_id)
-        .bind(run_id)
+        .bind(lease.run_id)
         .bind(turn_index)
         .bind(mcp_server)
         .bind(canonical_tool_id)
@@ -388,8 +514,10 @@ impl PetuniaDb {
         .bind(safe_error)
         .bind(effect_claim_id)
         .bind(duration_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        tx.commit().await?;
         Ok(())
     }
 }

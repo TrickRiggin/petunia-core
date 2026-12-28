@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::models::{ConversationRow, MemoryRow, SkillSummaryRow, UserRow};
+use crate::models::{ConversationRow, MemoryRow, RunLease, SkillSummaryRow, UserRow};
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
     normalize_email, sandbox_profile_for_email, Authority, UserScope, UserStatus,
@@ -80,6 +80,7 @@ impl PetuniaDb {
         authority: Authority,
     ) -> Result<(), DbError> {
         let email = normalize_email(email);
+        let mut tx = self.pool.begin().await?;
         let res = sqlx::query(
             "UPDATE users
              SET authority = $2, authority_rank = $3, updated_at = now()
@@ -88,11 +89,32 @@ impl PetuniaDb {
         .bind(&email)
         .bind(authority.as_str())
         .bind(authority.rank())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("user {email}")));
         }
+
+        // Invalidate frozen prefixes / skills snapshots on all of this user's conversations
+        // so demotions never retain higher-rank skills or request shapes.
+        sqlx::query(
+            "UPDATE conversations
+             SET prompt_epoch = prompt_epoch + 1,
+                 frozen_system_hash = NULL,
+                 frozen_request_shape = NULL,
+                 frozen_tool_contract_hash = NULL,
+                 frozen_memory_snapshot = NULL,
+                 frozen_skills_index = NULL,
+                 last_prompt_tokens = NULL,
+                 last_usage_epoch = NULL,
+                 updated_at = now()
+             WHERE user_email = $1",
+        )
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -146,8 +168,9 @@ impl PetuniaDb {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn freeze_conversation_prefix(
+    pub async fn freeze_conversation_prefix_fenced(
         &self,
+        lease: &RunLease,
         scope: &UserScope,
         conversation_id: Uuid,
         expected_epoch: i64,
@@ -157,6 +180,9 @@ impl PetuniaDb {
         memory_snapshot: &str,
         skills_index: &Value,
     ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_fenced_run(&mut tx, lease).await?;
+
         let res = sqlx::query(
             "UPDATE conversations
              SET frozen_system_hash = $3,
@@ -175,7 +201,7 @@ impl PetuniaDb {
         .bind(memory_snapshot)
         .bind(skills_index)
         .bind(expected_epoch)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         if res.rows_affected() == 0 {
@@ -183,14 +209,19 @@ impl PetuniaDb {
                 "conversation {conversation_id} epoch mismatch ({expected_epoch})"
             )));
         }
+        tx.commit().await?;
         Ok(())
     }
 
-    pub async fn bump_prompt_epoch(
+    pub async fn bump_prompt_epoch_fenced(
         &self,
+        lease: &RunLease,
         scope: &UserScope,
         conversation_id: Uuid,
     ) -> Result<i64, DbError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_fenced_run(&mut tx, lease).await?;
+
         let new_epoch: i64 = sqlx::query_scalar(
             "UPDATE conversations
              SET prompt_epoch = prompt_epoch + 1,
@@ -199,38 +230,48 @@ impl PetuniaDb {
                  frozen_tool_contract_hash = NULL,
                  frozen_memory_snapshot = NULL,
                  frozen_skills_index = NULL,
+                 last_prompt_tokens = NULL,
+                 last_usage_epoch = NULL,
                  updated_at = now()
              WHERE conversation_id = $1 AND user_email = $2
              RETURNING prompt_epoch",
         )
         .bind(conversation_id)
         .bind(scope.email())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+
+        tx.commit().await?;
         Ok(new_epoch)
     }
 
-    pub async fn update_conversation_usage(
+    pub async fn update_conversation_usage_fenced(
         &self,
+        lease: &RunLease,
         scope: &UserScope,
         conversation_id: Uuid,
         prompt_tokens: i64,
         prompt_epoch: i64,
     ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_fenced_run(&mut tx, lease).await?;
+
         sqlx::query(
             "UPDATE conversations
              SET last_prompt_tokens = $3,
                  last_usage_epoch = $4,
                  last_usage_at = now(),
                  updated_at = now()
-             WHERE conversation_id = $1 AND user_email = $2",
+             WHERE conversation_id = $1 AND user_email = $2 AND prompt_epoch = $4",
         )
         .bind(conversation_id)
         .bind(scope.email())
         .bind(prompt_tokens)
         .bind(prompt_epoch)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        tx.commit().await?;
         Ok(())
     }
 

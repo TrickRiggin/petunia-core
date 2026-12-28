@@ -53,6 +53,7 @@ CREATE TABLE requests (
     user_email TEXT NOT NULL REFERENCES users(email),
     authority_snapshot TEXT NOT NULL CHECK (authority_snapshot IN ('employee', 'executive', 'admin')),
     subject TEXT,
+    initial_user_message TEXT NOT NULL DEFAULT '',
     source_capture JSONB NOT NULL,
     source_capture_sha256 TEXT NOT NULL,
     ingested_untrusted_external BOOLEAN NOT NULL DEFAULT false,
@@ -94,6 +95,7 @@ CREATE TABLE runs (
     lease_expires_at TIMESTAMPTZ,
     turn_count INT NOT NULL DEFAULT 0,
     attempt_count INT NOT NULL DEFAULT 0,
+    initial_message_materialized BOOLEAN NOT NULL DEFAULT false,
     model_override TEXT,
     final_output TEXT,
     final_outcome JSONB,
@@ -218,6 +220,7 @@ CREATE TABLE effect_claims (
     canonical_tool_id TEXT NOT NULL,
     arguments_sha256 TEXT NOT NULL,
     ownership_mode TEXT NOT NULL CHECK (ownership_mode IN ('engine', 'broker_passthrough')),
+    is_final_reply BOOLEAN NOT NULL DEFAULT false,
     status TEXT NOT NULL CHECK (status IN (
         'pending_confirmation', 'claimed', 'dispatching',
         'retryable', 'reconciliation_required', 'completed', 'failed', 'not_executed'
@@ -256,7 +259,8 @@ CREATE TABLE effect_claim_attempts (
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     boundary_crossed_at TIMESTAMPTZ,
     completed_at TIMESTAMPTZ,
-    CONSTRAINT effect_claim_attempts_unique UNIQUE (effect_claim_id, attempt_no)
+    CONSTRAINT effect_claim_attempts_unique UNIQUE (effect_claim_id, attempt_no),
+    CONSTRAINT effect_claim_attempts_idempotency_matches CHECK (idempotency_key = effect_claim_id)
 );
 
 -- 10. Durable per-credential fragile-API lane guards
@@ -319,7 +323,8 @@ CREATE TABLE user_memory (
         to_tsvector('english', coalesce(subject_key, '') || ' ' || coalesce(content, ''))
     ) STORED,
     last_accessed_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT user_memory_external_never_active CHECK (trust <> 'external' OR status <> 'active')
 );
 CREATE INDEX idx_user_memory_user_status ON user_memory (user_email, status, created_at DESC);
 CREATE INDEX idx_user_memory_fts ON user_memory USING GIN (fts);
@@ -442,12 +447,14 @@ CREATE TABLE scheduled_job_runs (
 -- IMMUTABILITY, STATE-TRANSITION & DOORBELL NOTIFY TRIGGERS
 -- ============================================================================
 
--- Trigger 1: requests.source_capture immutability
+-- Trigger 1: requests.source_capture & initial_user_message immutability
 CREATE OR REPLACE FUNCTION fn_requests_source_capture_immutable() RETURNS TRIGGER AS $$
 BEGIN
     IF OLD.source_capture IS DISTINCT FROM NEW.source_capture
-       OR OLD.source_capture_sha256 IS DISTINCT FROM NEW.source_capture_sha256 THEN
-        RAISE EXCEPTION 'requests.source_capture and source_capture_sha256 are immutable';
+       OR OLD.source_capture_sha256 IS DISTINCT FROM NEW.source_capture_sha256
+       OR OLD.initial_user_message IS DISTINCT FROM NEW.initial_user_message
+       OR OLD.ingested_untrusted_external IS DISTINCT FROM NEW.ingested_untrusted_external THEN
+        RAISE EXCEPTION 'requests.source_capture, source_capture_sha256, and initial_user_message are immutable';
     END IF;
     RETURN NEW;
 END;
@@ -472,8 +479,10 @@ CREATE TRIGGER trg_tool_calls_append_only
 BEFORE UPDATE OR DELETE ON tool_calls
 FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
--- Trigger 4: effect_claims identity lock & terminal transition guard
+-- Trigger 4: effect_claims identity lock, terminal immutability & audited reconciliation guard
 CREATE OR REPLACE FUNCTION fn_effect_claims_guard() RETURNS TRIGGER AS $$
+DECLARE
+    res_action TEXT;
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'effect_claims rows cannot be deleted';
@@ -485,20 +494,44 @@ BEGIN
        OR OLD.effect_key IS DISTINCT FROM NEW.effect_key
        OR OLD.canonical_tool_id IS DISTINCT FROM NEW.canonical_tool_id
        OR OLD.arguments_sha256 IS DISTINCT FROM NEW.arguments_sha256
-       OR OLD.ownership_mode IS DISTINCT FROM NEW.ownership_mode THEN
+       OR OLD.ownership_mode IS DISTINCT FROM NEW.ownership_mode
+       OR OLD.is_final_reply IS DISTINCT FROM NEW.is_final_reply THEN
         RAISE EXCEPTION 'effect_claims identity columns are immutable';
     END IF;
 
-    IF OLD.status IN ('completed', 'not_executed') AND NEW.status IS DISTINCT FROM OLD.status THEN
-        RAISE EXCEPTION 'effect_claim % is terminal (%) and cannot transition to %',
-            OLD.effect_claim_id, OLD.status, NEW.status;
+    IF OLD.status IN ('completed', 'not_executed') THEN
+        IF NEW.status IS DISTINCT FROM OLD.status
+           OR NEW.external_receipt_id IS DISTINCT FROM OLD.external_receipt_id
+           OR NEW.provider_mutation_count IS DISTINCT FROM OLD.provider_mutation_count
+           OR NEW.outbound_message_count IS DISTINCT FROM OLD.outbound_message_count
+           OR NEW.safe_output IS DISTINCT FROM OLD.safe_output
+           OR NEW.safe_error IS DISTINCT FROM OLD.safe_error
+           OR NEW.confirmation_challenge IS DISTINCT FROM OLD.confirmation_challenge
+           OR NEW.resolution IS DISTINCT FROM OLD.resolution
+           OR NEW.reconciled_at IS DISTINCT FROM OLD.reconciled_at
+           OR NEW.completed_at IS DISTINCT FROM OLD.completed_at THEN
+            RAISE EXCEPTION 'effect_claim % is terminal (%) and immutable',
+                OLD.effect_claim_id, OLD.status;
+        END IF;
     END IF;
 
     IF OLD.status = 'reconciliation_required'
-       AND NEW.status IS DISTINCT FROM 'reconciliation_required'
-       AND NEW.resolution IS NULL THEN
-        RAISE EXCEPTION 'effect_claim % cannot leave reconciliation_required without explicit resolution',
-            OLD.effect_claim_id;
+       AND NEW.status IS DISTINCT FROM 'reconciliation_required' THEN
+        IF NEW.resolution IS NULL
+           OR jsonb_typeof(NEW.resolution) <> 'object'
+           OR COALESCE(BTRIM(NEW.resolution->>'operator'), '') = ''
+           OR NEW.reconciled_at IS NULL THEN
+            RAISE EXCEPTION 'effect_claim % cannot leave reconciliation_required without audited operator resolution and reconciled_at',
+                OLD.effect_claim_id;
+        END IF;
+        res_action := COALESCE(NEW.resolution->>'action', '');
+        IF NOT (
+            (res_action = 'confirm_completed' AND NEW.status = 'completed')
+            OR (res_action = 'confirm_not_executed' AND NEW.status = 'not_executed')
+        ) THEN
+            RAISE EXCEPTION 'effect_claim % invalid reconciliation action (%) for target status (%)',
+                OLD.effect_claim_id, res_action, NEW.status;
+        END IF;
     END IF;
 
     RETURN NEW;
@@ -509,15 +542,45 @@ CREATE TRIGGER trg_effect_claims_guard
 BEFORE UPDATE OR DELETE ON effect_claims
 FOR EACH ROW EXECUTE FUNCTION fn_effect_claims_guard();
 
--- Trigger 5: user_memory anti-poisoning / add-only guard
+-- Trigger 4b: effect_claim_attempts identity immutability & no-delete guard
+CREATE OR REPLACE FUNCTION fn_effect_claim_attempts_guard() RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'effect_claim_attempts rows cannot be deleted';
+    END IF;
+
+    IF OLD.attempt_id IS DISTINCT FROM NEW.attempt_id
+       OR OLD.effect_claim_id IS DISTINCT FROM NEW.effect_claim_id
+       OR OLD.attempt_no IS DISTINCT FROM NEW.attempt_no
+       OR OLD.worker_id IS DISTINCT FROM NEW.worker_id
+       OR OLD.lease_epoch IS DISTINCT FROM NEW.lease_epoch
+       OR OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
+        RAISE EXCEPTION 'effect_claim_attempts identity columns are immutable';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_effect_claim_attempts_guard
+BEFORE UPDATE OR DELETE ON effect_claim_attempts
+FOR EACH ROW EXECUTE FUNCTION fn_effect_claim_attempts_guard();
+
+-- Trigger 5: user_memory anti-poisoning / add-only provenance guard
 CREATE OR REPLACE FUNCTION fn_user_memory_trust_guard() RETURNS TRIGGER AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'user_memory rows cannot be deleted; supersede or archive instead';
     END IF;
 
-    IF OLD.content IS DISTINCT FROM NEW.content OR OLD.trust IS DISTINCT FROM NEW.trust THEN
-        RAISE EXCEPTION 'user_memory content and trust are immutable; insert a superseding row instead';
+    IF OLD.memory_id IS DISTINCT FROM NEW.memory_id
+       OR OLD.user_email IS DISTINCT FROM NEW.user_email
+       OR OLD.subject_key IS DISTINCT FROM NEW.subject_key
+       OR OLD.content IS DISTINCT FROM NEW.content
+       OR OLD.trust IS DISTINCT FROM NEW.trust
+       OR OLD.provenance IS DISTINCT FROM NEW.provenance
+       OR OLD.source_run_id IS DISTINCT FROM NEW.source_run_id THEN
+        RAISE EXCEPTION 'user_memory identity, content, trust, and provenance are immutable; insert a superseding row instead';
     END IF;
 
     RETURN NEW;

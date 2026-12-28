@@ -34,12 +34,16 @@ pub struct RecordUsageInput<'a> {
 #[derive(Debug, Clone)]
 pub struct UsageSummary {
     pub call_count: i64,
-    pub uncached_input_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub output_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub total_cost_usd: Decimal,
+    pub exact_call_count: i64,
+    pub partial_call_count: i64,
+    pub unavailable_call_count: i64,
+    pub uncached_input_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub total_cost_usd: Option<Decimal>,
+    pub cost_completeness: CostCompleteness,
 }
 
 impl PetuniaDb {
@@ -110,12 +114,17 @@ impl PetuniaDb {
         let row = sqlx::query(
             "SELECT
                 COUNT(*)::bigint AS call_count,
-                COALESCE(SUM(uncached_input_tokens), 0)::bigint AS uncached_input_tokens,
-                COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-                COALESCE(SUM(cache_write_tokens), 0)::bigint AS cache_write_tokens,
-                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-                COALESCE(SUM(reasoning_tokens), 0)::bigint AS reasoning_tokens,
-                COALESCE(SUM(cost_usd), 0) AS total_cost_usd
+                COUNT(*) FILTER (WHERE usage_status = 'exact')::bigint AS exact_call_count,
+                COUNT(*) FILTER (WHERE usage_status = 'partial')::bigint AS partial_call_count,
+                COUNT(*) FILTER (WHERE usage_status = 'unavailable')::bigint AS unavailable_call_count,
+                COUNT(*) FILTER (WHERE cost_completeness = 'exact')::bigint AS exact_cost_count,
+                COUNT(*) FILTER (WHERE cost_usd IS NOT NULL)::bigint AS priced_call_count,
+                SUM(uncached_input_tokens)::bigint AS uncached_input_tokens,
+                SUM(cache_read_tokens)::bigint AS cache_read_tokens,
+                SUM(cache_write_tokens)::bigint AS cache_write_tokens,
+                SUM(output_tokens)::bigint AS output_tokens,
+                SUM(reasoning_tokens)::bigint AS reasoning_tokens,
+                SUM(cost_usd) AS total_cost_usd
              FROM ai_usage
              WHERE run_id = $1 OR parent_run_id = $1",
         )
@@ -123,14 +132,29 @@ impl PetuniaDb {
         .fetch_one(&self.pool)
         .await?;
 
+        let call_count: i64 = row.get("call_count");
+        let exact_cost_count: i64 = row.get("exact_cost_count");
+        let priced_call_count: i64 = row.get("priced_call_count");
+        let cost_completeness = if call_count == 0 || priced_call_count == 0 {
+            CostCompleteness::Unavailable
+        } else if exact_cost_count == call_count {
+            CostCompleteness::Exact
+        } else {
+            CostCompleteness::LowerBound
+        };
+
         Ok(UsageSummary {
-            call_count: row.get("call_count"),
+            call_count,
+            exact_call_count: row.get("exact_call_count"),
+            partial_call_count: row.get("partial_call_count"),
+            unavailable_call_count: row.get("unavailable_call_count"),
             uncached_input_tokens: row.get("uncached_input_tokens"),
             cache_read_tokens: row.get("cache_read_tokens"),
             cache_write_tokens: row.get("cache_write_tokens"),
             output_tokens: row.get("output_tokens"),
             reasoning_tokens: row.get("reasoning_tokens"),
             total_cost_usd: row.get("total_cost_usd"),
+            cost_completeness,
         })
     }
 

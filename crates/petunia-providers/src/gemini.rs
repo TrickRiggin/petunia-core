@@ -14,6 +14,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Thin native adapter for Google Gemini `streamGenerateContent?alt=sse`.
+/// Preserves `thought: true` opaque parts and part-attached `thoughtSignature` metadata
+/// verbatim in exact part order on same-origin replay, merges adjacent same-role `contents`
+/// turns, and requires `finishReason == "STOP"` before completing a turn.
 pub struct GoogleGeminiProvider {
     provider_id: String,
     base_url: String,
@@ -57,7 +60,7 @@ impl GoogleGeminiProvider {
                         .blocks
                         .iter()
                         .filter_map(|b| match b {
-                            ContentBlock::Text { text } => Some(json!({"text": text})),
+                            ContentBlock::Text { text, .. } => Some(json!({"text": text})),
                             _ => None,
                         })
                         .collect();
@@ -69,13 +72,36 @@ impl GoogleGeminiProvider {
                         .iter()
                         .filter_map(|b| match b {
                             ContentBlock::OpaqueReasoning { raw, .. } => Some(raw.clone()),
-                            ContentBlock::Text { text } => Some(json!({"text": text})),
-                            ContentBlock::ToolCall { name, arguments, .. } => Some(json!({
-                                "functionCall": {
+                            ContentBlock::Text {
+                                text,
+                                thought_signature,
+                            } => {
+                                let mut part = json!({"text": text});
+                                if let Some(sig) = thought_signature {
+                                    part["thoughtSignature"] = Value::String(sig.clone());
+                                }
+                                Some(part)
+                            }
+                            ContentBlock::ToolCall {
+                                provider_call_id,
+                                name,
+                                arguments,
+                                thought_signature,
+                                ..
+                            } => {
+                                let mut fc = json!({
                                     "name": name,
                                     "args": canonicalize_json(arguments),
+                                });
+                                if let Some(pid) = provider_call_id {
+                                    fc["id"] = Value::String(pid.clone());
                                 }
-                            })),
+                                let mut part = json!({"functionCall": fc});
+                                if let Some(sig) = thought_signature {
+                                    part["thoughtSignature"] = Value::String(sig.clone());
+                                }
+                                Some(part)
+                            }
                             ContentBlock::ToolResult { .. } => None,
                         })
                         .collect();
@@ -87,18 +113,23 @@ impl GoogleGeminiProvider {
                         .iter()
                         .filter_map(|b| match b {
                             ContentBlock::ToolResult {
-                                tool_name, content, ..
+                                provider_call_id,
+                                tool_name,
+                                content,
+                                ..
                             } => {
                                 let resp_obj = match content {
                                     Value::Object(_) => content.clone(),
                                     other => json!({"result": other}),
                                 };
-                                Some(json!({
-                                    "functionResponse": {
-                                        "name": tool_name,
-                                        "response": resp_obj,
-                                    }
-                                }))
+                                let mut fr = json!({
+                                    "name": tool_name,
+                                    "response": resp_obj,
+                                });
+                                if let Some(pid) = provider_call_id {
+                                    fr["id"] = Value::String(pid.clone());
+                                }
+                                Some(json!({"functionResponse": fr}))
                             }
                             _ => None,
                         })
@@ -106,9 +137,18 @@ impl GoogleGeminiProvider {
                     ("user", p)
                 }
             };
-            if !parts.is_empty() {
-                contents.push(json!({"role": role, "parts": parts}));
+            if parts.is_empty() {
+                continue;
             }
+            // Merge adjacent same-role contents entries (Gemini expects alternating user/model).
+            if let Some(prev) = contents.last_mut()
+                && prev.get("role").and_then(Value::as_str) == Some(role)
+                && let Some(arr) = prev.get_mut("parts").and_then(Value::as_array_mut)
+            {
+                arr.extend(parts);
+                continue;
+            }
+            contents.push(json!({"role": role, "parts": parts}));
         }
 
         let mut body = json!({
@@ -199,7 +239,9 @@ impl ModelProvider for GoogleGeminiProvider {
 
         tokio::spawn(async move {
             let mut parser = SseParser::new();
+            let mut provider_request_id: Option<String> = None;
             let mut latest_usage: Option<NormalizedUsage> = None;
+            let mut latest_finish_reason: Option<String> = None;
             let mut call_seq: usize = 0;
 
             loop {
@@ -219,7 +261,7 @@ impl ModelProvider for GoogleGeminiProvider {
                         let _ = tx
                             .send(Err(ProviderError::Stream {
                                 message: e.to_string(),
-                                provider_request_id: None,
+                                provider_request_id,
                                 partial_usage: latest_usage.map(Box::new),
                             }))
                             .await;
@@ -233,94 +275,119 @@ impl ModelProvider for GoogleGeminiProvider {
                         continue;
                     };
 
+                    if let Some(err_obj) = val.get("error") {
+                        let _ = tx
+                            .send(Err(ProviderError::Stream {
+                                message: err_obj.to_string(),
+                                provider_request_id,
+                                partial_usage: latest_usage.map(Box::new),
+                            }))
+                            .await;
+                        return;
+                    }
+
+                    if let Some(id) = val.get("responseId").and_then(Value::as_str) {
+                        provider_request_id = Some(id.to_string());
+                    }
                     if let Some(served) = val.get("modelVersion").and_then(Value::as_str) {
-                        let req_id = val
-                            .get("responseId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
                         let _ = tx
                             .send(Ok(TurnEvent::Meta {
-                                provider_request_id: req_id,
+                                provider_request_id: provider_request_id.clone(),
                                 served_model: Some(served.to_string()),
                             }))
                             .await;
                     }
 
-                    let mut finish_reason: Option<String> = None;
                     if let Some(cands) = val.get("candidates").and_then(Value::as_array)
-                        && let Some(cand) = cands.first() {
-                            finish_reason = cand
-                                .get("finishReason")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string);
-                            if let Some(parts) = cand
-                                .get("content")
-                                .and_then(|c| c.get("parts"))
-                                .and_then(Value::as_array)
-                            {
-                                for part in parts {
-                                    // Preserve opaque Gemini thought parts / thoughtSignatures verbatim for same-origin replay.
-                                    if (part.get("thought").and_then(Value::as_bool) == Some(true)
-                                        || part.get("thoughtSignature").is_some())
-                                        && part.get("functionCall").is_none() {
-                                            let _ = tx
-                                                .send(Ok(TurnEvent::OpaqueReasoning {
-                                                    origin: origin.clone(),
-                                                    raw: part.clone(),
-                                                }))
-                                                .await;
-                                            continue;
-                                        }
+                        && let Some(cand) = cands.first()
+                    {
+                        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+                            latest_finish_reason = Some(fr.to_string());
+                        }
 
-                                    if let Some(text) = part.get("text").and_then(Value::as_str)
-                                        && !text.is_empty() {
-                                            let _ = tx
-                                                .send(Ok(TurnEvent::TextDelta(text.to_string())))
-                                                .await;
-                                        }
+                        if let Some(parts) = cand
+                            .get("content")
+                            .and_then(|c| c.get("parts"))
+                            .and_then(Value::as_array)
+                        {
+                            for part in parts {
+                                // 1. Pure thinking part (`thought: true`): store opaque verbatim.
+                                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                                    let _ = tx
+                                        .send(Ok(TurnEvent::OpaqueReasoning {
+                                            origin: origin.clone(),
+                                            raw: part.clone(),
+                                        }))
+                                        .await;
+                                    continue;
+                                }
 
-                                    if let Some(fc) = part.get("functionCall") {
-                                        if part.get("thoughtSignature").is_some() {
-                                            let _ = tx
-                                                .send(Ok(TurnEvent::OpaqueReasoning {
-                                                    origin: origin.clone(),
-                                                    raw: part.clone(),
-                                                }))
-                                                .await;
-                                        }
-                                        let name = fc
-                                            .get("name")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let args = fc
-                                            .get("args")
-                                            .cloned()
-                                            .unwrap_or_else(|| json!({}));
-                                        call_seq += 1;
-                                        let raw_id = fc
-                                            .get("id")
-                                            .and_then(Value::as_str)
-                                            .map(ToString::to_string)
-                                            .unwrap_or_else(|| format!("gemini_fc_{call_seq}"));
-                                        if !name.is_empty() {
-                                            let _ = tx
-                                                .send(Ok(TurnEvent::ToolCallComplete {
-                                                    call_id: normalize_tool_call_id(&raw_id),
-                                                    provider_call_id: Some(raw_id),
-                                                    name,
-                                                    arguments: args,
-                                                }))
-                                                .await;
-                                        }
+                                let thought_sig = part
+                                    .get("thoughtSignature")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string);
+
+                                // 2. Function call part: emit ONCE with attached thoughtSignature (never double-emit!).
+                                if let Some(fc) = part.get("functionCall") {
+                                    let name = fc
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let args =
+                                        fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                                    call_seq += 1;
+                                    let native_id = fc
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string);
+                                    let canonical_id = match &native_id {
+                                        Some(raw) => normalize_tool_call_id(raw),
+                                        None => format!("gemini_fc_{call_seq}"),
+                                    };
+                                    if !name.is_empty() {
+                                        let _ = tx
+                                            .send(Ok(TurnEvent::ToolCallComplete {
+                                                call_id: canonical_id,
+                                                provider_call_id: native_id,
+                                                name,
+                                                arguments: args,
+                                                thought_signature: thought_sig,
+                                            }))
+                                            .await;
                                     }
+                                    continue;
+                                }
+
+                                // 3. Visible text part (with optional attached thoughtSignature!).
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    if !text.is_empty() || thought_sig.is_some() {
+                                        let _ = tx
+                                            .send(Ok(TurnEvent::TextDelta {
+                                                text: text.to_string(),
+                                                thought_signature: thought_sig,
+                                            }))
+                                            .await;
+                                    }
+                                    continue;
+                                }
+
+                                // 4. Signature-only carrier part without text/functionCall.
+                                if thought_sig.is_some() {
+                                    let _ = tx
+                                        .send(Ok(TurnEvent::OpaqueReasoning {
+                                            origin: origin.clone(),
+                                            raw: part.clone(),
+                                        }))
+                                        .await;
                                 }
                             }
                         }
+                    }
 
                     // Gemini usageMetadata is cumulative on each chunk; replace rather than sum.
                     if let Some(meta) = val.get("usageMetadata") {
-                        let u_status = if finish_reason.is_some() {
+                        let u_status = if latest_finish_reason.as_deref() == Some("STOP") {
                             UsageStatus::Exact
                         } else {
                             UsageStatus::Partial
@@ -329,18 +396,63 @@ impl ModelProvider for GoogleGeminiProvider {
                         latest_usage = Some(u.clone());
                         let _ = tx.send(Ok(TurnEvent::UsageSnapshot(u))).await;
                     }
-
-                    if finish_reason.is_some() {
-                        let _ = tx
-                            .send(Ok(TurnEvent::Done {
-                                stop_reason: finish_reason,
-                            }))
-                            .await;
-                    }
                 }
 
                 if is_eof {
                     break;
+                }
+            }
+
+            // Evaluate terminal finishReason after all chunks and final usageMetadata arrived.
+            match latest_finish_reason.as_deref() {
+                Some("STOP") => {
+                    let _ = tx
+                        .send(Ok(TurnEvent::Done {
+                            stop_reason: Some("STOP".to_string()),
+                        }))
+                        .await;
+                }
+                Some("MAX_TOKENS") => {
+                    if let Some(ref mut u) = latest_usage
+                        && u.usage_status == UsageStatus::Exact
+                    {
+                        u.usage_status = UsageStatus::Partial;
+                    }
+                    let _ = tx
+                        .send(Err(ProviderError::IncompleteResponse {
+                            reason: "gemini finishReason=MAX_TOKENS".to_string(),
+                            provider_request_id,
+                            partial_usage: latest_usage.map(Box::new),
+                        }))
+                        .await;
+                }
+                Some(other) => {
+                    if let Some(ref mut u) = latest_usage
+                        && u.usage_status == UsageStatus::Exact
+                    {
+                        u.usage_status = UsageStatus::Partial;
+                    }
+                    let _ = tx
+                        .send(Err(ProviderError::Refusal {
+                            reason: format!("gemini finishReason={other}"),
+                            provider_request_id,
+                            partial_usage: latest_usage.map(Box::new),
+                        }))
+                        .await;
+                }
+                None => {
+                    if let Some(ref mut u) = latest_usage
+                        && u.usage_status == UsageStatus::Exact
+                    {
+                        u.usage_status = UsageStatus::Partial;
+                    }
+                    let _ = tx
+                        .send(Err(ProviderError::Stream {
+                            message: "unexpected EOF before Gemini finishReason".to_string(),
+                            provider_request_id,
+                            partial_usage: latest_usage.map(Box::new),
+                        }))
+                        .await;
                 }
             }
         });

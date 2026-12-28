@@ -20,6 +20,7 @@ use petunia_types::{
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -40,12 +41,88 @@ pub enum ProviderError {
         provider_request_id: Option<String>,
         partial_usage: Option<Box<NormalizedUsage>>,
     },
+    #[error("provider returned incomplete response: {reason}")]
+    IncompleteResponse {
+        reason: String,
+        provider_request_id: Option<String>,
+        partial_usage: Option<Box<NormalizedUsage>>,
+    },
+    #[error("provider refused response: {reason}")]
+    Refusal {
+        reason: String,
+        provider_request_id: Option<String>,
+        partial_usage: Option<Box<NormalizedUsage>>,
+    },
+    #[error("provider stream timed out after {idle_seconds}s")]
+    StreamTimeout {
+        idle_seconds: u64,
+        provider_request_id: Option<String>,
+        partial_usage: Option<Box<NormalizedUsage>>,
+    },
     #[error("cannot switch provider/model while a tool call batch is still open")]
     OpenToolBatchSwitchForbidden,
     #[error("provider not registered: {0}")]
     UnknownProvider(String),
     #[error("invalid response payload: {0}")]
     InvalidPayload(String),
+}
+
+impl ProviderError {
+    pub fn provider_request_id(&self) -> Option<&str> {
+        match self {
+            Self::ApiStatus {
+                provider_request_id,
+                ..
+            }
+            | Self::Stream {
+                provider_request_id,
+                ..
+            }
+            | Self::IncompleteResponse {
+                provider_request_id,
+                ..
+            }
+            | Self::Refusal {
+                provider_request_id,
+                ..
+            }
+            | Self::StreamTimeout {
+                provider_request_id,
+                ..
+            } => provider_request_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn partial_usage(&self) -> Option<&NormalizedUsage> {
+        match self {
+            Self::ApiStatus { partial_usage, .. }
+            | Self::Stream { partial_usage, .. }
+            | Self::IncompleteResponse { partial_usage, .. }
+            | Self::Refusal { partial_usage, .. }
+            | Self::StreamTimeout { partial_usage, .. } => partial_usage.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Detects context-window overflow across both pre-stream HTTP errors and in-stream SSE errors.
+    pub fn is_context_overflow(&self) -> bool {
+        let text = match self {
+            Self::ApiStatus { body, .. } => body.as_str(),
+            Self::Stream { message, .. } => message.as_str(),
+            _ => return false,
+        };
+        let lower = text.to_ascii_lowercase();
+        lower.contains("context_length")
+            || lower.contains("maximum context")
+            || lower.contains("prompt is too long")
+            || lower.contains("exceeds the maximum number of tokens")
+            || lower.contains("too many tokens")
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::StreamTimeout { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,12 +145,16 @@ pub enum TurnEvent {
         provider_request_id: Option<String>,
         served_model: Option<String>,
     },
-    TextDelta(String),
+    TextDelta {
+        text: String,
+        thought_signature: Option<String>,
+    },
     ToolCallComplete {
         call_id: String,
         provider_call_id: Option<String>,
         name: String,
         arguments: serde_json::Value,
+        thought_signature: Option<String>,
     },
     OpaqueReasoning {
         origin: ModelOrigin,
@@ -86,8 +167,7 @@ pub enum TurnEvent {
     Cancelled,
 }
 
-pub type TurnEventStream =
-    Pin<Box<dyn Stream<Item = Result<TurnEvent, ProviderError>> + Send>>;
+pub type TurnEventStream = Pin<Box<dyn Stream<Item = Result<TurnEvent, ProviderError>> + Send>>;
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
@@ -100,8 +180,8 @@ pub trait ModelProvider: Send + Sync {
     ) -> Result<TurnEventStream, ProviderError>;
 }
 
-/// Collected terminal outcome of one streamed LLM turn (success, error, or cancellation).
-#[derive(Debug, Clone)]
+/// Collected terminal outcome of one streamed LLM turn (success, error, timeout, or cancellation).
+#[derive(Debug)]
 pub struct CollectedTurn {
     pub provider_request_id: Option<String>,
     pub served_model: String,
@@ -110,14 +190,35 @@ pub struct CollectedTurn {
     pub usage: NormalizedUsage,
     pub stop_reason: Option<String>,
     pub cancelled: bool,
-    pub error: Option<String>,
+    pub timed_out: bool,
+    pub error: Option<ProviderError>,
 }
 
-/// Consumes a `TurnEventStream` cleanly, capturing partial usage and complete blocks
-/// even if cancelled or errored mid-stream.
+/// Consumes a `TurnEventStream` with default 120s per-chunk idle timeout.
 pub async fn collect_turn_stream(
+    stream: TurnEventStream,
+    requested_model: &str,
+    on_delta: impl FnMut(&str),
+) -> CollectedTurn {
+    collect_turn_stream_bounded(
+        stream,
+        requested_model,
+        Duration::from_secs(120),
+        None,
+        CancellationToken::new(),
+        on_delta,
+    )
+    .await
+}
+
+/// Consumes a `TurnEventStream` with strict terminal-event enforcement, exact part ordering,
+/// per-chunk SSE idle timeout, overall deadline, and external abort token.
+pub async fn collect_turn_stream_bounded(
     mut stream: TurnEventStream,
     requested_model: &str,
+    idle_timeout: Duration,
+    deadline: Option<Instant>,
+    abort: CancellationToken,
     mut on_delta: impl FnMut(&str),
 ) -> CollectedTurn {
     use futures::StreamExt;
@@ -125,13 +226,67 @@ pub async fn collect_turn_stream(
     let mut provider_request_id = None;
     let mut served_model = requested_model.to_string();
     let mut text = String::new();
-    let mut non_text_blocks: Vec<ContentBlock> = Vec::new();
+    let mut blocks: Vec<ContentBlock> = Vec::new();
     let mut latest_usage = NormalizedUsage::unavailable();
     let mut stop_reason = None;
+    let mut saw_done = false;
     let mut cancelled = false;
-    let mut error = None;
+    let mut timed_out = false;
+    let mut error: Option<ProviderError> = None;
 
-    while let Some(item) = stream.next().await {
+    loop {
+        let step_budget = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    timed_out = true;
+                    if latest_usage.usage_status == UsageStatus::Exact {
+                        latest_usage.usage_status = UsageStatus::Partial;
+                    }
+                    error = Some(ProviderError::StreamTimeout {
+                        idle_seconds: 0,
+                        provider_request_id: provider_request_id.clone(),
+                        partial_usage: Some(Box::new(latest_usage.clone())),
+                    });
+                    break;
+                }
+                idle_timeout.min(dl.saturating_duration_since(now))
+            }
+            None => idle_timeout,
+        };
+
+        let next_item = tokio::select! {
+            biased;
+            _ = abort.cancelled() => {
+                cancelled = true;
+                if latest_usage.usage_status == UsageStatus::Exact {
+                    latest_usage.usage_status = UsageStatus::Partial;
+                }
+                break;
+            }
+            res = tokio::time::timeout(step_budget, stream.next()) => {
+                match res {
+                    Ok(item) => item,
+                    Err(_) => {
+                        timed_out = true;
+                        if latest_usage.usage_status == UsageStatus::Exact {
+                            latest_usage.usage_status = UsageStatus::Partial;
+                        }
+                        error = Some(ProviderError::StreamTimeout {
+                            idle_seconds: step_budget.as_secs().max(1),
+                            provider_request_id: provider_request_id.clone(),
+                            partial_usage: Some(Box::new(latest_usage.clone())),
+                        });
+                        break;
+                    }
+                }
+            }
+        };
+
+        let Some(item) = next_item else {
+            break;
+        };
+
         match item {
             Ok(TurnEvent::Meta {
                 provider_request_id: req_id,
@@ -141,35 +296,64 @@ pub async fn collect_turn_stream(
                     provider_request_id = req_id;
                 }
                 if let Some(m) = sm
-                    && !m.is_empty() {
-                        served_model = m;
-                    }
+                    && !m.is_empty()
+                {
+                    served_model = m;
+                }
             }
-            Ok(TurnEvent::TextDelta(d)) => {
-                on_delta(&d);
-                text.push_str(&d);
+            Ok(TurnEvent::TextDelta {
+                text: delta,
+                thought_signature,
+            }) => {
+                if !delta.is_empty() {
+                    on_delta(&delta);
+                    text.push_str(&delta);
+                }
+                // Preserve exact part order and bind thought_signature to its text block.
+                match blocks.last_mut() {
+                    Some(ContentBlock::Text {
+                        text: existing,
+                        thought_signature: existing_sig,
+                    }) if existing_sig.is_none() => {
+                        existing.push_str(&delta);
+                        if thought_signature.is_some() {
+                            *existing_sig = thought_signature;
+                        }
+                    }
+                    _ => {
+                        if !delta.is_empty() || thought_signature.is_some() {
+                            blocks.push(ContentBlock::Text {
+                                text: delta,
+                                thought_signature,
+                            });
+                        }
+                    }
+                }
             }
             Ok(TurnEvent::ToolCallComplete {
                 call_id,
                 provider_call_id,
                 name,
                 arguments,
+                thought_signature,
             }) => {
-                non_text_blocks.push(ContentBlock::ToolCall {
+                blocks.push(ContentBlock::ToolCall {
                     call_id,
                     provider_call_id,
                     name,
                     arguments,
+                    thought_signature,
                 });
             }
             Ok(TurnEvent::OpaqueReasoning { origin, raw }) => {
-                non_text_blocks.push(ContentBlock::OpaqueReasoning { origin, raw });
+                blocks.push(ContentBlock::OpaqueReasoning { origin, raw });
             }
             Ok(TurnEvent::UsageSnapshot(u)) => {
                 latest_usage = u;
             }
             Ok(TurnEvent::Done { stop_reason: sr }) => {
                 stop_reason = sr;
+                saw_done = true;
             }
             Ok(TurnEvent::Cancelled) => {
                 cancelled = true;
@@ -179,49 +363,35 @@ pub async fn collect_turn_stream(
                 break;
             }
             Err(e) => {
-                match &e {
-                    ProviderError::ApiStatus {
-                        provider_request_id: rid,
-                        partial_usage,
-                        ..
-                    }
-                    | ProviderError::Stream {
-                        provider_request_id: rid,
-                        partial_usage,
-                        ..
-                    } => {
-                        if rid.is_some() {
-                            provider_request_id = rid.clone();
-                        }
-                        if let Some(u) = partial_usage {
-                            latest_usage = (**u).clone();
-                        }
-                    }
-                    _ => {}
+                if let Some(rid) = e.provider_request_id() {
+                    provider_request_id = Some(rid.to_string());
+                }
+                if let Some(u) = e.partial_usage() {
+                    latest_usage = u.clone();
                 }
                 if latest_usage.usage_status == UsageStatus::Exact {
                     latest_usage.usage_status = UsageStatus::Partial;
                 }
-                error = Some(e.to_string());
+                if e.is_timeout() {
+                    timed_out = true;
+                }
+                error = Some(e);
                 break;
             }
         }
     }
 
-    let mut blocks = Vec::new();
-    // Preserve reasoning items first (OpenAI/Anthropic require reasoning before text/tool_calls).
-    for b in &non_text_blocks {
-        if matches!(b, ContentBlock::OpaqueReasoning { .. }) {
-            blocks.push(b.clone());
+    // Strict fail-closed terminal verification: clean EOF without an explicit Done event
+    // is NEVER treated as a completed turn and must NEVER dispatch tool calls.
+    if !cancelled && error.is_none() && !saw_done {
+        if latest_usage.usage_status == UsageStatus::Exact {
+            latest_usage.usage_status = UsageStatus::Partial;
         }
-    }
-    if !text.is_empty() {
-        blocks.push(ContentBlock::Text { text: text.clone() });
-    }
-    for b in non_text_blocks {
-        if !matches!(b, ContentBlock::OpaqueReasoning { .. }) {
-            blocks.push(b);
-        }
+        error = Some(ProviderError::Stream {
+            message: "stream ended without explicit terminal Done event".to_string(),
+            provider_request_id: provider_request_id.clone(),
+            partial_usage: Some(Box::new(latest_usage.clone())),
+        });
     }
 
     CollectedTurn {
@@ -232,6 +402,7 @@ pub async fn collect_turn_stream(
         usage: latest_usage,
         stop_reason,
         cancelled,
+        timed_out,
         error,
     }
 }

@@ -124,12 +124,27 @@ impl PricingTable {
             }
         } else if let Some(cw) = usage.cache_write_tokens {
             if cw > 0 {
-                if let Some(r) = p
-                    .cache_write_default_per_million
-                    .or(p.cache_write_30m_per_million)
-                    .or(p.cache_write_5m_per_million)
-                {
-                    total += rate(cw, r);
+                let ttl_rates: Vec<Decimal> = [
+                    p.cache_write_5m_per_million,
+                    p.cache_write_1h_per_million,
+                    p.cache_write_30m_per_million,
+                    p.cache_write_12h_per_million,
+                    p.cache_write_default_per_million,
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+
+                if let Some(min_rate) = ttl_rates.iter().copied().min() {
+                    let all_equal = ttl_rates.iter().all(|r| *r == min_rate);
+                    if all_equal {
+                        total += rate(cw, min_rate);
+                    } else {
+                        // Multiple TTL tiers exist and no split was returned: use minimum rate
+                        // and explicitly mark completeness as LowerBound (never falsely Exact).
+                        total += rate(cw, min_rate);
+                        exact = false;
+                    }
                 } else {
                     exact = false;
                 }

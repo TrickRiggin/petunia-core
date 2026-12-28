@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use async_trait::async_trait;
-use petunia_types::{sha256_hex, Authority, EffectClass, ToolDefinition};
+use petunia_types::{sanitize_safe_output, sha256_hex, Authority, EffectClass, ToolDefinition};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -37,7 +37,7 @@ pub struct ToolCallOutcome {
     pub safe_error: Option<Value>,
     pub effect_claim_id: Option<String>,
     pub duration_ms: i32,
-    /// Set true if this call parked the run (e.g. `waiting_confirmation` or `reconciliation_required`).
+    /// Set if this call must park the run (`waiting_confirmation` or `reconciliation_required`).
     pub park_run_status: Option<petunia_types::RunStatus>,
 }
 
@@ -56,6 +56,18 @@ pub trait ToolExecutor: Send + Sync {
         call: &ToolCallRequest,
         cancel: CancellationToken,
     ) -> ToolCallOutcome;
+
+    /// Optional artifact sink for offloading oversized tool output before replacing it with a
+    /// retrievable stub (wired to sandbox workspace `/outputs/` in Phase 2).
+    async fn offload_large_output(
+        &self,
+        _ctx: &ToolExecutionContext,
+        _tool_call_id: &str,
+        _bytes: &[u8],
+        _sha256: &str,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Empty no-op executor useful for text-only conversations and Phase 1 tests.
@@ -93,10 +105,46 @@ impl ToolExecutor for NoopToolExecutor {
     }
 }
 
-/// Enforces `max_tool_result_bytes` (`SPEC.md` §6.1):
-/// - Small outputs and errors are kept verbatim (errors are capped only at an extreme safety ceiling).
-/// - Oversized outputs become a deterministic immutable stub carrying SHA-256, byte count,
-///   optional offloaded path, and bounded head + tail previews.
+/// Projects tool output safely (`SPEC.md` §6.1 & §10):
+/// 1. Redacts credentials, bearer tokens, private keys, and context handles first.
+/// 2. Preserves error diagnostics verbatim (avoiding silent loss of stack traces/API errors).
+/// 3. For oversized non-error outputs, persists via `offload_large_output` when available and
+///    emits a deterministic hash-addressed stub with head + tail previews.
+pub async fn project_and_cap_tool_output(
+    executor: &dyn ToolExecutor,
+    ctx: &ToolExecutionContext,
+    tool_call_id: &str,
+    output: &Value,
+    is_error: bool,
+    max_bytes: usize,
+) -> Value {
+    let sanitized = sanitize_safe_output(output);
+    let serialized = match &sanitized {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let byte_len = serialized.len();
+
+    // Preserve error diagnostics verbatim unless truly massive (> 4x cap and > 128 KiB).
+    let effective_limit = if is_error {
+        max_bytes.saturating_mul(4).max(131_072)
+    } else {
+        max_bytes
+    };
+
+    if byte_len <= effective_limit {
+        return sanitized;
+    }
+
+    let digest = sha256_hex(serialized.as_bytes());
+    let offloaded_path = executor
+        .offload_large_output(ctx, tool_call_id, serialized.as_bytes(), &digest)
+        .await;
+
+    enforce_tool_output_cap(&sanitized, is_error, max_bytes, offloaded_path.as_deref())
+}
+
+/// Synchronous deterministic capping helper (assumes input is already sanitized).
 pub fn enforce_tool_output_cap(
     output: &Value,
     is_error: bool,
@@ -109,9 +157,8 @@ pub fn enforce_tool_output_cap(
     };
     let byte_len = serialized.len();
 
-    // Preserve errors verbatim up to 2x cap so diagnostics aren't silently lost.
     let effective_limit = if is_error {
-        max_bytes.saturating_mul(2)
+        max_bytes.saturating_mul(4).max(131_072)
     } else {
         max_bytes
     };
@@ -128,6 +175,7 @@ pub fn enforce_tool_output_cap(
 
     json!({
         "truncated": true,
+        "offloaded": offload_path.is_some(),
         "original_bytes": byte_len,
         "sha256": digest,
         "offloaded_path": offload_path,
@@ -145,6 +193,7 @@ mod tests {
         let big = Value::String("A".repeat(4000) + &"Z".repeat(4000));
         let capped = enforce_tool_output_cap(&big, false, 1024, Some("/workspaces/u/outputs/a.txt"));
         assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["offloaded"], true);
         assert_eq!(capped["original_bytes"], 8000);
         assert_eq!(capped["offloaded_path"], "/workspaces/u/outputs/a.txt");
         assert!(capped["sha256"].as_str().unwrap().len() == 64);

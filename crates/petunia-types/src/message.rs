@@ -4,11 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ApiProtocol {
+    #[serde(rename = "openai_responses")]
     OpenAiResponses,
+    #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    #[serde(rename = "google_gemini")]
     GoogleGemini,
+    #[serde(rename = "openrouter_responses")]
     OpenRouterResponses,
 }
 
@@ -115,18 +118,26 @@ impl TranscriptRole {
 pub enum ContentBlock {
     Text {
         text: String,
+        /// Optional provider-native thought signature attached to a visible text part
+        /// (e.g., Gemini 2.5/3 `thoughtSignature`). Replayed ONLY on exact same-origin turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolCall {
         /// Canonical normalized ID `^[A-Za-z0-9_-]{1,64}$`.
         call_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_call_id: Option<String>,
         name: String,
         arguments: Value,
+        /// Optional provider-native thought signature attached to a functionCall part
+        /// (e.g., Gemini 2.5/3 `thoughtSignature`). Replayed ONLY on exact same-origin turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolResult {
         call_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_call_id: Option<String>,
         tool_name: String,
         is_error: bool,
@@ -141,10 +152,22 @@ pub enum ContentBlock {
     },
 }
 
+impl ContentBlock {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            thought_signature: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalMessage {
     pub role: CanonicalRole,
     pub blocks: Vec<ContentBlock>,
+    /// Origin tuple that produced this message (for assistant/tool turns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ModelOrigin>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

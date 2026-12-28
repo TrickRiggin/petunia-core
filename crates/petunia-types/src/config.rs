@@ -63,6 +63,8 @@ pub struct DatabaseConfig {
     pub max_connections: u32,
     #[serde(default = "default_min_conns")]
     pub min_connections: u32,
+    #[serde(default = "default_heartbeat_conns")]
+    pub heartbeat_connections: u32,
     #[serde(default = "default_acquire_timeout")]
     pub acquire_timeout_seconds: u64,
 }
@@ -71,6 +73,9 @@ fn default_max_conns() -> u32 {
     16
 }
 fn default_min_conns() -> u32 {
+    2
+}
+fn default_heartbeat_conns() -> u32 {
     2
 }
 fn default_acquire_timeout() -> u64 {
@@ -82,6 +87,7 @@ impl Default for DatabaseConfig {
         Self {
             max_connections: default_max_conns(),
             min_connections: default_min_conns(),
+            heartbeat_connections: default_heartbeat_conns(),
             acquire_timeout_seconds: default_acquire_timeout(),
         }
     }
@@ -101,6 +107,8 @@ pub struct WorkerConfig {
     pub max_turns: u32,
     #[serde(default = "default_run_timeout")]
     pub run_timeout_seconds: u64,
+    #[serde(default = "default_stream_idle_timeout")]
+    pub stream_idle_timeout_seconds: u64,
 }
 
 fn default_concurrency() -> usize {
@@ -121,6 +129,9 @@ fn default_max_turns() -> u32 {
 fn default_run_timeout() -> u64 {
     2700
 }
+fn default_stream_idle_timeout() -> u64 {
+    120
+}
 
 impl Default for WorkerConfig {
     fn default() -> Self {
@@ -131,6 +142,7 @@ impl Default for WorkerConfig {
             poll_fallback_seconds: default_poll_fallback(),
             max_turns: default_max_turns(),
             run_timeout_seconds: default_run_timeout(),
+            stream_idle_timeout_seconds: default_stream_idle_timeout(),
         }
     }
 }
@@ -239,6 +251,46 @@ impl PetuniaConfig {
                 "database.max_connections must be >= 2".into(),
             ));
         }
+        if self.database.heartbeat_connections == 0 {
+            return Err(ConfigError::Validation(
+                "database.heartbeat_connections must be >= 1".into(),
+            ));
+        }
+        if self.worker.stream_idle_timeout_seconds == 0 {
+            return Err(ConfigError::Validation(
+                "worker.stream_idle_timeout_seconds must be >= 1".into(),
+            ));
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ApiProtocol;
+
+    #[test]
+    fn shipped_config_example_toml_parses_and_validates() {
+        let raw = include_str!("../../../config.example.toml");
+        let cfg = PetuniaConfig::from_toml_str(raw).expect("config.example.toml must parse");
+        assert_eq!(cfg.roles.executive.api_protocol, ApiProtocol::OpenAiResponses);
+        assert_eq!(cfg.roles.employee.api_protocol, ApiProtocol::OpenAiResponses);
+        assert_eq!(cfg.auxiliary.compaction.api_protocol, ApiProtocol::OpenAiResponses);
+        assert_eq!(cfg.auxiliary.review.api_protocol, ApiProtocol::OpenAiResponses);
+    }
+
+    #[test]
+    fn all_api_protocol_serde_names_roundtrip() {
+        for (wire, expected) in [
+            ("\"openai_responses\"", ApiProtocol::OpenAiResponses),
+            ("\"anthropic_messages\"", ApiProtocol::AnthropicMessages),
+            ("\"google_gemini\"", ApiProtocol::GoogleGemini),
+            ("\"openrouter_responses\"", ApiProtocol::OpenRouterResponses),
+        ] {
+            let parsed: ApiProtocol = serde_json::from_str(wire).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
+        }
     }
 }

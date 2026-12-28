@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use petunia_types::{Authority, RunKind, RunStatus, SignalType, TranscriptRole, UserStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,7 +31,7 @@ pub struct ConversationRow {
     pub frozen_skills_index: Option<Value>,
     pub last_prompt_tokens: Option<i64>,
     pub last_usage_epoch: Option<i64>,
-    pub last_usage_at: Option<DateTime<Utc>>,
+    pub last_usage_at: Option<OffsetDateTime>,
 }
 
 /// Fenced lease token proving active ownership of a claimed run.
@@ -46,7 +46,7 @@ pub struct RunLease {
     pub lease_epoch: i64,
     pub attempt_count: i32,
     pub turn_count: i32,
-    pub lease_expires_at: DateTime<Utc>,
+    pub lease_expires_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +75,7 @@ pub struct PendingSignal {
     pub signal_type: SignalType,
     pub sender_email: String,
     pub payload: Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +89,7 @@ pub struct TranscriptRow {
     pub content: Value,
     pub provider_metadata: Option<Value>,
     pub token_estimate: Option<i32>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ pub struct CompactionCheckpointRow {
     pub tokens_before: Option<i64>,
     pub tokens_after: Option<i64>,
     pub usage_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +130,7 @@ pub struct MemoryRow {
     pub content: String,
     pub trust: String,
     pub status: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,5 +140,5 @@ pub struct AdminEventRow {
     pub request_id: Option<String>,
     pub event_type: String,
     pub payload: Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
