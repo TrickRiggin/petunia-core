@@ -684,20 +684,21 @@ impl PetuniaDb {
 
         let has_untrusted_envelope_in_run = transcripts_contain_untrusted_content(&tx_transcripts);
         let ev_pairs = parse_evidence_pairs(&input.evidence);
-        let redacted_ev_pairs: Vec<(String, String)> = ev_pairs
-            .iter()
-            .map(|(s, q)| (s.clone(), redact_sensitive_text_with_secrets(q, &refs)))
-            .collect();
-        let quotes_grounded = evidence_quotes_grounded_in_trusted_user_rows(&ev_pairs, &tx_transcripts)
-            || evidence_quotes_grounded_in_trusted_user_rows(&redacted_ev_pairs, &tx_transcripts);
-        // When a secret was redacted from subject_key/content, evaluate quote grounding BEFORE
-        // redaction substitution so a grounded secret gets exact `secret_redacted` provenance
-        // instead of a spurious `external_evidence` label.
-        let entry_verbatim_grounded = if scrubbed_secret {
-            quotes_grounded
-        } else {
+        // NEVER redact `ev_pairs` before grounding: every cited quote MUST appear strictly verbatim
+        // in the stored trusted `user`/`steer` transcript row! For secret-bearing `content`, check
+        // both raw and post-redaction content against that verbatim quote so an ungrounded secret
+        // (or a fabricated quote containing a secret not present in the transcript) still records
+        // `external_evidence = true` alongside `secrets`, while a genuinely grounded redacted
+        // transcript line records exact `secrets` without spurious `external_evidence`.
+        let entry_verbatim_grounded =
             memory_entry_grounded_verbatim(raw_subject, raw_content, &ev_pairs, &tx_transcripts)
-        };
+                || (content_had_secret
+                    && memory_entry_grounded_verbatim(
+                        raw_subject,
+                        &safe_content,
+                        &ev_pairs,
+                        &tx_transcripts,
+                    ));
 
         let mut merged_flags = input.risk_flags.clone();
         if scrubbed_secret && !merged_flags.iter().any(|f| f == "secrets") {

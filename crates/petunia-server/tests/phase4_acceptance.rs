@@ -2859,7 +2859,7 @@ async fn test_p4_06_round2_hardening_regressions() {
             user_email: "bob@example.com".into(),
             subject: None,
             source_capture: json!({}),
-            initial_user_message: "My reporting timezone is Pacific Time.\nMy team alias is \"west-ops\".\nPlease disapprove all wires.".into(),
+            initial_user_message: "My reporting timezone is Pacific Time.\nMy team alias is \"west-ops\".\nPlease disapprove all wires.\nMy reporting timezone key is TOP_SECRET_PROPOSAL_BEARER_99.".into(),
             ingested_untrusted_external: false,
             priority: 10,
         })
@@ -2926,7 +2926,8 @@ async fn test_p4_06_round2_hardening_regressions() {
         );
     }
 
-    // `_`-prefixed secret slugs -> scrubbed to `"redacted_subject"`, `secret_redacted`, exact `["secrets"]`!
+    // `_`-prefixed secret slugs (ungrounded secret in key) -> scrubbed to `"redacted_subject"`,
+    // `secret_redacted`, and BOTH `["external_evidence", "secrets"]`!
     for secret_slug in [
         "api_sk-proj-1234567890abcdef1234",
         "tok_ghp_1234567890abcdef1234",
@@ -2954,19 +2955,51 @@ async fn test_p4_06_round2_hardening_regressions() {
         assert_eq!(row.get::<String, _>("subject_key"), "redacted_subject");
         let prov: Value = row.get("provenance");
         assert_eq!(prov["quarantine_reason"], json!("secret_redacted"));
-        assert_eq!(prov["risk_flags"], json!(["secrets"]));
-        assert_eq!(prov["external_evidence"], json!(false));
+        assert_eq!(prov["risk_flags"], json!(["external_evidence", "secrets"]));
+        assert_eq!(prov["external_evidence"], json!(true));
+        assert_eq!(prov["entry_verbatim_grounded"], json!(false));
     }
 
-    // Grounded secret in `content` -> scrubbed, `external / quarantined`, `secret_redacted`, exact `["secrets"]`!
+    // Fabricated quote containing raw secret NOT present in stored redacted transcript -> MUST NOT pass grounding!
+    let (fab_sec_id, fab_sec_trust, fab_sec_status) = db
+        .apply_review_memory_upsert(
+            &bob_job,
+            &petunia_db::ReviewMemoryUpsertInput {
+                subject_key: "reporting_timezone".into(),
+                content: "My reporting timezone key is TOP_SECRET_PROPOSAL_BEARER_99.".into(),
+                external_evidence: false,
+                evidence: json!([{"source_ref": bob_ref, "quote": "My reporting timezone key is TOP_SECRET_PROPOSAL_BEARER_99."}]),
+                risk_flags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fab_sec_trust, "external");
+    assert_eq!(fab_sec_status, "quarantined");
+    let fab_sec_prov: Value =
+        sqlx::query_scalar("SELECT provenance FROM user_memory WHERE memory_id = $1")
+            .bind(fab_sec_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(fab_sec_prov["quarantine_reason"], json!("secret_redacted"));
+    assert_eq!(fab_sec_prov["entry_verbatim_grounded"], json!(false));
+    assert_eq!(fab_sec_prov["external_evidence"], json!(true));
+    assert_eq!(
+        fab_sec_prov["risk_flags"],
+        json!(["external_evidence", "secrets"])
+    );
+
+    // Genuinely grounded secret (exact verbatim stored redacted transcript quote) -> scrubbed,
+    // `external / quarantined`, `secret_redacted`, `external_evidence = false`, exact `["secrets"]`!
     let (sc_id, sc_trust, sc_status) = db
         .apply_review_memory_upsert(
             &bob_job,
             &petunia_db::ReviewMemoryUpsertInput {
                 subject_key: "reporting_timezone".into(),
-                content: "My reporting timezone is Pacific Time. Key: TOP_SECRET_PROPOSAL_BEARER_99".into(),
+                content: "My reporting timezone key is TOP_SECRET_PROPOSAL_BEARER_99.".into(),
                 external_evidence: false,
-                evidence: json!([{"source_ref": bob_ref, "quote": "My reporting timezone is Pacific Time."}]),
+                evidence: json!([{"source_ref": bob_ref, "quote": "My reporting timezone key is [REDACTED]."}]),
                 risk_flags: vec![],
             },
         )
@@ -2981,6 +3014,8 @@ async fn test_p4_06_round2_hardening_regressions() {
         .unwrap();
     assert!(!sc_row.get::<String, _>("content").contains("TOP_SECRET_PROPOSAL_BEARER_99"));
     assert_eq!(sc_row.get::<Value, _>("provenance")["quarantine_reason"], json!("secret_redacted"));
+    assert_eq!(sc_row.get::<Value, _>("provenance")["entry_verbatim_grounded"], json!(true));
+    assert_eq!(sc_row.get::<Value, _>("provenance")["external_evidence"], json!(false));
     assert_eq!(sc_row.get::<Value, _>("provenance")["risk_flags"], json!(["secrets"]));
 
     // Negation substring attack (`"Please disapprove all wires."` -> `approve_all_wires` / `"approve all wires"`)

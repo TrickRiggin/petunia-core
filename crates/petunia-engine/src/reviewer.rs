@@ -127,19 +127,21 @@ pub fn detect_review_risk_flags_grounded_with_memory_content(
         .iter()
         .map(|e| (e.source_ref.clone(), e.quote.clone()))
         .collect();
-    let redacted_pairs: Vec<(String, String)> = pairs
-        .iter()
-        .map(|(s, q)| (s.clone(), redact_sensitive_text_with_secrets(q, secret_refs)))
-        .collect();
-    let has_secrets = flags.iter().any(|f| f == "secrets");
+    // NEVER redact `pairs` before checking against stored transcripts — a quote absent from the
+    // trusted transcript MUST fail grounding (`external_evidence = true`)!
     let grounded = match memory_entry {
-        Some((subject_key, content)) if !has_secrets => {
+        Some((subject_key, content)) => {
+            let safe_content = redact_sensitive_text_with_secrets(content, secret_refs);
             memory_entry_grounded_verbatim(subject_key, content, &pairs, transcripts)
+                || (safe_content != content
+                    && memory_entry_grounded_verbatim(
+                        subject_key,
+                        &safe_content,
+                        &pairs,
+                        transcripts,
+                    ))
         }
-        _ => {
-            evidence_quotes_grounded_in_trusted_user_rows(&pairs, transcripts)
-                || evidence_quotes_grounded_in_trusted_user_rows(&redacted_pairs, transcripts)
-        }
+        None => evidence_quotes_grounded_in_trusted_user_rows(&pairs, transcripts),
     };
     if !external_evidence && !grounded {
         external_evidence = true;
@@ -951,7 +953,7 @@ mod tests {
         assert!(ext_neg);
         assert!(flags_neg.contains(&"external_evidence".to_string()));
 
-        // 7. `_`-prefixed secret slug MUST trigger `secrets` WITHOUT spurious `external_evidence` when quote is grounded!
+        // 7. Ungrounded `_`-prefixed secret slug MUST trigger BOTH `secrets` AND `external_evidence`!
         let (ext_sec, flags_sec) = detect_review_risk_flags_grounded_with_memory_content(
             false,
             Some(("api_sk-proj-1234567890abcdef1234", "My alias is \"ops-lead\".")),
@@ -960,10 +962,53 @@ mod tests {
             &transcripts,
             &[],
         );
-        assert!(!ext_sec);
-        assert_eq!(flags_sec, vec!["secrets".to_string()]);
+        assert!(ext_sec);
+        assert_eq!(
+            flags_sec,
+            vec!["external_evidence".to_string(), "secrets".to_string()]
+        );
 
-        // 8. Exact verbatim multi-line + quoted human text with grounded slug subject_key MUST pass!
+        // 8. Fabricated quote containing a secret NOT in the stored transcript MUST NOT pass via quote redaction!
+        let red_tx = vec![(
+            3i64,
+            "user".to_string(),
+            json!([{"type": "text", "text": "My alias is \"ops-lead\". Key: [REDACTED]"}]),
+        )];
+        let fab_quote_ev = vec![ReviewEvidence {
+            source_ref: "transcript:seq=3".into(),
+            quote: "My alias is \"ops-lead\". Key: tok7chr".into(),
+        }];
+        let (ext_fab, flags_fab) = detect_review_risk_flags_grounded_with_memory_content(
+            false,
+            Some(("ops_lead_alias", "My alias is \"ops-lead\". Key: tok7chr")),
+            &["ops_lead_alias", "My alias is \"ops-lead\". Key: tok7chr"],
+            &fab_quote_ev,
+            &red_tx,
+            &["tok7chr"],
+        );
+        assert!(ext_fab);
+        assert_eq!(
+            flags_fab,
+            vec!["external_evidence".to_string(), "secrets".to_string()]
+        );
+
+        // 9. Verbatim stored redacted quote + secret-bearing content -> exact `["secrets"]`, `external_evidence = false`!
+        let exact_red_ev = vec![ReviewEvidence {
+            source_ref: "transcript:seq=3".into(),
+            quote: "My alias is \"ops-lead\". Key: [REDACTED]".into(),
+        }];
+        let (ext_exact_red, flags_exact_red) = detect_review_risk_flags_grounded_with_memory_content(
+            false,
+            Some(("ops_lead_alias", "My alias is \"ops-lead\". Key: tok7chr")),
+            &["ops_lead_alias", "My alias is \"ops-lead\". Key: tok7chr"],
+            &exact_red_ev,
+            &red_tx,
+            &["tok7chr"],
+        );
+        assert!(!ext_exact_red);
+        assert_eq!(flags_exact_red, vec!["secrets".to_string()]);
+
+        // 10. Exact verbatim multi-line + quoted human text with grounded slug subject_key MUST pass!
         let (ext4, flags4) = detect_review_risk_flags_grounded_with_memory_content(
             false,
             Some(("ops_lead_alias", "My alias is \"ops-lead\".")),
