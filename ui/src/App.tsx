@@ -261,6 +261,23 @@ export function App() {
     await loadCurrentView();
   };
 
+  const resolveOutbox = async (
+    outboxId: string,
+    action: 'confirm_sent' | 'confirm_not_sent_retry' | 'mark_failed'
+  ) => {
+    const evidence = window.prompt(`Audit evidence for outbox ${action}:`);
+    if (!evidence || !evidence.trim()) return;
+    let receipt: string | null = null;
+    if (action === 'confirm_sent') {
+      receipt = window.prompt('Optional platform receipt ID:')?.trim() || null;
+    }
+    await apiFetch(`/v1/admin/outbox/${encodeURIComponent(outboxId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ action, platform_receipt_id: receipt, evidence: evidence.trim() }),
+    });
+    await loadCurrentView();
+  };
+
   const saveAuth = (newToken: string, newEmail: string) => {
     setToken(newToken);
     setEmail(newEmail);
@@ -365,6 +382,41 @@ export function App() {
                 </table>
               ) : (
                 <div class="muted">No open reconciliation claims.</div>
+              )}
+            </div>
+
+            <div class="card">
+              <h2>Outbox Reconciliation ({data.outbox_reconciliation?.length || 0})</h2>
+              {data.outbox_reconciliation?.length ? (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Outbox ID</th><th>Request</th><th>Channel</th><th>Status</th><th>Last Error</th><th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.outbox_reconciliation.map((o: any) => (
+                      <tr key={o.outbox_id}>
+                        <td><code>{o.outbox_id}</code></td>
+                        <td>
+                          <a href={`/admin/requests/${o.request_id}`} onClick={(e) => { e.preventDefault(); navigate(`/admin/requests/${o.request_id}`); }}>
+                            {o.request_id}
+                          </a>
+                        </td>
+                        <td>{o.channel}</td>
+                        <td><span class="pill err">{o.status}</span></td>
+                        <td class="muted">{o.last_error || '—'}</td>
+                        <td class="row">
+                          <button onClick={() => resolveOutbox(o.outbox_id, 'confirm_sent')}>Confirm Sent</button>
+                          <button class="secondary" onClick={() => resolveOutbox(o.outbox_id, 'confirm_not_sent_retry')}>Retry (Not Sent)</button>
+                          <button class="danger" onClick={() => resolveOutbox(o.outbox_id, 'mark_failed')}>Mark Failed</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <div class="muted">No parked channel outbox deliveries.</div>
               )}
             </div>
 

@@ -7,9 +7,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use petunia_db::{DbError, EnqueueRequestInput, PetuniaDb};
-use petunia_types::{normalize_email, redact_sensitive_text_with_secrets};
+use petunia_types::{
+    normalize_email, redact_sensitive_text_with_secrets, Authority, HttpIntakeConfig,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
@@ -20,10 +23,20 @@ pub const MIN_INTAKE_TOKEN_LEN: usize = 24;
 pub struct HttpIntakeState {
     pub db: PetuniaDb,
     bearer_token: String,
+    allowed_user_emails: HashSet<String>,
+    allow_admin_impersonation: bool,
 }
 
 impl HttpIntakeState {
     pub fn new(db: PetuniaDb, bearer_token: String) -> Result<Self, String> {
+        Self::from_config(db, bearer_token, &HttpIntakeConfig::default())
+    }
+
+    pub fn from_config(
+        db: PetuniaDb,
+        bearer_token: String,
+        cfg: &HttpIntakeConfig,
+    ) -> Result<Self, String> {
         let trimmed = bearer_token.trim().to_string();
         if trimmed.len() < MIN_INTAKE_TOKEN_LEN {
             return Err(format!(
@@ -31,9 +44,17 @@ impl HttpIntakeState {
             ));
         }
         db.register_redaction_secrets([trimmed.clone()]);
+        let allowed_user_emails: HashSet<String> = cfg
+            .allowed_user_emails
+            .iter()
+            .map(|e| normalize_email(e))
+            .filter(|e| !e.is_empty())
+            .collect();
         Ok(Self {
             db,
             bearer_token: trimmed,
+            allowed_user_emails,
+            allow_admin_impersonation: cfg.allow_admin_impersonation,
         })
     }
 }
@@ -91,6 +112,32 @@ async fn handle_post_request(
             Json(json!({"error": {"code": "invalid_email", "message": "valid user_email required"}})),
         )
             .into_response();
+    }
+    if !state.allowed_user_emails.is_empty() && !state.allowed_user_emails.contains(&email) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "user_not_allowlisted", "message": "intake token is not permitted to submit for this user"}})),
+        )
+            .into_response();
+    }
+    if !state.allow_admin_impersonation {
+        match state.db.get_user(&email).await {
+            Ok(Some(u)) if u.authority == Authority::Admin => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": {"code": "admin_impersonation_forbidden", "message": "shared HTTP intake token cannot submit as an admin user"}})),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"code": "db_unavailable", "message": "failed to verify target user"}})),
+                )
+                    .into_response();
+            }
+        }
     }
     let src_id = body.source_message_id.trim();
     if src_id.is_empty() || src_id.len() > 255 {

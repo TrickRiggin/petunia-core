@@ -85,6 +85,125 @@ pub struct ReviewOutputContract {
 
 /// Deterministic anti-poisoning scanner computing `risk_flags` (`SPEC.md` §6.5):
 /// `external_evidence`, `directive_language`, `urls`, `secrets`, `injection_attempt`.
+///
+/// Crucially, this NEVER trusts model-authored `source_ref` strings at face value: when
+/// `transcripts` are provided, EVERY evidence item MUST resolve to an actual `role IN ('user', 'steer')`
+/// transcript row on this run whose trusted plain text contains `quote` verbatim (outside any
+/// `<untrusted-content>` envelope). Any unverified, fabricated, or tool-derived citation forces
+/// `external_evidence = true` -> DB quarantine!
+pub fn detect_review_risk_flags_grounded(
+    ingested_untrusted_external: bool,
+    texts: &[&str],
+    evidence: &[ReviewEvidence],
+    transcripts: &[(i64, String, Value)],
+    secret_refs: &[&str],
+) -> (bool, Vec<String>) {
+    let (mut external_evidence, mut flags) =
+        detect_review_risk_flags(ingested_untrusted_external, texts, evidence, secret_refs);
+
+    if !external_evidence && !all_evidence_grounded_in_trusted_user_rows(evidence, transcripts) {
+        external_evidence = true;
+        if !flags.iter().any(|f| f == "external_evidence") {
+            flags.push("external_evidence".to_string());
+        }
+        flags.sort();
+        flags.dedup();
+    }
+    (external_evidence, flags)
+}
+
+fn normalize_ws_lower(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn extract_transcript_plain_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    let mut parts = Vec::new();
+    if let Some(s) = content.get("text").and_then(Value::as_str) {
+        parts.push(s.to_string());
+    }
+    if let Some(s) = content.get("message").and_then(Value::as_str) {
+        parts.push(s.to_string());
+    }
+    if let Some(blocks) = content.get("blocks").and_then(Value::as_array) {
+        for b in blocks {
+            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        content.to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn strip_untrusted_envelopes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let lower = raw.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel_start) = lower[pos..].find("<untrusted-content") {
+        let start = pos + rel_start;
+        out.push_str(&raw[pos..start]);
+        if let Some(rel_end) = lower[start..].find("</untrusted-content>") {
+            pos = start + rel_end + "</untrusted-content>".len();
+        } else {
+            return out;
+        }
+    }
+    out.push_str(&raw[pos..]);
+    out
+}
+
+fn parse_transcript_seq_ref(source_ref: &str) -> Option<i64> {
+    let s = source_ref.trim().to_ascii_lowercase();
+    let rest = s
+        .strip_prefix("transcript:seq=")
+        .or_else(|| s.strip_prefix("seq="))?;
+    rest.trim().parse::<i64>().ok()
+}
+
+fn all_evidence_grounded_in_trusted_user_rows(
+    evidence: &[ReviewEvidence],
+    transcripts: &[(i64, String, Value)],
+) -> bool {
+    if evidence.is_empty() {
+        return false;
+    }
+    for ev in evidence {
+        let Some(seq) = parse_transcript_seq_ref(&ev.source_ref) else {
+            return false;
+        };
+        let Some((_, role, content)) = transcripts.iter().find(|(s, _, _)| *s == seq) else {
+            return false;
+        };
+        // Strictly allow ONLY human user/steer messages as untainted sources — never tool_result,
+        // assistant, system, or compaction_summary!
+        if !matches!(role.as_str(), "user" | "steer") {
+            return false;
+        }
+        let quote_norm = normalize_ws_lower(&ev.quote);
+        if quote_norm.len() < 4 {
+            return false;
+        }
+        let plain = extract_transcript_plain_text(content);
+        let trusted_only = strip_untrusted_envelopes(&plain);
+        let row_norm = normalize_ws_lower(&trusted_only);
+        if !row_norm.contains(&quote_norm) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Deterministic anti-poisoning scanner computing `risk_flags` (`SPEC.md` §6.5):
+/// `external_evidence`, `directive_language`, `urls`, `secrets`, `injection_attempt`.
 pub fn detect_review_risk_flags(
     ingested_untrusted_external: bool,
     texts: &[&str],
@@ -507,10 +626,11 @@ Rules:\n\
                         applied_log.push(json!({"action": "memory_upsert", "status": "rejected_missing_evidence"}));
                         continue;
                     }
-                    let (ext_ev, risk_flags) = detect_review_risk_flags(
+                    let (ext_ev, risk_flags) = detect_review_risk_flags_grounded(
                         job.ingested_untrusted_external,
                         &[subject_key.as_str(), content.as_str()],
                         &evidence,
+                        &transcripts,
                         &secret_refs,
                     );
                     let ev_json = serde_json::to_value(&evidence).unwrap_or_else(|_| json!([]));
@@ -562,10 +682,11 @@ Rules:\n\
                         applied_log.push(json!({"action": "memory_supersede", "status": "rejected_missing_evidence"}));
                         continue;
                     }
-                    let (ext_ev, risk_flags) = detect_review_risk_flags(
+                    let (ext_ev, risk_flags) = detect_review_risk_flags_grounded(
                         job.ingested_untrusted_external,
                         &[subject_key.as_str(), content.as_str()],
                         &evidence,
+                        &transcripts,
                         &secret_refs,
                     );
                     let ev_json = serde_json::to_value(&evidence).unwrap_or_else(|_| json!([]));
@@ -619,7 +740,7 @@ Rules:\n\
                         applied_log.push(json!({"action": "propose_user_skill", "status": "rejected_missing_evidence"}));
                         continue;
                     }
-                    let (_, risk_flags) = detect_review_risk_flags(
+                    let (ext_ev, risk_flags) = detect_review_risk_flags_grounded(
                         job.ingested_untrusted_external,
                         &[
                             target_slug.as_str(),
@@ -628,8 +749,10 @@ Rules:\n\
                             proposed_body.as_str(),
                         ],
                         &evidence,
+                        &transcripts,
                         &secret_refs,
                     );
+                    let _ = ext_ev;
                     let ev_json = serde_json::to_value(&evidence).unwrap_or_else(|_| json!([]));
                     match self
                         .db
@@ -683,7 +806,7 @@ Rules:\n\
                         applied_log.push(json!({"action": "propose_company_skill", "status": "rejected_missing_evidence"}));
                         continue;
                     }
-                    let (_, risk_flags) = detect_review_risk_flags(
+                    let (ext_ev, risk_flags) = detect_review_risk_flags_grounded(
                         job.ingested_untrusted_external,
                         &[
                             target_slug.as_str(),
@@ -692,8 +815,10 @@ Rules:\n\
                             proposed_body.as_str(),
                         ],
                         &evidence,
+                        &transcripts,
                         &secret_refs,
                     );
+                    let _ = ext_ev;
                     let ev_json = serde_json::to_value(&evidence).unwrap_or_else(|_| json!([]));
                     match self
                         .db

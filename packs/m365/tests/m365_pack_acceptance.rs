@@ -426,23 +426,42 @@ async fn test_m365_01_fail_closed_auth_and_broad_scope_startup_guard() {
     let weak = M365CallerAuth::new(http.clone(), Some("short-token".into()), None, None, None);
     assert!(weak.is_err(), "short bearer token MUST be rejected");
 
-    // 3. Startup broad-scope check FAILS when broad tenant-wide roles appear in token.
+    // 3. Startup broad-scope check FAILS when wildcard broad roles (`Sites.Manage.All`, `Mail.*`,
+    //    `Files.*.All`) appear in token, including padded base64url JWTs, AND `strict_broad_scope_check=false`
+    //    cannot be disabled in config validation!
     let (graph_bad, _) = spawn_mock_graph(vec![
         "Sites.Selected".to_string(),
-        "Sites.ReadWrite.All".to_string(),
-        "Mail.ReadWrite".to_string(),
+        "Sites.Manage.All".to_string(),
+        "Mail.ReadBasic".to_string(),
     ])
     .await;
+    let mut cfg_bypass = make_m365_config(&graph_bad, false);
+    cfg_bypass.strict_broad_scope_check = false;
+    assert!(
+        cfg_bypass.validate().is_err(),
+        "strict_broad_scope_check=false MUST be refused by config validation"
+    );
     let cfg_bad = Arc::new(make_m365_config(&graph_bad, false));
     let client_bad = GraphClient::new(cfg_bad, http.clone(), CLIENT_SECRET.to_string());
     let err = client_bad.startup_scope_check().await.unwrap_err();
     match err {
         GraphError::BroadScopesDetected(roles) => {
-            assert!(roles.contains(&"Sites.ReadWrite.All".to_string()));
-            assert!(roles.contains(&"Mail.ReadWrite".to_string()));
+            assert!(roles.contains(&"Sites.Manage.All".to_string()));
+            assert!(roles.contains(&"Mail.ReadBasic".to_string()));
         }
         other => panic!("expected BroadScopesDetected, got {other:?}"),
     }
+
+    // Verify padded base64url JWT payload still detects broad scopes and malformed token fails closed!
+    let padded_payload = base64::engine::general_purpose::URL_SAFE
+        .encode(json!({"roles": ["Files.ReadWrite.All"]}).to_string());
+    let padded_jwt = format!("eyJhbGciOiJSUzI1NiJ9.{padded_payload}.sig");
+    let detected = petunia_pack_m365::detect_broad_entra_roles(&padded_jwt).unwrap();
+    assert_eq!(detected, vec!["Files.ReadWrite.All".to_string()]);
+    assert!(
+        petunia_pack_m365::detect_broad_entra_roles("not-a-jwt").is_err(),
+        "malformed non-JWT token MUST fail closed"
+    );
 
     // 4. Startup PASSES with least-privilege `Sites.Selected`, and HTTP /mcp rejects unauth callers.
     let (graph_ok, _) = spawn_mock_graph(vec!["Sites.Selected".to_string()]).await;

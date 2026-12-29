@@ -15,12 +15,14 @@ use petunia_compat_hermes::{compat_router, CompatHermesState};
 use petunia_db::PetuniaDb;
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 
 pub struct ServerComponents {
     pub db: PetuniaDb,
     pub admin_auth: AdminAuth,
     pub event_bus: AdminEventBus,
+    pub shutdown: CancellationToken,
     pub embedded_ui_enabled: bool,
     pub http_intake: Option<Arc<HttpIntakeState>>,
     pub teams_bot: Option<Arc<TeamsBotState>>,
@@ -39,6 +41,7 @@ pub fn build_app_router(components: ServerComponents) -> Router {
         db: components.db.clone(),
         auth: components.admin_auth.clone(),
         bus: components.event_bus,
+        shutdown: components.shutdown,
     });
     let gov_state = Arc::new(GovernanceState {
         db: components.db,

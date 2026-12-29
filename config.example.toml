@@ -53,6 +53,9 @@ sse_heartbeat_seconds = 15
 [channels.http_intake]
 enabled = false
 bearer_token_env = "PETUNIA_INTAKE_TOKEN"
+# Optional explicit allowlist of user emails this token may submit for; admin impersonation is denied by default.
+allowed_user_emails = []
+allow_admin_impersonation = false
 
 [channels.m365_mail]
 enabled = false

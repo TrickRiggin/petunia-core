@@ -3,10 +3,10 @@
 use crate::{DbError, EnqueueRequestInput, PetuniaDb};
 use petunia_types::{
     normalize_email, redact_sensitive_text_with_secrets, sanitize_receipt_id,
-    sanitize_safe_output_with_secrets,
+    sanitize_safe_output_with_secrets, AdminScope,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -39,6 +39,131 @@ pub struct ScheduledJobRow {
 }
 
 impl PetuniaDb {
+    /// Acquires an exclusive multi-replica lease on `mail_poll_cursors` for `mailbox_upn`
+    /// (`FOR UPDATE SKIP LOCKED`), returning `Ok(Some(saved_delta_or_next_link))` when acquired
+    /// or `Ok(None)` when another `--role api` replica currently holds an unexpired lease.
+    pub async fn try_acquire_mail_poll_lease(
+        &self,
+        mailbox_upn: &str,
+        worker_id: &str,
+        lease_seconds: u64,
+    ) -> Result<Option<Option<String>>, DbError> {
+        let upn = normalize_email(mailbox_upn);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO mail_poll_cursors (mailbox_upn)
+             VALUES ($1)
+             ON CONFLICT (mailbox_upn) DO NOTHING",
+        )
+        .bind(&upn)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT delta_link, lease_owner, lease_expires_at
+             FROM mail_poll_cursors
+             WHERE mailbox_upn = $1
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(&upn)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let existing_owner: Option<String> = row.get("lease_owner");
+        let is_held_by_other: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM mail_poll_cursors
+                WHERE mailbox_upn = $1
+                  AND lease_owner IS NOT NULL
+                  AND lease_owner <> $2
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+            )",
+        )
+        .bind(&upn)
+        .bind(worker_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let _ = existing_owner;
+        if is_held_by_other {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let delta_link: Option<String> = row.get("delta_link");
+        sqlx::query(
+            "UPDATE mail_poll_cursors
+             SET lease_owner = $2,
+                 lease_expires_at = clock_timestamp() + ($3 * interval '1 second'),
+                 updated_at = clock_timestamp()
+             WHERE mailbox_upn = $1",
+        )
+        .bind(&upn)
+        .bind(worker_id)
+        .bind(lease_seconds.max(15) as f64)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(delta_link))
+    }
+
+    pub async fn update_mail_poll_cursor_fenced(
+        &self,
+        mailbox_upn: &str,
+        worker_id: &str,
+        delta_link: Option<&str>,
+        last_error: Option<&str>,
+        lease_seconds: u64,
+    ) -> Result<(), DbError> {
+        let upn = normalize_email(mailbox_upn);
+        let db_secrets = self.redaction_secrets();
+        let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_err = last_error.map(|e| redact_sensitive_text_with_secrets(e, &refs));
+        sqlx::query(
+            "UPDATE mail_poll_cursors
+             SET delta_link = COALESCE($3, delta_link),
+                 last_polled_at = clock_timestamp(),
+                 last_error = $4,
+                 lease_expires_at = clock_timestamp() + ($5 * interval '1 second'),
+                 updated_at = clock_timestamp()
+             WHERE mailbox_upn = $1 AND lease_owner = $2",
+        )
+        .bind(&upn)
+        .bind(worker_id)
+        .bind(delta_link)
+        .bind(safe_err.as_deref())
+        .bind(lease_seconds.max(15) as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn release_mail_poll_lease(
+        &self,
+        mailbox_upn: &str,
+        worker_id: &str,
+    ) -> Result<(), DbError> {
+        let upn = normalize_email(mailbox_upn);
+        sqlx::query(
+            "UPDATE mail_poll_cursors
+             SET lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE mailbox_upn = $1 AND lease_owner = $2",
+        )
+        .bind(&upn)
+        .bind(worker_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn get_mail_poll_cursor(&self, mailbox_upn: &str) -> Result<Option<String>, DbError> {
         let upn = normalize_email(mailbox_upn);
         let link: Option<Option<String>> = sqlx::query_scalar(
@@ -294,6 +419,137 @@ impl PetuniaDb {
         Ok(())
     }
 
+    /// Audited active-admin resolution of a `channel_outbox` item parked in
+    /// `reconciliation_required` or `failed`:
+    /// - `"confirm_sent"`: marks `sent` with optional sanitized `platform_receipt_id` (no resend)
+    /// - `"confirm_not_sent_retry"`: proven absent -> re-queues `pending` for delivery
+    /// - `"mark_failed"`: terminal `failed` with operator audit note
+    pub async fn resolve_channel_outbox_admin(
+        &self,
+        admin: &AdminScope,
+        outbox_id: Uuid,
+        action: &str,
+        receipt_id: Option<&str>,
+        evidence: &str,
+    ) -> Result<String, DbError> {
+        let admin_email = normalize_email(admin.email());
+        let db_secrets = self.redaction_secrets();
+        let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_evidence = redact_sensitive_text_with_secrets(evidence.trim(), &refs);
+        if safe_evidence.is_empty() {
+            return Err(DbError::InvalidData("evidence is required".into()));
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let is_active_admin: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM users
+                WHERE email = $1 AND status = 'active' AND authority_rank >= 30
+            )",
+        )
+        .bind(&admin_email)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !is_active_admin {
+            return Err(DbError::Forbidden(format!(
+                "operator {admin_email} is not an active admin"
+            )));
+        }
+
+        let row = sqlx::query(
+            "SELECT request_id, status FROM channel_outbox WHERE outbox_id = $1 FOR UPDATE",
+        )
+        .bind(outbox_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("channel_outbox {outbox_id}")))?;
+        let request_id: String = row.get("request_id");
+        let cur_status: String = row.get("status");
+        if cur_status != "reconciliation_required" && cur_status != "failed" {
+            return Err(DbError::Conflict(format!(
+                "channel_outbox {outbox_id} is in status '{cur_status}' and cannot be reconciled"
+            )));
+        }
+
+        let next_status = match action {
+            "confirm_sent" => {
+                let clean_rcpt = receipt_id.and_then(sanitize_receipt_id);
+                sqlx::query(
+                    "UPDATE channel_outbox
+                     SET status = 'sent',
+                         platform_receipt_id = COALESCE($2, platform_receipt_id),
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         sent_at = COALESCE(sent_at, clock_timestamp()),
+                         last_error = NULL,
+                         updated_at = clock_timestamp()
+                     WHERE outbox_id = $1",
+                )
+                .bind(outbox_id)
+                .bind(clean_rcpt.as_deref())
+                .execute(&mut *tx)
+                .await?;
+                "sent"
+            }
+            "confirm_not_sent_retry" => {
+                sqlx::query(
+                    "UPDATE channel_outbox
+                     SET status = 'pending',
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         attempt_count = 0,
+                         next_attempt_at = clock_timestamp(),
+                         last_error = NULL,
+                         updated_at = clock_timestamp()
+                     WHERE outbox_id = $1",
+                )
+                .bind(outbox_id)
+                .execute(&mut *tx)
+                .await?;
+                "pending"
+            }
+            "mark_failed" => {
+                sqlx::query(
+                    "UPDATE channel_outbox
+                     SET status = 'failed',
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         last_error = $2,
+                         updated_at = clock_timestamp()
+                     WHERE outbox_id = $1",
+                )
+                .bind(outbox_id)
+                .bind(&safe_evidence)
+                .execute(&mut *tx)
+                .await?;
+                "failed"
+            }
+            other => {
+                return Err(DbError::InvalidData(format!(
+                    "invalid outbox reconciliation action '{other}'"
+                )));
+            }
+        };
+
+        tx.commit().await?;
+        let _ = self
+            .append_admin_event(
+                None,
+                Some(&request_id),
+                "admin.outbox_resolved",
+                &json!({
+                    "outbox_id": outbox_id,
+                    "actor": admin_email,
+                    "action": action,
+                    "next_status": next_status,
+                    "evidence": safe_evidence,
+                }),
+            )
+            .await;
+
+        Ok(next_status.to_string())
+    }
+
     /// Upserts a claim-based scheduled job (`scheduled_jobs`).
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_scheduled_job(
@@ -420,6 +676,33 @@ impl PetuniaDb {
         .fetch_optional(&mut *tx)
         .await?;
 
+        if inserted_slot.is_none() {
+            sqlx::query(
+                "UPDATE scheduled_jobs
+                 SET next_run_at = GREATEST(COALESCE(next_run_at, $2), $2),
+                     updated_at = clock_timestamp()
+                 WHERE job_id = $1",
+            )
+            .bind(job_id)
+            .bind(following_run_at)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        // Enqueue request + primary run atomically inside the SAME transaction so a crash,
+        // disabled owner, or transient DB error rolls back the slot claim cleanly (zero lost runs!).
+        let enq = self
+            .enqueue_request_idempotent_tx(&mut tx, enqueue_input)
+            .await?;
+
+        sqlx::query("UPDATE scheduled_job_runs SET request_id = $2 WHERE job_run_id = $1")
+            .bind(job_run_id)
+            .bind(&enq.request_id)
+            .execute(&mut *tx)
+            .await?;
+
         sqlx::query(
             "UPDATE scheduled_jobs
              SET next_run_at = GREATEST(COALESCE(next_run_at, $2), $2),
@@ -432,20 +715,6 @@ impl PetuniaDb {
         .await?;
 
         tx.commit().await?;
-
-        if inserted_slot.is_none() {
-            return Ok(None);
-        }
-
-        let enq = self.enqueue_request_idempotent(enqueue_input).await?;
-        sqlx::query(
-            "UPDATE scheduled_job_runs SET request_id = $2 WHERE job_run_id = $1",
-        )
-        .bind(job_run_id)
-        .bind(&enq.request_id)
-        .execute(&self.pool)
-        .await?;
-
         Ok(Some(enq.request_id))
     }
 }

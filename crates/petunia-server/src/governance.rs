@@ -40,6 +40,10 @@ pub fn governance_api_and_ui_router(state: Arc<GovernanceState>) -> Router {
             "/v1/admin/reconciliation/{claim_id}/resolve",
             post(resolve_reconciliation_claim),
         )
+        .route(
+            "/v1/admin/outbox/{outbox_id}/resolve",
+            post(resolve_outbox_item),
+        )
         .route("/v1/admin/guards/{guard_key}/clear", post(clear_lane_guard))
         .route("/v1/admin/usage", get(get_usage_analytics))
         .route("/v1/admin/skills", get(list_skills))
@@ -321,6 +325,60 @@ async fn resolve_reconciliation_claim(
             StatusCode::INTERNAL_SERVER_ERROR,
             "reconcile_failed",
             "failed to reconcile claim",
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveOutboxBody {
+    action: String, // "confirm_sent" | "confirm_not_sent_retry" | "mark_failed"
+    #[serde(default)]
+    platform_receipt_id: Option<String>,
+    evidence: String,
+}
+
+async fn resolve_outbox_item(
+    State(state): State<Arc<GovernanceState>>,
+    Path(outbox_id_raw): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ResolveOutboxBody>,
+) -> Response {
+    let admin = match state.auth.authenticate(&headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let Ok(outbox_id) = Uuid::parse_str(outbox_id_raw.trim()) else {
+        return admin_err(StatusCode::BAD_REQUEST, "invalid_outbox_id", "outbox_id must be UUID");
+    };
+    match state
+        .db
+        .resolve_channel_outbox_admin(
+            &admin,
+            outbox_id,
+            body.action.trim(),
+            body.platform_receipt_id.as_deref(),
+            &body.evidence,
+        )
+        .await
+    {
+        Ok(next_status) => (
+            StatusCode::OK,
+            Json(json!({
+                "outbox_id": outbox_id,
+                "action": body.action,
+                "status": next_status,
+                "resolved": true,
+            })),
+        )
+            .into_response(),
+        Err(DbError::NotFound(_)) => admin_err(StatusCode::NOT_FOUND, "outbox_not_found", "outbox item not found"),
+        Err(DbError::Conflict(msg)) => admin_err(StatusCode::CONFLICT, "outbox_conflict", &msg),
+        Err(DbError::Forbidden(msg)) => admin_err(StatusCode::FORBIDDEN, "forbidden", &msg),
+        Err(DbError::InvalidData(msg)) => admin_err(StatusCode::BAD_REQUEST, "invalid_outbox_resolution", &msg),
+        Err(_) => admin_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "outbox_resolve_failed",
+            "failed to resolve outbox item",
         ),
     }
 }

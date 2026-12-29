@@ -307,12 +307,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let tok = std::env::var(env_name).map_err(|_| {
                     format!("channels.http_intake enabled but env var '{env_name}' is not set")
                 })?;
-                Some(Arc::new(HttpIntakeState::new(db.clone(), tok)?))
+                Some(Arc::new(HttpIntakeState::from_config(
+                    db.clone(),
+                    tok,
+                    &cfg.channels.http_intake,
+                )?))
             } else {
                 None
             };
 
-            let teams_bot_state = if (runs_api || runs_worker) && cfg.channels.teams_bot.enabled {
+            // Channel ingress/egress SaaS credentials belong STRICTLY on `--role api` / `--role all`
+            // (`SPEC.md` §§1–2: zero SaaS credentials in `--role worker`!).
+            let teams_bot_state = if runs_api && cfg.channels.teams_bot.enabled {
                 let secret = std::env::var(&cfg.channels.teams_bot.app_password_env).map_err(
                     |_| {
                         format!(
@@ -327,6 +333,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.channels.teams_bot.clone(),
                     secret,
                 )))
+            } else {
+                None
+            };
+
+            let mail_poller = if runs_api && cfg.channels.m365_mail.enabled {
+                let secret = std::env::var(&cfg.channels.m365_mail.client_secret_env)
+                    .map_err(|_| {
+                        format!(
+                            "channels.m365_mail enabled but env var '{}' is not set",
+                            cfg.channels.m365_mail.client_secret_env
+                        )
+                    })?;
+                Some(M365MailPoller::new(
+                    db.clone(),
+                    shared_http.clone(),
+                    cfg.channels.m365_mail.clone(),
+                    secret,
+                ))
             } else {
                 None
             };
@@ -384,6 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     db: db.clone(),
                     admin_auth,
                     event_bus,
+                    shutdown: shutdown.clone(),
                     embedded_ui_enabled: cfg.server.embedded_ui_enabled,
                     http_intake: http_intake_state,
                     teams_bot: teams_bot_state.clone(),
@@ -396,6 +421,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|_| "api")
                         .map_err(|e| format!("api server failed: {e}"))
                 });
+
+                // Optional M365 Graph delta mail poller (`SPEC.md` §§1, 8.1 — runs strictly on `--role api` / `all`).
+                if let Some(poller) = mail_poller {
+                    let poll_sd = shutdown.clone();
+                    tasks.spawn(async move {
+                        poller
+                            .run_until_shutdown(poll_sd)
+                            .await
+                            .map(|()| "m365_mail_poller")
+                    });
+                }
+
+                // Optional Teams Bot durable outbox delivery worker (`SPEC.md` §§1, 8.1 — runs strictly on `--role api` / `all`).
+                if let Some(teams_st) = teams_bot_state {
+                    let outbox_worker = TeamsOutboxWorker::new(
+                        teams_st,
+                        format!("teams-outbox-{}", uuid::Uuid::now_v7().simple()),
+                    );
+                    let ob_sd = shutdown.clone();
+                    tasks.spawn(async move {
+                        outbox_worker
+                            .run_until_shutdown(ob_sd)
+                            .await
+                            .map(|()| "teams_outbox")
+                    });
+                }
             }
 
             if let Some(providers) = providers {
@@ -518,45 +569,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
 
-                // Optional M365 Graph delta mail poller (`SPEC.md` §8.1).
-                if cfg.channels.m365_mail.enabled {
-                    let secret = std::env::var(&cfg.channels.m365_mail.client_secret_env)
-                        .map_err(|_| {
-                            format!(
-                                "channels.m365_mail enabled but env var '{}' is not set",
-                                cfg.channels.m365_mail.client_secret_env
-                            )
-                        })?;
-                    let poller = M365MailPoller::new(
-                        db.clone(),
-                        shared_http.clone(),
-                        cfg.channels.m365_mail.clone(),
-                        secret,
-                    );
-                    let poll_sd = shutdown.clone();
-                    tasks.spawn(async move {
-                        poller
-                            .run_until_shutdown(poll_sd)
-                            .await
-                            .map(|()| "m365_mail_poller")
-                    });
-                }
-
-                // Optional Teams Bot durable outbox delivery worker (`SPEC.md` §8.1).
-                if let Some(teams_st) = teams_bot_state {
-                    let outbox_worker = TeamsOutboxWorker::new(
-                        teams_st,
-                        format!("teams-outbox-{}", uuid::Uuid::now_v7().simple()),
-                    );
-                    let ob_sd = shutdown.clone();
-                    tasks.spawn(async move {
-                        outbox_worker
-                            .run_until_shutdown(ob_sd)
-                            .await
-                            .map(|()| "teams_outbox")
-                    });
-                }
-
                 // Optional claim-based Cron scheduler (`SPEC.md` §8.1).
                 if cfg.channels.cron.enabled {
                     let cron_worker = CronSchedulerWorker::new(
@@ -596,7 +608,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut fatal_error: Option<String> = None;
-            while let Some(res) = tasks.join_next().await {
+            let drain_budget = Duration::from_secs(cfg.server.graceful_drain_seconds.max(5));
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                if shutdown.is_cancelled() && drain_deadline.is_none() {
+                    drain_deadline = Some(tokio::time::Instant::now() + drain_budget);
+                }
+                let next_res = if let Some(deadline) = drain_deadline {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        warn!("graceful drain budget elapsed; aborting remaining background tasks");
+                        tasks.abort_all();
+                        break;
+                    }
+                    match tokio::time::timeout(rem, tasks.join_next()).await {
+                        Ok(opt) => opt,
+                        Err(_) => {
+                            warn!("graceful drain timeout elapsed; aborting remaining tasks");
+                            tasks.abort_all();
+                            break;
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        opt = tasks.join_next() => opt,
+                        _ = shutdown.cancelled() => {
+                            drain_deadline = Some(tokio::time::Instant::now() + drain_budget);
+                            continue;
+                        }
+                    }
+                };
+                let Some(res) = next_res else {
+                    break;
+                };
                 match res {
                     Ok(Ok(name)) => {
                         if !shutdown.is_cancelled() {

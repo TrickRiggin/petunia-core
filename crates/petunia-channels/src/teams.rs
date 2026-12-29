@@ -139,15 +139,22 @@ impl TeamsBotState {
             return Err((StatusCode::FORBIDDEN, "roster_aad_mismatch"));
         }
 
-        // Reject guests unconditionally!
+        // Reject guests, anonymous, or any non-"user" role unconditionally!
         if let Some(role) = member.get("userRole").and_then(Value::as_str)
-            && role.eq_ignore_ascii_case("guest")
+            && !role.eq_ignore_ascii_case("user")
         {
-            return Err((StatusCode::FORBIDDEN, "guest_users_forbidden"));
+            return Err((StatusCode::FORBIDDEN, "non_member_role_forbidden"));
         }
-        if let Some(m_tenant) = member.get("tenantId").and_then(Value::as_str)
-            && !m_tenant.eq_ignore_ascii_case(expected_tenant)
-        {
+        // Require authoritative tenantId in roster response and verify exact match!
+        let Some(m_tenant) = member
+            .get("tenantId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err((StatusCode::FORBIDDEN, "roster_missing_tenant"));
+        };
+        if !m_tenant.eq_ignore_ascii_case(expected_tenant) {
             return Err((StatusCode::FORBIDDEN, "roster_tenant_mismatch"));
         }
 
@@ -295,10 +302,11 @@ async fn handle_teams_webhook(
             Err(code) => return teams_err(StatusCode::FORBIDDEN, code),
         };
 
-    // Require `channelId == "msteams"` when present (or reject non-Teams channel spoofing)
-    if let Some(ref ch) = activity.channel_id
-        && !ch.eq_ignore_ascii_case("msteams")
-    {
+    // Require `channelId == "msteams"` unconditionally (fail closed if omitted).
+    let Some(ref ch) = activity.channel_id else {
+        return teams_err(StatusCode::FORBIDDEN, "missing_channel_id");
+    };
+    if !ch.eq_ignore_ascii_case("msteams") {
         return teams_err(StatusCode::FORBIDDEN, "unsupported_channel_id");
     }
 
@@ -324,12 +332,13 @@ async fn handle_teams_webhook(
         return teams_err(StatusCode::FORBIDDEN, "tenant_not_allowed");
     }
 
-    // Personal 1:1 chats default in v1 (`SPEC.md` §8.1).
+    // Personal 1:1 chats default in v1 (`SPEC.md` §8.1): fail closed if `conversationType` is missing!
     let conv_type = activity
         .conversation
         .conversation_type
         .as_deref()
-        .unwrap_or("personal");
+        .map(str::trim)
+        .unwrap_or("");
     if !state.config.allow_group_channels && !conv_type.eq_ignore_ascii_case("personal") {
         return teams_err(StatusCode::FORBIDDEN, "group_channels_disabled");
     }

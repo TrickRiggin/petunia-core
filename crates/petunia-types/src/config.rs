@@ -559,6 +559,14 @@ pub struct HttpIntakeConfig {
     pub enabled: bool,
     #[serde(default = "default_intake_token_env")]
     pub bearer_token_env: Option<String>,
+    /// Optional explicit allowlist of enrolled `user_email`s this shared intake token may submit for.
+    /// Empty = any active non-admin user (unless `allow_admin_impersonation = true`).
+    #[serde(default)]
+    pub allowed_user_emails: Vec<String>,
+    /// Fails closed by default (`false`): shared HTTP intake tokens cannot submit requests on
+    /// behalf of `admin` authority users unless explicitly opted in.
+    #[serde(default)]
+    pub allow_admin_impersonation: bool,
 }
 
 fn default_intake_token_env() -> Option<String> {
@@ -570,6 +578,8 @@ impl Default for HttpIntakeConfig {
         Self {
             enabled: false,
             bearer_token_env: default_intake_token_env(),
+            allowed_user_emails: Vec::new(),
+            allow_admin_impersonation: false,
         }
     }
 }

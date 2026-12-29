@@ -212,14 +212,23 @@ impl PetuniaDb {
         Ok(event_id)
     }
 
+    /// Returns the highest MVCC-closed `admin_events.event_id` (where every older transaction has
+    /// already committed), preventing out-of-order `BIGSERIAL` commits from being skipped!
     pub async fn latest_admin_event_id(&self) -> Result<i64, DbError> {
-        let id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(event_id), 0) FROM admin_events")
-            .fetch_one(&self.pool)
-            .await?;
+        let id: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(event_id), 0)
+             FROM admin_events
+             WHERE commit_xid < pg_snapshot_xmin(pg_current_snapshot())",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         Ok(id)
     }
 
     /// Admin-scoped Governance SSE event reader (re-scrubbing against current runtime secrets).
+    /// Restricts reads strictly to MVCC-closed rows (`commit_xid < pg_snapshot_xmin(...)`) so a
+    /// concurrent slower transaction holding a lower `BIGSERIAL` ID can NEVER be skipped by
+    /// advancing the cursor past it.
     pub async fn list_admin_events_after_admin(
         &self,
         _admin: &AdminScope,
@@ -230,6 +239,7 @@ impl PetuniaDb {
             "SELECT event_id, run_id, request_id, event_type, payload, created_at
              FROM admin_events
              WHERE event_id > $1
+               AND commit_xid < pg_snapshot_xmin(pg_current_snapshot())
              ORDER BY event_id ASC
              LIMIT $2",
         )
@@ -256,7 +266,7 @@ impl PetuniaDb {
             .collect())
     }
 
-    /// Admin-scoped Governance SSE event reader filtered to a single `run_id`.
+    /// Admin-scoped Governance SSE event reader filtered to a single `run_id` (MVCC-closed only).
     pub async fn list_admin_events_for_run_after_admin(
         &self,
         _admin: &AdminScope,
@@ -267,7 +277,9 @@ impl PetuniaDb {
         let rows = sqlx::query(
             "SELECT event_id, run_id, request_id, event_type, payload, created_at
              FROM admin_events
-             WHERE run_id = $1 AND event_id > $2
+             WHERE run_id = $1
+               AND event_id > $2
+               AND commit_xid < pg_snapshot_xmin(pg_current_snapshot())
              ORDER BY event_id ASC
              LIMIT $3",
         )

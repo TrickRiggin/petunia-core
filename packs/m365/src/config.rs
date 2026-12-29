@@ -3,21 +3,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Forbidden tenant-wide Entra application roles (`SPEC.md` §7.3).
-/// Least-privilege deployments MUST use Exchange RBAC for Applications (not Entra `Mail.*`)
-/// and SharePoint `Sites.Selected` (not `Sites.*.All` or `Files.*.All`).
-pub const FORBIDDEN_BROAD_ENTRA_ROLES: &[&str] = &[
-    "Mail.Read",
-    "Mail.ReadBasic",
-    "Mail.ReadBasic.All",
-    "Mail.ReadWrite",
-    "Mail.Send",
-    "Sites.Read.All",
-    "Sites.ReadWrite.All",
-    "Sites.FullControl.All",
-    "Files.Read.All",
-    "Files.ReadWrite.All",
-];
+/// Wildcard classifier for forbidden tenant-wide Entra application roles (`SPEC.md` §7.3).
+/// Least-privilege deployments MUST use Exchange RBAC for Applications (NEVER Entra `Mail.*`)
+/// and SharePoint `Sites.Selected` (NEVER `Sites.*.All` or `Files.*.All`).
+pub fn is_forbidden_broad_entra_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    lower.starts_with("mail.")
+        || (lower.starts_with("sites.") && lower.ends_with(".all"))
+        || (lower.starts_with("files.") && lower.ends_with(".all"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MailboxAliasConfig {
@@ -104,6 +98,12 @@ impl M365PackConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if !self.strict_broad_scope_check {
+            return Err(
+                "strict_broad_scope_check cannot be disabled: packs/m365 enforces least-privilege Exchange RBAC + Sites.Selected"
+                    .into(),
+            );
+        }
         if self.tenant_id.trim().is_empty() || self.client_id.trim().is_empty() {
             return Err("tenant_id and client_id are required".into());
         }

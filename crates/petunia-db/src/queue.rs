@@ -119,19 +119,51 @@ impl PetuniaDb {
         &self,
         input: EnqueueRequestInput,
     ) -> Result<EnqueueRequestResult, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let res = self.enqueue_request_idempotent_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(res)
+    }
+
+    /// Transactional request + conversation + primary run enqueue used by both standalone
+    /// `enqueue_request_idempotent` and atomic multi-replica Cron slot firing.
+    pub(crate) async fn enqueue_request_idempotent_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        input: EnqueueRequestInput,
+    ) -> Result<EnqueueRequestResult, DbError> {
         let email = normalize_email(&input.user_email);
-        let user = self
-            .get_user(&email)
-            .await?
-            .ok_or_else(|| DbError::Forbidden(format!("user {email} is not enrolled")))?;
-        if user.status != UserStatus::Active {
+        let user_row = sqlx::query(
+            "SELECT email, authority_rank, status FROM users WHERE email = $1",
+        )
+        .bind(&email)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| DbError::Forbidden(format!("user {email} is not enrolled")))?;
+
+        let status_str: String = user_row.get("status");
+        if status_str != UserStatus::Active.as_str() {
             return Err(DbError::Forbidden(format!("user {email} is disabled")));
         }
+        let rank: i16 = user_row.get("authority_rank");
+        let authority =
+            Authority::from_rank(rank).map_err(|e| DbError::InvalidData(e.to_string()))?;
+        let user_email: String = user_row.get("email");
 
-        let scope = UserScope::new(&user.email, user.authority);
-        let conv = self
-            .get_or_create_conversation(&scope, &input.channel, &input.external_conversation_key)
-            .await?;
+        let new_conv_id = Uuid::now_v7();
+        let conv_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO conversations (conversation_id, channel, external_key, user_email)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (channel, external_key, user_email)
+             DO UPDATE SET updated_at = clock_timestamp()
+             RETURNING conversation_id",
+        )
+        .bind(new_conv_id)
+        .bind(&input.channel)
+        .bind(&input.external_conversation_key)
+        .bind(&user_email)
+        .fetch_one(&mut **tx)
+        .await?;
 
         let db_secrets = self.redaction_secrets();
         let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
@@ -146,7 +178,6 @@ impl PetuniaDb {
         let safe_source_capture =
             petunia_types::sanitize_safe_output_with_secrets(&input.source_capture, &secret_refs);
         let capture_sha = canonical_json_sha256(&safe_source_capture);
-        let mut tx = self.pool.begin().await?;
 
         let inserted_req: Option<String> = sqlx::query_scalar(
             "INSERT INTO requests (
@@ -158,17 +189,17 @@ impl PetuniaDb {
              RETURNING request_id",
         )
         .bind(&input.request_id)
-        .bind(conv.conversation_id)
+        .bind(conv_id)
         .bind(&input.channel)
         .bind(&input.source_message_id)
-        .bind(&user.email)
-        .bind(user.authority.as_str())
+        .bind(&user_email)
+        .bind(authority.as_str())
         .bind(safe_subject.as_deref())
         .bind(&safe_initial_msg)
         .bind(&safe_source_capture)
         .bind(&capture_sha)
         .bind(input.ingested_untrusted_external)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
 
         if inserted_req.is_none() {
@@ -181,7 +212,7 @@ impl PetuniaDb {
                  LIMIT 1",
             )
             .bind(&input.source_message_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
 
             let Some(existing) = existing else {
@@ -192,13 +223,12 @@ impl PetuniaDb {
             };
 
             let existing_owner: String = existing.get("user_email");
-            if existing_owner != user.email {
+            if existing_owner != user_email {
                 return Err(DbError::Forbidden(
                     "source_message_id belongs to another user".to_string(),
                 ));
             }
 
-            tx.commit().await?;
             return Ok(EnqueueRequestResult {
                 request_id: existing.get("request_id"),
                 run_id: existing.get("run_id"),
@@ -216,19 +246,18 @@ impl PetuniaDb {
         )
         .bind(run_id)
         .bind(&input.request_id)
-        .bind(conv.conversation_id)
-        .bind(&user.email)
-        .bind(user.authority.as_str())
-        .bind(user.authority.rank())
+        .bind(conv_id)
+        .bind(&user_email)
+        .bind(authority.as_str())
+        .bind(authority.rank())
         .bind(input.priority)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-        tx.commit().await?;
         Ok(EnqueueRequestResult {
             request_id: input.request_id,
             run_id,
-            conversation_id: conv.conversation_id,
+            conversation_id: conv_id,
             deduplicated: false,
         })
     }
@@ -288,6 +317,24 @@ impl PetuniaDb {
             let already_materialized: bool = cand.get("initial_message_materialized");
             let authority = Authority::from_rank(rank)
                 .map_err(|e| DbError::InvalidData(e.to_string()))?;
+
+            // Apply any deferred skill/memory prefix refresh strictly BETWEEN runs (never mid-turn!).
+            sqlx::query(
+                "UPDATE conversations
+                 SET prompt_epoch = prompt_epoch + 1,
+                     frozen_system_hash = NULL,
+                     frozen_request_shape = NULL,
+                     frozen_tool_contract_hash = NULL,
+                     frozen_memory_snapshot = NULL,
+                     frozen_skills_index = NULL,
+                     metadata = COALESCE(metadata, '{}'::jsonb) - 'prefix_refresh_pending',
+                     updated_at = clock_timestamp()
+                 WHERE conversation_id = $1
+                   AND COALESCE((metadata->>'prefix_refresh_pending')::boolean, false) = true",
+            )
+            .bind(conversation_id)
+            .execute(&mut *tx)
+            .await?;
 
             let claimed_at_monotonic = Instant::now();
             let update_res = sqlx::query(
@@ -800,6 +847,24 @@ impl PetuniaDb {
         .bind(&lease.request_id)
         .bind(request_status.as_str())
         .bind(final_outcome)
+        .execute(&mut *tx)
+        .await?;
+
+        // Apply any deferred skill/memory prefix refresh cleanly now that this run has completed.
+        sqlx::query(
+            "UPDATE conversations
+             SET prompt_epoch = prompt_epoch + 1,
+                 frozen_system_hash = NULL,
+                 frozen_request_shape = NULL,
+                 frozen_tool_contract_hash = NULL,
+                 frozen_memory_snapshot = NULL,
+                 frozen_skills_index = NULL,
+                 metadata = COALESCE(metadata, '{}'::jsonb) - 'prefix_refresh_pending',
+                 updated_at = clock_timestamp()
+             WHERE conversation_id = $1
+               AND COALESCE((metadata->>'prefix_refresh_pending')::boolean, false) = true",
+        )
+        .bind(lease.conversation_id)
         .execute(&mut *tx)
         .await?;
 

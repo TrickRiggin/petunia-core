@@ -138,12 +138,15 @@ impl PetuniaDb {
     ) -> Result<Option<ClaimedReviewJob>, DbError> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT j.review_job_id, j.run_id, j.request_id, j.user_email, j.attempt_count,
+            "SELECT j.review_job_id, j.run_id, r.request_id, r.user_email, j.attempt_count,
                     r.conversation_id, req.ingested_untrusted_external, u.status AS user_status
              FROM review_jobs j
              JOIN runs r ON r.run_id = j.run_id
-             JOIN requests req ON req.request_id = j.request_id
-             JOIN users u ON u.email = j.user_email
+                        AND r.request_id = j.request_id
+                        AND r.user_email = j.user_email
+                        AND r.run_kind = 'primary'
+             JOIN requests req ON req.request_id = r.request_id
+             JOIN users u ON u.email = r.user_email
              WHERE (j.status = 'pending')
                 OR (j.status = 'running' AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= clock_timestamp()))
              ORDER BY j.created_at ASC
@@ -319,14 +322,14 @@ impl PetuniaDb {
         };
 
         let mut tx = self.pool.begin().await?;
-        // Refuse to duplicate/shadow an active `confirmed` fact with an automated review upsert
-        // unless quarantined for admin visibility.
-        let has_confirmed: bool = sqlx::query_scalar(
+        // Refuse to overwrite or shadow an existing active `confirmed` OR `user` fact with an
+        // automated review upsert (`SPEC.md` §6.5); quarantine instead for visibility.
+        let has_protected_fact: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM user_memory
                 WHERE user_email = $1
                   AND lower(subject_key) = lower($2)
-                  AND trust = 'confirmed'
+                  AND trust IN ('confirmed', 'user')
                   AND status = 'active'
             )",
         )
@@ -335,8 +338,8 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        let (final_trust, final_status) = if has_confirmed {
-            // Never overwrite or shadow a confirmed fact with active automated memory!
+        let (final_trust, final_status) = if has_protected_fact {
+            // Never overwrite or shadow a confirmed/user fact with active automated memory!
             (if tainted { "external" } else { "user" }, "quarantined")
         } else {
             (trust, status)
@@ -370,6 +373,44 @@ impl PetuniaDb {
         .bind(job.run_id)
         .execute(&mut *tx)
         .await?;
+
+        if final_status == "active" {
+            // Refresh idle conversations immediately; defer running conversations until between runs!
+            sqlx::query(
+                "UPDATE conversations
+                 SET prompt_epoch = prompt_epoch + 1,
+                     frozen_system_hash = NULL,
+                     frozen_request_shape = NULL,
+                     frozen_tool_contract_hash = NULL,
+                     frozen_memory_snapshot = NULL,
+                     frozen_skills_index = NULL,
+                     updated_at = clock_timestamp()
+                 WHERE user_email = $1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM runs r
+                       WHERE r.conversation_id = conversations.conversation_id
+                         AND r.status = 'running'
+                   )",
+            )
+            .bind(&job.user_email)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE conversations
+                 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{prefix_refresh_pending}', 'true'::jsonb),
+                     updated_at = clock_timestamp()
+                 WHERE user_email = $1
+                   AND EXISTS (
+                       SELECT 1 FROM runs r
+                       WHERE r.conversation_id = conversations.conversation_id
+                         AND r.status = 'running'
+                   )",
+            )
+            .bind(&job.user_email)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok((memory_id, final_trust.to_string(), final_status.to_string()))
@@ -633,6 +674,13 @@ impl PetuniaDb {
             )));
         }
 
+        // Bind transaction-local Postgres admin actor strictly after verifying active admin
+        // status (`trg_skill_proposals_admin_guard` + `trg_company_skills_admin_guard`).
+        sqlx::query("SELECT set_config('petunia.admin_actor', $1, true)")
+            .bind(&admin_email)
+            .execute(&mut *tx)
+            .await?;
+
         let row = sqlx::query(
             "SELECT proposal_id, scope, target_user_email, min_authority_rank, action,
                     target_slug, proposed_name, proposed_description, proposed_body,
@@ -710,15 +758,34 @@ impl PetuniaDb {
                     .execute(&mut *tx)
                     .await?;
                 }
-                // Invalidate frozen prefixes across conversations so new company skills load cleanly.
+                // Invalidate frozen prefixes on IDLE conversations only (never mid-turn!);
+                // mark running conversations for deferred between-run refresh (`SPEC.md` §4).
                 sqlx::query(
                     "UPDATE conversations
                      SET prompt_epoch = prompt_epoch + 1,
                          frozen_system_hash = NULL,
                          frozen_request_shape = NULL,
                          frozen_tool_contract_hash = NULL,
+                         frozen_memory_snapshot = NULL,
                          frozen_skills_index = NULL,
-                         updated_at = clock_timestamp()",
+                         updated_at = clock_timestamp()
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM runs r
+                         WHERE r.conversation_id = conversations.conversation_id
+                           AND r.status = 'running'
+                     )",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE conversations
+                     SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{prefix_refresh_pending}', 'true'::jsonb),
+                         updated_at = clock_timestamp()
+                     WHERE EXISTS (
+                         SELECT 1 FROM runs r
+                         WHERE r.conversation_id = conversations.conversation_id
+                           AND r.status = 'running'
+                     )",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -767,9 +834,29 @@ impl PetuniaDb {
                          frozen_system_hash = NULL,
                          frozen_request_shape = NULL,
                          frozen_tool_contract_hash = NULL,
+                         frozen_memory_snapshot = NULL,
                          frozen_skills_index = NULL,
                          updated_at = clock_timestamp()
-                     WHERE user_email = $1",
+                     WHERE user_email = $1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM runs r
+                           WHERE r.conversation_id = conversations.conversation_id
+                             AND r.status = 'running'
+                       )",
+                )
+                .bind(u_email)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE conversations
+                     SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{prefix_refresh_pending}', 'true'::jsonb),
+                         updated_at = clock_timestamp()
+                     WHERE user_email = $1
+                       AND EXISTS (
+                           SELECT 1 FROM runs r
+                           WHERE r.conversation_id = conversations.conversation_id
+                             AND r.status = 'running'
+                       )",
                 )
                 .bind(u_email)
                 .execute(&mut *tx)
@@ -809,7 +896,16 @@ impl PetuniaDb {
             )
             .await;
 
-        Ok(parse_skill_proposal_row(&updated))
+        let mut out = parse_skill_proposal_row(&updated);
+        out.proposed_name = redact_sensitive_text_with_secrets(&out.proposed_name, &refs);
+        out.proposed_description =
+            redact_sensitive_text_with_secrets(&out.proposed_description, &refs);
+        out.proposed_body = redact_sensitive_text_with_secrets(&out.proposed_body, &refs);
+        out.evidence = sanitize_safe_output_with_secrets(&out.evidence, &refs);
+        out.review_note = out
+            .review_note
+            .map(|n| redact_sensitive_text_with_secrets(&n, &refs));
+        Ok(out)
     }
 }
 

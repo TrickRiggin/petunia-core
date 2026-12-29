@@ -12,8 +12,8 @@ RUN npm ci --no-audit --no-fund
 COPY ui/ ./
 RUN npm run build
 
-# --- Stage 2: Cargo Chef planner ---
-FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+# --- Stage 2: Cargo Chef planner (pinned Rust 1.100.1 on Debian 12 Bookworm) ---
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm@sha256:6d9504e5ce87e572bfd4f624899d3179c00206b2e7b02d9e03c332c6a17d384b AS chef
 WORKDIR /app
 
 FROM chef AS planner

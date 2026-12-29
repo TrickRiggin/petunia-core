@@ -140,6 +140,7 @@ pub struct SseState {
     pub db: PetuniaDb,
     pub auth: AdminAuth,
     pub bus: AdminEventBus,
+    pub shutdown: CancellationToken,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -224,14 +225,22 @@ async fn build_sse_response(
     let rx = state.bus.subscribe();
     let db = state.db.clone();
     let heartbeat = state.bus.heartbeat_interval;
+    let shutdown = state.shutdown.clone();
 
     let initial_cursor = match last_event_id {
         Some(id) => id,
         None => db.latest_admin_event_id().await.unwrap_or(0),
     };
 
-    let stream =
-        async_stream_sse(db, admin, run_filter, initial_cursor, last_event_id.is_some(), rx);
+    let stream = async_stream_sse(
+        db,
+        admin,
+        run_filter,
+        initial_cursor,
+        last_event_id.is_some(),
+        rx,
+        shutdown,
+    );
 
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(heartbeat).text("heartbeat"));
     let mut resp = sse.into_response();
@@ -253,6 +262,7 @@ fn async_stream_sse(
     initial_cursor: i64,
     replay_on_start: bool,
     mut rx: broadcast::Receiver<AdminEventRow>,
+    shutdown: CancellationToken,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
     let (tx_out, rx_out) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
 
@@ -262,6 +272,9 @@ fn async_stream_sse(
         // 1. Replay missed durable events from Postgres when `Last-Event-ID` was provided.
         if replay_on_start {
             loop {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let batch = match run_filter {
                     Some(rid) => db
                         .list_admin_events_for_run_after_admin(&admin, rid, last_sent, 200)
@@ -273,6 +286,9 @@ fn async_stream_sse(
                     Ok(rows) => {
                         let count = rows.len();
                         for row in rows {
+                            if shutdown.is_cancelled() {
+                                return;
+                            }
                             if row.event_id > last_sent {
                                 last_sent = row.event_id;
                                 if tx_out.send(Ok(encode_sse_event(&row))).await.is_err() {
@@ -289,14 +305,17 @@ fn async_stream_sse(
             }
         }
 
-        // 2. Live fanout with automatic Postgres DB replay on `RecvError::Lagged` (slow subscribers)
-        //    and periodic active-admin revocation check so disabled/demoted admins are cut off.
+        // 2. Live fanout with automatic Postgres DB replay on `RecvError::Lagged` (slow subscribers),
+        //    periodic active-admin revocation check, and immediate SIGTERM shutdown exit so
+        //    `axum::serve(...).with_graceful_shutdown(...)` never hangs on open SSE clients!
         let mut auth_check = tokio::time::interval(Duration::from_secs(10));
         auth_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         auth_check.tick().await;
 
         loop {
             tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
                 _ = auth_check.tick() => {
                     if !matches!(db.verify_active_admin(admin.email()).await, Ok(Some(_))) {
                         return;

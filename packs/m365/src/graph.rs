@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::config::{
-    confine_to_staging_root, validate_sp_relative_path, M365PackConfig, FORBIDDEN_BROAD_ENTRA_ROLES,
+    confine_to_staging_root, is_forbidden_broad_entra_role, validate_sp_relative_path,
+    M365PackConfig,
 };
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -40,36 +41,38 @@ pub enum GraphError {
 
 /// Inspects a JWT access token's `roles` claim (without logging the token!) and returns any
 /// forbidden tenant-wide broad scopes (`Mail.*`, `Sites.*.All`, `Files.*.All`).
-pub fn detect_broad_entra_roles(access_token: &str) -> Vec<String> {
+/// Handles both unpadded and `=`-padded base64url JWT segments, failing closed on malformed JWTs.
+pub fn detect_broad_entra_roles(access_token: &str) -> Result<Vec<String>, GraphError> {
     let mut parts = access_token.trim().split('.');
     let Some(_hdr) = parts.next() else {
-        return Vec::new();
+        return Err(GraphError::Transport("malformed Graph JWT (missing header)".into()));
     };
     let Some(payload_b64) = parts.next() else {
-        return Vec::new();
+        return Err(GraphError::Transport("malformed Graph JWT (missing payload)".into()));
     };
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
-        return Vec::new();
+    let Some(_sig) = parts.next() else {
+        return Err(GraphError::Transport("malformed Graph JWT (missing signature)".into()));
     };
-    let Ok(claims) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
-    };
+    let clean_b64 = payload_b64.trim_end_matches('=');
+    let bytes = URL_SAFE_NO_PAD
+        .decode(clean_b64)
+        .map_err(|_| GraphError::Transport("malformed Graph JWT payload base64".into()))?;
+    let claims = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|_| GraphError::Transport("malformed Graph JWT claims JSON".into()))?;
     let Some(roles) = claims.get("roles").and_then(Value::as_array) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut forbidden = Vec::new();
     for r in roles {
         if let Some(s) = r.as_str()
-            && FORBIDDEN_BROAD_ENTRA_ROLES
-                .iter()
-                .any(|bad| bad.eq_ignore_ascii_case(s))
+            && is_forbidden_broad_entra_role(s)
         {
             forbidden.push(s.to_string());
         }
     }
     forbidden.sort();
     forbidden.dedup();
-    forbidden
+    Ok(forbidden)
 }
 
 struct CachedToken {
@@ -173,18 +176,13 @@ impl GraphClient {
         sanitize_safe_output_with_secrets(val, &secrets)
     }
 
-    /// Acquires an app-only Graph token and enforces `strict_broad_scope_check` (`SPEC.md` §7.3).
+    /// Acquires an app-only Graph token and unconditionally enforces least-privilege scope
+    /// checking (`SPEC.md` §7.3): refuses any `Mail.*`, `Sites.*.All`, or `Files.*.All` role.
     pub async fn startup_scope_check(&self) -> Result<(), GraphError> {
         let tok = self.acquire_token().await?;
-        let forbidden = detect_broad_entra_roles(&tok);
+        let forbidden = detect_broad_entra_roles(&tok)?;
         if !forbidden.is_empty() {
-            if self.config.strict_broad_scope_check {
-                return Err(GraphError::BroadScopesDetected(forbidden));
-            }
-            tracing::warn!(
-                forbidden_roles = ?forbidden,
-                "broad tenant-wide Entra roles detected in Graph token (strict_broad_scope_check=false)"
-            );
+            return Err(GraphError::BroadScopesDetected(forbidden));
         }
         Ok(())
     }
@@ -239,8 +237,8 @@ impl GraphClient {
             .unwrap_or(3600)
             .max(120);
 
-        let forbidden = detect_broad_entra_roles(&access_token);
-        if !forbidden.is_empty() && self.config.strict_broad_scope_check {
+        let forbidden = detect_broad_entra_roles(&access_token)?;
+        if !forbidden.is_empty() {
             return Err(GraphError::BroadScopesDetected(forbidden));
         }
 
