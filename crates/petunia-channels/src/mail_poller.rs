@@ -176,113 +176,61 @@ pub fn extract_mail_thread_key(msg: &GraphMailMessage) -> String {
     format!("mail:msg:{mid}")
 }
 
-/// Verifies server-stamped Microsoft Exchange / EOP sender authentication headers before ANY
+/// Verifies server-stamped Microsoft Exchange Online sender authentication headers before ANY
 /// message claiming an `internal_domains` `From:` address may be granted internal authority!
 ///
-/// Prevents forged external SMTP messages (`From: admin@example.com`) from assuming an enrolled
-/// user's authority:
-/// - Rejects any message with `X-MS-Exchange-Organization-AuthAs: Anonymous|External` or
-///   `X-MS-Exchange-CrossTenant-AuthAs: Anonymous|External`.
-/// - Rejects any message where `Sender` differs from `From` (on-behalf-of spoofing).
-/// - Requires EITHER:
-///   1. Exchange Online server-stamped `X-MS-Exchange-Organization-AuthAs: Internal` (which EOP
-///      strips on all unauthenticated external SMTP ingress), OR
-///   2. Authenticated `Authentication-Results` proving `dmarc=pass` AND (`compauth=pass` OR
-///      (`spf=pass` AND `dkim=pass`)) with NO `*=fail`/`*=softfail`/`*=temperror`/`*=none` on
-///      DMARC/compauth and `header.from` matching the `From` domain.
+/// Prevents forged external SMTP messages (`From: admin@example.com`, including forged
+/// `Authentication-Results` headers per RFC 8601) from assuming an enrolled user's authority:
+/// - Requires Graph `sender` to be PRESENT and match `From:` exactly (blocks missing `Sender`
+///   and Send-On-Behalf spoofing).
+/// - Requires Exchange Online server-stamped `X-MS-Exchange-Organization-AuthAs: Internal`
+///   (which EOP unconditionally strips on all external SMTP ingress) and rejects any non-internal
+///   `X-MS-Exchange-Organization-AuthAs` or `Anonymous`/`External` cross-tenant header.
+/// - Does NOT trust unverified `Authentication-Results` headers alone.
 pub fn is_authenticated_internal_exchange_mail(
     msg: &GraphMailMessage,
     from_email: &str,
 ) -> bool {
     let norm_from = normalize_email(from_email);
-    let Some((_, from_domain)) = norm_from.split_once('@') else {
+    if !norm_from.contains('@') {
         return false;
-    };
+    }
 
-    // If Graph reports a distinct `sender` (Send-On-Behalf / forged envelope), fail closed.
-    if let Some(env_sender) = msg
+    // Require authoritative Graph `sender` present and identical to `From:` (fail closed if missing
+    // or distinct Send-On-Behalf envelope).
+    let Some(env_sender) = msg
         .sender
         .as_ref()
         .and_then(|s| s.email_address.as_ref())
         .and_then(|a| a.address.as_deref())
         .map(normalize_email)
         .filter(|s| !s.is_empty())
-        && env_sender != norm_from
-    {
+    else {
+        return false;
+    };
+    if env_sender != norm_from {
         return false;
     }
 
     let mut saw_exchange_internal = false;
-    let mut saw_verified_auth_results = false;
 
     for h in &msg.internet_message_headers {
         let name = h.name.trim().to_ascii_lowercase();
         let val = h.value.trim().to_ascii_lowercase();
 
-        if name == "x-ms-exchange-organization-authas"
-            || name == "x-ms-exchange-crosstenant-authas"
-        {
-            if val == "anonymous" || val == "external" {
-                return false;
-            }
-            if name == "x-ms-exchange-organization-authas" && val == "internal" {
+        if name == "x-ms-exchange-organization-authas" {
+            if val == "internal" {
                 saw_exchange_internal = true;
-            }
-        }
-
-        if name == "authentication-results" {
-            let has_explicit_fail = has_auth_token(&val, "dmarc=fail")
-                || has_auth_token(&val, "dmarc=none")
-                || has_auth_token(&val, "dmarc=temperror")
-                || has_auth_token(&val, "dmarc=permerror")
-                || has_auth_token(&val, "compauth=fail")
-                || has_auth_token(&val, "compauth=softpass")
-                || has_auth_token(&val, "spf=fail")
-                || has_auth_token(&val, "spf=softfail")
-                || has_auth_token(&val, "dkim=fail");
-            if has_explicit_fail {
+            } else {
+                // Any contradictory/external/anonymous value fails closed.
                 return false;
             }
-            let has_dmarc_pass = has_auth_token(&val, "dmarc=pass");
-            let has_compauth_pass = has_auth_token(&val, "compauth=pass");
-            let has_spf_dkim_pass =
-                has_auth_token(&val, "spf=pass") && has_auth_token(&val, "dkim=pass");
-            let aligned_domain = has_auth_token(&val, &format!("header.from={from_domain}"))
-                || has_auth_token(&val, &format!("header.d={from_domain}"));
-            if has_dmarc_pass && (has_compauth_pass || has_spf_dkim_pass) && aligned_domain {
-                saw_verified_auth_results = true;
-            }
+        } else if name == "x-ms-exchange-crosstenant-authas" && val != "internal" {
+            return false;
         }
     }
 
-    saw_exchange_internal || saw_verified_auth_results
-}
-
-/// Checks for an exact token boundary around an `Authentication-Results` key=value pair so
-/// `header.from=example.com.evil.com` NEVER matches `header.from=example.com`.
-fn has_auth_token(header_lower: &str, needle: &str) -> bool {
-    let bytes = header_lower.as_bytes();
-    let nlen = needle.len();
-    let mut start = 0usize;
-    while let Some(rel) = header_lower[start..].find(needle) {
-        let idx = start + rel;
-        let before_ok = idx == 0
-            || matches!(
-                bytes[idx - 1],
-                b' ' | b'\t' | b';' | b'(' | b',' | b'\r' | b'\n'
-            );
-        let after = idx + nlen;
-        let after_ok = after == bytes.len()
-            || matches!(
-                bytes[after],
-                b' ' | b'\t' | b';' | b')' | b',' | b'>' | b'\r' | b'\n'
-            );
-        if before_ok && after_ok {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
+    saw_exchange_internal
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,10 +749,52 @@ mod tests {
             MailSenderClassification::RejectedSpoofedInternal
         );
 
-        let legit_internal = mk_msg(
+        // Missing `Sender` MUST fail closed even when `AuthAs: Internal` is present!
+        let missing_sender = mk_msg(
             "admin@example.com",
             vec![("X-MS-Exchange-Organization-AuthAs", "Internal")],
         );
+        assert_eq!(
+            classify_mail_sender(&cfg, &missing_sender, "admin@example.com"),
+            MailSenderClassification::RejectedSpoofedInternal
+        );
+
+        // Forged RFC 8601 `Authentication-Results` pass header WITHOUT Exchange `AuthAs: Internal` MUST fail!
+        let mut forged_auth_results = mk_msg(
+            "admin@example.com",
+            vec![(
+                "Authentication-Results",
+                "evil.mx; spf=pass dkim=pass dmarc=pass compauth=pass header.from=example.com",
+            )],
+        );
+        forged_auth_results.sender = forged_auth_results.from.clone();
+        assert_eq!(
+            classify_mail_sender(&cfg, &forged_auth_results, "admin@example.com"),
+            MailSenderClassification::RejectedSpoofedInternal
+        );
+
+        // Mismatched `Sender` (Send-On-Behalf) MUST fail even with `AuthAs: Internal`!
+        let mut mismatch_sender = mk_msg(
+            "admin@example.com",
+            vec![("X-MS-Exchange-Organization-AuthAs", "Internal")],
+        );
+        mismatch_sender.sender = Some(GraphRecipient {
+            email_address: Some(GraphEmailAddress {
+                address: Some("assistant@example.com".into()),
+                name: None,
+            }),
+        });
+        assert_eq!(
+            classify_mail_sender(&cfg, &mismatch_sender, "admin@example.com"),
+            MailSenderClassification::RejectedSpoofedInternal
+        );
+
+        // Legitimate internal mail: matching `Sender` + `X-MS-Exchange-Organization-AuthAs: Internal`.
+        let mut legit_internal = mk_msg(
+            "admin@example.com",
+            vec![("X-MS-Exchange-Organization-AuthAs", "Internal")],
+        );
+        legit_internal.sender = legit_internal.from.clone();
         assert_eq!(
             classify_mail_sender(&cfg, &legit_internal, "admin@example.com"),
             MailSenderClassification::InternalAuthenticated {

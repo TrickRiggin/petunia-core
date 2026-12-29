@@ -3,7 +3,8 @@
 use crate::models::{ConversationRow, MemoryRow, RunLease, SkillSummaryRow, UserRow};
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    normalize_email, sandbox_profile_for_email, Authority, UserScope, UserStatus,
+    normalize_email, redact_sensitive_text_with_secrets, sandbox_profile_for_email, Authority,
+    UserScope, UserStatus,
 };
 use serde_json::Value;
 use sqlx::Row;
@@ -853,19 +854,23 @@ impl PetuniaDb {
         .fetch_all(&self.pool)
         .await?;
 
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         let mut out = Vec::with_capacity(company_rows.len() + user_rows.len());
         for r in company_rows {
+            let desc: String = r.get("description");
             out.push(SkillSummaryRow {
                 slug: r.get("slug"),
-                description: r.get("description"),
+                description: redact_sensitive_text_with_secrets(&desc, &secret_refs),
                 version: r.get("version"),
                 scope: "company".to_string(),
             });
         }
         for r in user_rows {
+            let desc: String = r.get("description");
             out.push(SkillSummaryRow {
                 slug: r.get("slug"),
-                description: r.get("description"),
+                description: redact_sensitive_text_with_secrets(&desc, &secret_refs),
                 version: r.get("version"),
                 scope: "user".to_string(),
             });

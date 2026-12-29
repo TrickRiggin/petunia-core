@@ -139,10 +139,16 @@ impl TeamsBotState {
             return Err((StatusCode::FORBIDDEN, "roster_aad_mismatch"));
         }
 
-        // Reject guests, anonymous, or any non-"user" role unconditionally!
-        if let Some(role) = member.get("userRole").and_then(Value::as_str)
-            && !role.eq_ignore_ascii_case("user")
-        {
+        // Require authoritative `userRole == "user"` unconditionally (fail closed if missing, guest, or anonymous)!
+        let Some(role) = member
+            .get("userRole")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err((StatusCode::FORBIDDEN, "roster_missing_user_role"));
+        };
+        if !role.eq_ignore_ascii_case("user") {
             return Err((StatusCode::FORBIDDEN, "non_member_role_forbidden"));
         }
         // Require authoritative tenantId in roster response and verify exact match!
@@ -332,14 +338,26 @@ async fn handle_teams_webhook(
         return teams_err(StatusCode::FORBIDDEN, "tenant_not_allowed");
     }
 
-    // Personal 1:1 chats default in v1 (`SPEC.md` §8.1): fail closed if `conversationType` is missing!
-    let conv_type = activity
+    // Require explicit `conversationType` unconditionally (`SPEC.md` §8.1).
+    // Personal 1:1 chats default in v1; when `allow_group_channels = true`, still reject missing
+    // or unrecognized `conversationType` values fail-closed!
+    let Some(conv_type) = activity
         .conversation
         .conversation_type
         .as_deref()
         .map(str::trim)
-        .unwrap_or("");
-    if !state.config.allow_group_channels && !conv_type.eq_ignore_ascii_case("personal") {
+        .filter(|s| !s.is_empty())
+    else {
+        return teams_err(StatusCode::FORBIDDEN, "missing_conversation_type");
+    };
+    if state.config.allow_group_channels {
+        if !conv_type.eq_ignore_ascii_case("personal")
+            && !conv_type.eq_ignore_ascii_case("groupchat")
+            && !conv_type.eq_ignore_ascii_case("channel")
+        {
+            return teams_err(StatusCode::FORBIDDEN, "unsupported_conversation_type");
+        }
+    } else if !conv_type.eq_ignore_ascii_case("personal") {
         return teams_err(StatusCode::FORBIDDEN, "group_channels_disabled");
     }
 

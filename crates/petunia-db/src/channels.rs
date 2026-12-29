@@ -531,22 +531,22 @@ impl PetuniaDb {
             }
         };
 
-        tx.commit().await?;
-        let _ = self
-            .append_admin_event(
-                None,
-                Some(&request_id),
-                "admin.outbox_resolved",
-                &json!({
-                    "outbox_id": outbox_id,
-                    "actor": admin_email,
-                    "action": action,
-                    "next_status": next_status,
-                    "evidence": safe_evidence,
-                }),
-            )
-            .await;
+        self.append_admin_event_tx(
+            &mut tx,
+            None,
+            Some(&request_id),
+            "admin.outbox_resolved",
+            &json!({
+                "outbox_id": outbox_id,
+                "actor": admin_email,
+                "action": action,
+                "next_status": next_status,
+                "evidence": safe_evidence,
+            }),
+        )
+        .await?;
 
+        tx.commit().await?;
         Ok(next_status.to_string())
     }
 

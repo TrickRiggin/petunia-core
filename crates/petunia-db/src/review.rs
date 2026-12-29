@@ -322,6 +322,17 @@ impl PetuniaDb {
         };
 
         let mut tx = self.pool.begin().await?;
+        // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`
+        // so one cleanly becomes `active` and any concurrent duplicate is quarantined (never
+        // creating duplicate active rows or crashing on `idx_user_memory_active_subject`).
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('petunia_mem:' || $1), hashtext(lower($2)))",
+        )
+        .bind(&job.user_email)
+        .bind(&safe_subject)
+        .execute(&mut *tx)
+        .await?;
+
         // Refuse to overwrite or shadow an existing active `confirmed` OR `user` fact with an
         // automated review upsert (`SPEC.md` §6.5); quarantine instead for visibility.
         let has_protected_fact: bool = sqlx::query_scalar(
@@ -708,8 +719,11 @@ impl PetuniaDb {
         let min_rank: i16 = row.get("min_authority_rank");
         let action: String = row.get("action");
         let slug: String = row.get("target_slug");
-        let desc: String = row.get("proposed_description");
-        let body: String = row.get("proposed_body");
+        let raw_desc: String = row.get("proposed_description");
+        let raw_body: String = row.get("proposed_body");
+        // Scrub runtime secrets BEFORE hashing or writing immutable `company_skills`/`user_skills`!
+        let desc = redact_sensitive_text_with_secrets(&raw_desc, &refs);
+        let body = redact_sensitive_text_with_secrets(&raw_body, &refs);
         let source_run_id: Option<Uuid> = row.get("source_run_id");
 
         sqlx::query(
@@ -876,25 +890,25 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        tx.commit().await?;
+        self.append_admin_event_tx(
+            &mut tx,
+            source_run_id,
+            None,
+            if approve {
+                "skill_proposal.approved"
+            } else {
+                "skill_proposal.rejected"
+            },
+            &json!({
+                "proposal_id": proposal_id,
+                "scope": scope,
+                "target_slug": slug,
+                "reviewed_by": admin_email,
+            }),
+        )
+        .await?;
 
-        let _ = self
-            .append_admin_event(
-                source_run_id,
-                None,
-                if approve {
-                    "skill_proposal.approved"
-                } else {
-                    "skill_proposal.rejected"
-                },
-                &json!({
-                    "proposal_id": proposal_id,
-                    "scope": scope,
-                    "target_slug": slug,
-                    "reviewed_by": admin_email,
-                }),
-            )
-            .await;
+        tx.commit().await?;
 
         let mut out = parse_skill_proposal_row(&updated);
         out.proposed_name = redact_sensitive_text_with_secrets(&out.proposed_name, &refs);

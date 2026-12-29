@@ -156,10 +156,36 @@ BEGIN
             RAISE EXCEPTION 'user_memory status=superseded requires non-null superseded_by (and vice versa)';
         END IF;
 
+        IF NEW.superseded_by IS NOT NULL THEN
+            IF NEW.superseded_by = NEW.memory_id THEN
+                RAISE EXCEPTION 'user_memory % cannot supersede itself', NEW.memory_id;
+            END IF;
+
+            SELECT user_email, trust, COALESCE(provenance->>'origin', '')
+            INTO sup_user, sup_trust, sup_origin
+            FROM user_memory
+            WHERE memory_id = NEW.superseded_by;
+
+            IF sup_user IS NULL OR sup_user <> NEW.user_email THEN
+                RAISE EXCEPTION 'user_memory % cannot be superseded by cross-user or missing memory %',
+                    NEW.memory_id, NEW.superseded_by;
+            END IF;
+
+            IF NEW.trust IN ('user', 'confirmed')
+               AND (sup_trust = 'external' OR sup_origin = 'reviewer_auto') THEN
+                RAISE EXCEPTION 'automated reviewer or external memory (%) cannot supersede % memory (%)',
+                    NEW.superseded_by, NEW.trust, NEW.memory_id;
+            END IF;
+        END IF;
+
         RETURN NEW;
     END IF;
 
     -- UPDATE checks
+    IF NEW.user_email <> OLD.user_email THEN
+        RAISE EXCEPTION 'user_memory % user_email is immutable', OLD.memory_id;
+    END IF;
+
     IF (NEW.status = 'superseded') <> (NEW.superseded_by IS NOT NULL) THEN
         RAISE EXCEPTION 'user_memory % status=superseded requires non-null superseded_by (and vice versa)',
             OLD.memory_id;
@@ -180,6 +206,10 @@ BEGIN
     END IF;
 
     IF NEW.superseded_by IS NOT NULL THEN
+        IF NEW.superseded_by = OLD.memory_id THEN
+            RAISE EXCEPTION 'user_memory % cannot supersede itself', OLD.memory_id;
+        END IF;
+
         SELECT user_email, trust, COALESCE(provenance->>'origin', '')
         INTO sup_user, sup_trust, sup_origin
         FROM user_memory
@@ -204,6 +234,12 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_user_memory_external_taint_guard
 BEFORE INSERT OR UPDATE ON user_memory
 FOR EACH ROW EXECUTE FUNCTION fn_user_memory_external_taint_guard();
+
+-- Prevent concurrent writers from inserting duplicate active trusted facts for the same
+-- `(user_email, lower(subject_key))`.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_memory_active_subject
+    ON user_memory (user_email, lower(subject_key))
+    WHERE status = 'active' AND trust IN ('user', 'confirmed');
 
 -- 6. DB-enforced admin-actor approval, scope invariant & terminal-immutability on skill_proposals
 CREATE OR REPLACE FUNCTION fn_skill_proposals_admin_guard() RETURNS TRIGGER AS $$

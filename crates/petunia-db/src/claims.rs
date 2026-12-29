@@ -1560,6 +1560,19 @@ impl PetuniaDb {
             }
         }
 
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let scrub_row = |row: sqlx::postgres::PgRow| {
+            let s: String = row.get("slug");
+            let d: String = row.get("description");
+            let b: String = row.get("body_markdown");
+            (
+                s,
+                redact_sensitive_text_with_secrets(&d, &secret_refs),
+                redact_sensitive_text_with_secrets(&b, &secret_refs),
+            )
+        };
+
         // Honor exact frozen pin FIRST (so a newly created private user skill with the same
         // slug can NEVER shadow a frozen pinned company skill mid-epoch!).
         if let Some(ver) = pinned_user_ver
@@ -1575,11 +1588,7 @@ impl PetuniaDb {
             .fetch_optional(&self.pool)
             .await?
         {
-            return Ok(Some((
-                row.get("slug"),
-                row.get("description"),
-                row.get("body_markdown"),
-            )));
+            return Ok(Some(scrub_row(row)));
         }
         if let Some(ver) = pinned_company_ver
             && let Some(row) = sqlx::query(
@@ -1594,11 +1603,7 @@ impl PetuniaDb {
             .fetch_optional(&self.pool)
             .await?
         {
-            return Ok(Some((
-                row.get("slug"),
-                row.get("description"),
-                row.get("body_markdown"),
-            )));
+            return Ok(Some(scrub_row(row)));
         }
 
         // If `slug` was pinned to a specific version that is no longer active/authorized, do not
@@ -1621,11 +1626,7 @@ impl PetuniaDb {
         .fetch_optional(&self.pool)
         .await?
         {
-            return Ok(Some((
-                row.get("slug"),
-                row.get("description"),
-                row.get("body_markdown"),
-            )));
+            return Ok(Some(scrub_row(row)));
         }
 
         if let Some(row) = sqlx::query(
@@ -1640,11 +1641,7 @@ impl PetuniaDb {
         .fetch_optional(&self.pool)
         .await?
         {
-            return Ok(Some((
-                row.get("slug"),
-                row.get("description"),
-                row.get("body_markdown"),
-            )));
+            return Ok(Some(scrub_row(row)));
         }
 
         Ok(None)

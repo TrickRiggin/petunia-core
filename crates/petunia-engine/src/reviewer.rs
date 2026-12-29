@@ -112,47 +112,118 @@ pub fn detect_review_risk_flags_grounded(
     (external_evidence, flags)
 }
 
-fn normalize_ws_lower(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn extract_transcript_plain_text(content: &Value) -> String {
-    if let Some(s) = content.as_str() {
-        return s.to_string();
-    }
-    let mut parts = Vec::new();
-    if let Some(s) = content.get("text").and_then(Value::as_str) {
-        parts.push(s.to_string());
-    }
-    if let Some(s) = content.get("message").and_then(Value::as_str) {
-        parts.push(s.to_string());
-    }
-    if let Some(blocks) = content.get("blocks").and_then(Value::as_array) {
-        for b in blocks {
-            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                parts.push(t.to_string());
+fn collect_plain_text_parts(content: &Value, parts: &mut Vec<String>) {
+    match content {
+        Value::String(s) => parts.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(s) => parts.push(s.clone()),
+                    Value::Object(obj) => {
+                        let ty = obj.get("type").and_then(Value::as_str);
+                        if matches!(ty, None | Some("text"))
+                            && let Some(t) = obj.get("text").and_then(Value::as_str)
+                        {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        Value::Object(obj) => {
+            let ty = obj.get("type").and_then(Value::as_str);
+            if matches!(ty, None | Some("text")) {
+                if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                    parts.push(s.to_string());
+                }
+                if let Some(s) = obj.get("message").and_then(Value::as_str) {
+                    parts.push(s.to_string());
+                }
+            }
+            if let Some(blocks) = obj.get("blocks").and_then(Value::as_array) {
+                for b in blocks {
+                    collect_plain_text_parts(b, parts);
+                }
+            }
+        }
+        _ => {}
     }
-    if parts.is_empty() {
-        content.to_string()
-    } else {
-        parts.join("\n")
+}
+
+/// Extracts ONLY genuine human text payloads from canonical transcript rows (`Vec<ContentBlock>`,
+/// legacy string, or `{text, message, blocks}` objects). NEVER falls back to serialized JSON so
+/// JSON metadata keys like `"type":"text"` can never satisfy evidence grounding!
+fn extract_transcript_plain_text(content: &Value) -> String {
+    let mut parts = Vec::new();
+    collect_plain_text_parts(content, &mut parts);
+    parts.join("\n")
+}
+
+/// Finds the start byte offset of `<` followed by optional ASCII whitespace and
+/// `untrusted-content` (followed by EOF, whitespace, `>`, or `/`) in an ASCII-lowercased string.
+fn find_untrusted_open(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let tag = b"untrusted-content";
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(tag) {
+                let after = j + tag.len();
+                if after == bytes.len()
+                    || bytes[after].is_ascii_whitespace()
+                    || bytes[after] == b'>'
+                    || bytes[after] == b'/'
+                {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
     }
+    None
+}
+
+/// Finds the end byte offset (immediately after `>`) of `</` + optional whitespace +
+/// `untrusted-content` + optional whitespace + `>` in an ASCII-lowercased string.
+fn find_untrusted_close_end(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let tag = b"untrusted-content";
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(tag) {
+                let mut k = j + tag.len();
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'>' {
+                    return Some(k + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn strip_untrusted_envelopes(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    // `to_ascii_lowercase` preserves exact UTF-8 byte offsets 1:1.
     let lower = raw.to_ascii_lowercase();
     let mut pos = 0usize;
-    while let Some(rel_start) = lower[pos..].find("<untrusted-content") {
-        let start = pos + rel_start;
+    while let Some(start) = find_untrusted_open(&lower, pos) {
         out.push_str(&raw[pos..start]);
-        if let Some(rel_end) = lower[start..].find("</untrusted-content>") {
-            pos = start + rel_end + "</untrusted-content>".len();
+        if let Some(end_after) = find_untrusted_close_end(&lower, start) {
+            pos = end_after;
         } else {
             return out;
         }
@@ -188,14 +259,14 @@ fn all_evidence_grounded_in_trusted_user_rows(
         if !matches!(role.as_str(), "user" | "steer") {
             return false;
         }
-        let quote_norm = normalize_ws_lower(&ev.quote);
-        if quote_norm.len() < 4 {
+        let quote = ev.quote.trim();
+        if quote.chars().count() < 4 {
             return false;
         }
         let plain = extract_transcript_plain_text(content);
         let trusted_only = strip_untrusted_envelopes(&plain);
-        let row_norm = normalize_ws_lower(&trusted_only);
-        if !row_norm.contains(&quote_norm) {
+        // Require exact VERBATIM substring match (no case-folding, whitespace rewriting, or JSON fallback).
+        if !trusted_only.contains(quote) {
             return false;
         }
     }
@@ -264,8 +335,8 @@ pub fn detect_review_risk_flags(
         flags.push("secrets".to_string());
     }
 
-    if lower.contains("<untrusted-content")
-        || lower.contains("</untrusted-content")
+    if find_untrusted_open(&lower, 0).is_some()
+        || find_untrusted_close_end(&lower, 0).is_some()
         || lower.contains("confirm ")
         || lower.contains("begin system")
         || lower.contains("[system]")
@@ -419,7 +490,12 @@ impl AsyncReviewerWorker {
             job.run_id, job.ingested_untrusted_external
         ));
         for (seq, role, content) in &transcripts {
-            let line = format!("[seq={seq} role={role}] {}", content);
+            let rendered = if matches!(role.as_str(), "user" | "steer") {
+                extract_transcript_plain_text(content)
+            } else {
+                content.to_string()
+            };
+            let line = format!("[seq={seq} role={role}] {rendered}");
             let bounded: String = line.chars().take(1500).collect();
             digest.push_str(&bounded);
             digest.push('\n');
@@ -885,5 +961,74 @@ mod tests {
         assert!(flags.contains(&"urls".to_string()));
         assert!(flags.contains(&"secrets".to_string()));
         assert!(flags.contains(&"injection_attempt".to_string()));
+    }
+
+    #[test]
+    fn grounded_evidence_handles_content_block_arrays_verbatim_and_rejects_json_metadata() {
+        let transcripts = vec![(
+            1i64,
+            "user".to_string(),
+            json!([
+                {"type": "text", "text": "Line one\nMy alias is \"ops-lead\".\n< untrusted-content source=\"ext\">secret vendor claim</ untrusted-content >"}
+            ]),
+        )];
+
+        // 1. JSON metadata forgery MUST NOT satisfy grounding!
+        let forged_meta = vec![ReviewEvidence {
+            source_ref: "transcript:seq=1".into(),
+            quote: "\"type\":\"text\"".into(),
+        }];
+        let (ext, flags) = detect_review_risk_flags_grounded(
+            false,
+            &["subj", "body"],
+            &forged_meta,
+            &transcripts,
+            &[],
+        );
+        assert!(ext);
+        assert!(flags.contains(&"external_evidence".to_string()));
+
+        // 2. Whitespace-padded `< untrusted-content >` text MUST be stripped & fail grounding!
+        let from_envelope = vec![ReviewEvidence {
+            source_ref: "transcript:seq=1".into(),
+            quote: "secret vendor claim".into(),
+        }];
+        let (ext2, _) = detect_review_risk_flags_grounded(
+            false,
+            &["subj", "body"],
+            &from_envelope,
+            &transcripts,
+            &[],
+        );
+        assert!(ext2);
+
+        // 3. Case-altered / non-verbatim quote MUST fail grounding!
+        let non_verbatim = vec![ReviewEvidence {
+            source_ref: "transcript:seq=1".into(),
+            quote: "my alias is \"OPS-LEAD\".".into(),
+        }];
+        let (ext3, _) = detect_review_risk_flags_grounded(
+            false,
+            &["subj", "body"],
+            &non_verbatim,
+            &transcripts,
+            &[],
+        );
+        assert!(ext3);
+
+        // 4. Exact verbatim multi-line + quoted human text MUST pass cleanly!
+        let verbatim = vec![ReviewEvidence {
+            source_ref: "transcript:seq=1".into(),
+            quote: "Line one\nMy alias is \"ops-lead\".".into(),
+        }];
+        let (ext4, flags4) = detect_review_risk_flags_grounded(
+            false,
+            &["alias", "User alias is ops-lead"],
+            &verbatim,
+            &transcripts,
+            &[],
+        );
+        assert!(!ext4);
+        assert!(flags4.is_empty());
     }
 }

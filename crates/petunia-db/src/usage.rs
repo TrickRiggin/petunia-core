@@ -212,6 +212,34 @@ impl PetuniaDb {
         Ok(event_id)
     }
 
+    /// Appends a redacted `admin_events` audit row inside an existing Postgres transaction so
+    /// state mutations, durable audit trails, and `NOTIFY petunia_admin_events` commit atomically.
+    pub(crate) async fn append_admin_event_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: Option<Uuid>,
+        request_id: Option<&str>,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<i64, DbError> {
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_payload =
+            petunia_types::sanitize_safe_output_with_secrets(payload, &secret_refs);
+        let event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_events (run_id, request_id, event_type, payload)
+             VALUES ($1, $2, $3, $4)
+             RETURNING event_id",
+        )
+        .bind(run_id)
+        .bind(request_id)
+        .bind(event_type)
+        .bind(&safe_payload)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(event_id)
+    }
+
     /// Returns the highest MVCC-closed `admin_events.event_id` (where every older transaction has
     /// already committed), preventing out-of-order `BIGSERIAL` commits from being skipped!
     pub async fn latest_admin_event_id(&self) -> Result<i64, DbError> {
