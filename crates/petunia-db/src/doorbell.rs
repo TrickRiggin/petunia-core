@@ -6,6 +6,8 @@ use sqlx::postgres::PgListener;
 pub const CHANNEL_RUNS: &str = "petunia_runs";
 pub const CHANNEL_SIGNALS: &str = "petunia_signals";
 pub const CHANNEL_ADMIN_EVENTS: &str = "petunia_admin_events";
+pub const CHANNEL_REVIEWS: &str = "petunia_reviews";
+pub const CHANNEL_OUTBOX: &str = "petunia_outbox";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorbellEvent {

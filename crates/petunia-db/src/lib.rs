@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub mod channels;
 pub mod claims;
 pub mod compat_hermes;
 pub mod doorbell;
+pub mod governance;
 pub mod models;
 pub mod queue;
+pub mod review;
 pub mod transcripts;
 pub mod usage;
 pub mod users;
 
+pub use channels::*;
 pub use claims::*;
 pub use compat_hermes::*;
 pub use doorbell::*;
+pub use governance::*;
 pub use models::*;
 pub use queue::*;
+pub use review::*;
 pub use usage::*;
 pub use users::ProfileKeyResolution;
 

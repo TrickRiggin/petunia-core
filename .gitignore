@@ -21,7 +21,6 @@ __pycache__/
 
 # Frontend / UI build artifacts
 /ui/node_modules/
-/ui/dist/
 
 # Editor / OS / scratch
 .DS_Store

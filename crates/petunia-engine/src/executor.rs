@@ -1036,6 +1036,52 @@ impl RunExecutor {
                                     &json!({"turn_count": turn_index + 1}),
                                 )
                                 .await;
+                            // Enqueue async cheap-model review when enabled & run is substantive
+                            // (`SPEC.md` §6.5 — never on subagents or disabled users).
+                            if self.config.review.enabled
+                                && let Err(re) = self
+                                    .db
+                                    .enqueue_review_job_if_eligible(
+                                        lease.run_id,
+                                        self.config.review.min_tool_calls,
+                                    )
+                                    .await
+                            {
+                                warn!(run_id = %lease.run_id, error = %re, "failed to enqueue async review job");
+                            }
+                            // Enqueue durable outbound reply into `channel_outbox` for Teams Bot
+                            // requests (`SPEC.md` §8.1 — `UNIQUE (request_id, reply_kind)`).
+                            if let Ok(Some((chan, capture))) = self
+                                .db
+                                .get_request_channel_and_capture(&lease.request_id)
+                                .await
+                                && chan == "teams_bot"
+                            {
+                                let target_ref = json!({
+                                    "service_url": capture.get("service_url"),
+                                    "conversation_id": capture.get("conversation_id"),
+                                    "activity_id": capture.get("activity_id"),
+                                    "tenant_id": capture.get("tenant_id"),
+                                    "bot_id": capture.get("bot_id"),
+                                });
+                                let out_payload = json!({
+                                    "type": "message",
+                                    "text": safe_final_text,
+                                });
+                                if let Err(oe) = self
+                                    .db
+                                    .enqueue_channel_outbox_idempotent(
+                                        &lease.request_id,
+                                        "final_reply",
+                                        "teams_bot",
+                                        &target_ref,
+                                        &out_payload,
+                                    )
+                                    .await
+                                {
+                                    warn!(run_id = %lease.run_id, error = %oe, "failed to enqueue teams_bot channel_outbox reply");
+                                }
+                            }
                             return Ok(ExecutionOutcome::Completed);
                         }
                         Err(DbError::Conflict(msg)) if msg == "pending_signal_arrived" => {

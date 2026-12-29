@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Reusable least-privilege Microsoft 365 Streamable HTTP MCP pack configuration.
+#
+# Least-privilege requirements (`SPEC.md` §7.3):
+# - Exchange Mail: configure Exchange RBAC for Applications scoped strictly to explicit mailbox aliases
+#   (NEVER grant broad tenant-wide `Mail.ReadWrite` or `Mail.Send`).
+# - SharePoint: grant `Sites.Selected` ONLY and explicitly map `site_id`, `drive_id`, and `staging_root`
+#   (NEVER grant `Sites.ReadWrite.All` or `Files.ReadWrite.All`).
+# - Sending email (`mail_send_draft`) is disabled by default; opt in via `enable_send = true` or `M365_ENABLE_SEND=true`.
+
+bind_addr = "127.0.0.1:8090"
+tenant_id = "00000000-0000-0000-0000-000000000000"
+client_id = "11111111-1111-1111-1111-111111111111"
+client_secret_env = "M365_PACK_CLIENT_SECRET"
+
+# Caller authentication on `/mcp` (fail-closed: zero anonymous binds allowed).
+caller_bearer_token_env = "M365_PACK_CALLER_TOKEN"
+# Optional Entra RS256 JWT validation for callers:
+# caller_entra_jwks_url = "https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys"
+# caller_entra_issuer = "https://login.microsoftonline.com/<tenant>/v2.0"
+# caller_entra_audience = "api://petunia-m365-pack"
+
+# Startup refuses to boot if broad tenant-wide Entra `roles` appear in the Graph access token.
+strict_broad_scope_check = true
+enable_send = false
+allow_exec_token_staging = false
+
+[mailboxes.operations]
+upn = "operations@example.com"
+allow_draft = true
+allow_send = false
+
+[sharepoint_sites.docs]
+site_id = "example.sharepoint.com,00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002"
+drive_id = "b!example-drive-id"
+staging_root = "AgentStaging"
+allow_write = true

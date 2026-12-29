@@ -478,6 +478,270 @@ impl Default for HermesCompatConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_review_min_tool_calls")]
+    pub min_tool_calls: u32,
+    #[serde(default = "default_review_poll_secs")]
+    pub poll_interval_seconds: u64,
+    #[serde(default = "default_review_max_actions")]
+    pub max_actions_per_run: usize,
+}
+
+fn default_review_min_tool_calls() -> u32 {
+    1
+}
+fn default_review_poll_secs() -> u64 {
+    5
+}
+fn default_review_max_actions() -> usize {
+    1
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_tool_calls: default_review_min_tool_calls(),
+            poll_interval_seconds: default_review_poll_secs(),
+            max_actions_per_run: default_review_max_actions(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConfig {
+    /// Environment variable holding the admin bearer token (>= 32 chars required when set).
+    #[serde(default = "default_admin_token_env")]
+    pub bearer_token_env: Option<String>,
+    /// Optional Cloudflare Access team domain (e.g. `myteam.cloudflareaccess.com`).
+    #[serde(default)]
+    pub cloudflare_access_team_domain: Option<String>,
+    /// Required Cloudflare Access JWT `aud` tag when Cloudflare Access auth is enabled.
+    #[serde(default)]
+    pub cloudflare_access_aud: Option<String>,
+    /// Optional override URL for Cloudflare Access JWKS (defaults to `https://<team>/cdn-cgi/access/certs`).
+    #[serde(default)]
+    pub cloudflare_access_jwks_url: Option<String>,
+    #[serde(default = "default_sse_heartbeat_secs")]
+    pub sse_heartbeat_seconds: u64,
+    #[serde(default = "default_sse_channel_capacity")]
+    pub sse_channel_capacity: usize,
+}
+
+fn default_admin_token_env() -> Option<String> {
+    Some("PETUNIA_ADMIN_TOKEN".to_string())
+}
+fn default_sse_heartbeat_secs() -> u64 {
+    15
+}
+fn default_sse_channel_capacity() -> usize {
+    256
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            bearer_token_env: default_admin_token_env(),
+            cloudflare_access_team_domain: None,
+            cloudflare_access_aud: None,
+            cloudflare_access_jwks_url: None,
+            sse_heartbeat_seconds: default_sse_heartbeat_secs(),
+            sse_channel_capacity: default_sse_channel_capacity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpIntakeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_intake_token_env")]
+    pub bearer_token_env: Option<String>,
+}
+
+fn default_intake_token_env() -> Option<String> {
+    Some("PETUNIA_INTAKE_TOKEN".to_string())
+}
+
+impl Default for HttpIntakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bearer_token_env: default_intake_token_env(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct M365MailIntakeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mailbox_upn: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default = "default_mail_client_secret_env")]
+    pub client_secret_env: String,
+    #[serde(default = "default_graph_base_url")]
+    pub graph_base_url: String,
+    #[serde(default)]
+    pub token_url: Option<String>,
+    #[serde(default = "default_mail_poll_secs")]
+    pub poll_interval_seconds: u64,
+    /// Verified internal company email domains (e.g. `["example.com"]`).
+    #[serde(default)]
+    pub internal_domains: Vec<String>,
+    /// Explicit external sender emails or `@domain` entries allowed to ingest as TAINTED
+    /// (`ingested_untrusted_external = true`). Empty by default = reject all external mail.
+    #[serde(default)]
+    pub allow_external_senders: Vec<String>,
+    /// When true, allows any external sender to ingest strictly as TAINTED
+    /// (`ingested_untrusted_external = true`) bound to `external_target_user_email`.
+    #[serde(default)]
+    pub allow_all_external_tainted: bool,
+    /// Enrolled active user who owns quarantined runs from explicitly allowlisted external senders.
+    #[serde(default)]
+    pub external_target_user_email: Option<String>,
+}
+
+fn default_mail_client_secret_env() -> String {
+    "PETUNIA_MAIL_INTAKE_CLIENT_SECRET".to_string()
+}
+fn default_graph_base_url() -> String {
+    "https://graph.microsoft.com/v1.0".to_string()
+}
+fn default_mail_poll_secs() -> u64 {
+    30
+}
+
+impl Default for M365MailIntakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mailbox_upn: String::new(),
+            tenant_id: String::new(),
+            client_id: String::new(),
+            client_secret_env: default_mail_client_secret_env(),
+            graph_base_url: default_graph_base_url(),
+            token_url: None,
+            poll_interval_seconds: default_mail_poll_secs(),
+            internal_domains: Vec::new(),
+            allow_external_senders: Vec::new(),
+            allow_all_external_tainted: false,
+            external_target_user_email: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamsBotChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default = "default_teams_secret_env")]
+    pub app_password_env: String,
+    #[serde(default)]
+    pub allowed_tenant_ids: Vec<String>,
+    #[serde(default = "default_teams_service_url_hosts")]
+    pub allowed_service_url_hosts: Vec<String>,
+    #[serde(default = "default_teams_openid_url")]
+    pub openid_config_url: String,
+    #[serde(default)]
+    pub jwks_url_override: Option<String>,
+    #[serde(default = "default_teams_issuer")]
+    pub expected_issuer: String,
+    #[serde(default = "default_teams_token_url")]
+    pub token_url: String,
+    /// Personal 1:1 chats only by default in v1 (`SPEC.md` §8.1).
+    #[serde(default)]
+    pub allow_group_channels: bool,
+    /// Allow plain `http://127.0.0.1` / `http://localhost` serviceUrl ONLY for local test harnesses.
+    #[serde(default)]
+    pub allow_insecure_loopback_service_url: bool,
+    #[serde(default = "default_outbox_poll_secs")]
+    pub outbox_poll_seconds: u64,
+}
+
+fn default_teams_secret_env() -> String {
+    "PETUNIA_TEAMS_BOT_SECRET".to_string()
+}
+fn default_teams_service_url_hosts() -> Vec<String> {
+    vec![
+        "smba.trafficmanager.net".to_string(),
+        "*.botframework.com".to_string(),
+    ]
+}
+fn default_teams_openid_url() -> String {
+    "https://login.botframework.com/v1/.well-known/openidconfiguration".to_string()
+}
+fn default_teams_issuer() -> String {
+    "https://api.botframework.com".to_string()
+}
+fn default_teams_token_url() -> String {
+    "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token".to_string()
+}
+fn default_outbox_poll_secs() -> u64 {
+    2
+}
+
+impl Default for TeamsBotChannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_id: String::new(),
+            app_password_env: default_teams_secret_env(),
+            allowed_tenant_ids: Vec::new(),
+            allowed_service_url_hosts: default_teams_service_url_hosts(),
+            openid_config_url: default_teams_openid_url(),
+            jwks_url_override: None,
+            expected_issuer: default_teams_issuer(),
+            token_url: default_teams_token_url(),
+            allow_group_channels: false,
+            allow_insecure_loopback_service_url: false,
+            outbox_poll_seconds: default_outbox_poll_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CronChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_cron_tick_secs")]
+    pub tick_interval_seconds: u64,
+}
+
+fn default_cron_tick_secs() -> u64 {
+    15
+}
+
+impl Default for CronChannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tick_interval_seconds: default_cron_tick_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelsConfig {
+    #[serde(default)]
+    pub http_intake: HttpIntakeConfig,
+    #[serde(default)]
+    pub m365_mail: M365MailIntakeConfig,
+    #[serde(default)]
+    pub teams_bot: TeamsBotChannelConfig,
+    #[serde(default)]
+    pub cron: CronChannelConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PetuniaConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -491,6 +755,12 @@ pub struct PetuniaConfig {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub subagents: SubagentConfig,
+    #[serde(default)]
+    pub review: ReviewConfig,
+    #[serde(default)]
+    pub admin: AdminConfig,
+    #[serde(default)]
+    pub channels: ChannelsConfig,
     #[serde(default)]
     pub compat: CompatConfig,
     #[serde(default, alias = "mcp_servers")]
@@ -572,6 +842,35 @@ impl PetuniaConfig {
         {
             return Err(ConfigError::Validation(
                 "compat.hermes_runs.max_concurrent_runs must be >= 1 when set".into(),
+            ));
+        }
+        if self.review.enabled && self.review.max_actions_per_run == 0 {
+            return Err(ConfigError::Validation(
+                "review.max_actions_per_run must be >= 1 when review is enabled".into(),
+            ));
+        }
+        if self.admin.sse_heartbeat_seconds == 0 {
+            return Err(ConfigError::Validation(
+                "admin.sse_heartbeat_seconds must be >= 1".into(),
+            ));
+        }
+        if self.channels.m365_mail.enabled
+            && (self.channels.m365_mail.mailbox_upn.trim().is_empty()
+                || self.channels.m365_mail.tenant_id.trim().is_empty()
+                || self.channels.m365_mail.client_id.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "channels.m365_mail requires mailbox_upn, tenant_id, and client_id when enabled"
+                    .into(),
+            ));
+        }
+        if self.channels.teams_bot.enabled
+            && (self.channels.teams_bot.app_id.trim().is_empty()
+                || self.channels.teams_bot.allowed_tenant_ids.is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "channels.teams_bot requires app_id and non-empty allowed_tenant_ids when enabled"
+                    .into(),
             ));
         }
         let mut pack_ids = std::collections::HashSet::new();

@@ -194,6 +194,10 @@ impl PetuniaDb {
         event_type: &str,
         payload: &Value,
     ) -> Result<i64, DbError> {
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_payload =
+            petunia_types::sanitize_safe_output_with_secrets(payload, &secret_refs);
         let event_id: i64 = sqlx::query_scalar(
             "INSERT INTO admin_events (run_id, request_id, event_type, payload)
              VALUES ($1, $2, $3, $4)
@@ -202,13 +206,20 @@ impl PetuniaDb {
         .bind(run_id)
         .bind(request_id)
         .bind(event_type)
-        .bind(payload)
+        .bind(&safe_payload)
         .fetch_one(&self.pool)
         .await?;
         Ok(event_id)
     }
 
-    /// Admin-scoped Governance SSE event reader.
+    pub async fn latest_admin_event_id(&self) -> Result<i64, DbError> {
+        let id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(event_id), 0) FROM admin_events")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    /// Admin-scoped Governance SSE event reader (re-scrubbing against current runtime secrets).
     pub async fn list_admin_events_after_admin(
         &self,
         _admin: &AdminScope,
@@ -223,19 +234,63 @@ impl PetuniaDb {
              LIMIT $2",
         )
         .bind(after_event_id)
-        .bind(limit)
+        .bind(limit.clamp(1, 500))
         .fetch_all(&self.pool)
         .await?;
 
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         Ok(rows
             .into_iter()
-            .map(|r| AdminEventRow {
-                event_id: r.get("event_id"),
-                run_id: r.get("run_id"),
-                request_id: r.get("request_id"),
-                event_type: r.get("event_type"),
-                payload: r.get("payload"),
-                created_at: r.get("created_at"),
+            .map(|r| {
+                let raw: Value = r.get("payload");
+                AdminEventRow {
+                    event_id: r.get("event_id"),
+                    run_id: r.get("run_id"),
+                    request_id: r.get("request_id"),
+                    event_type: r.get("event_type"),
+                    payload: petunia_types::sanitize_safe_output_with_secrets(&raw, &secret_refs),
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect())
+    }
+
+    /// Admin-scoped Governance SSE event reader filtered to a single `run_id`.
+    pub async fn list_admin_events_for_run_after_admin(
+        &self,
+        _admin: &AdminScope,
+        run_id: Uuid,
+        after_event_id: i64,
+        limit: i64,
+    ) -> Result<Vec<AdminEventRow>, DbError> {
+        let rows = sqlx::query(
+            "SELECT event_id, run_id, request_id, event_type, payload, created_at
+             FROM admin_events
+             WHERE run_id = $1 AND event_id > $2
+             ORDER BY event_id ASC
+             LIMIT $3",
+        )
+        .bind(run_id)
+        .bind(after_event_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let raw: Value = r.get("payload");
+                AdminEventRow {
+                    event_id: r.get("event_id"),
+                    run_id: r.get("run_id"),
+                    request_id: r.get("request_id"),
+                    event_type: r.get("event_type"),
+                    payload: petunia_types::sanitize_safe_output_with_secrets(&raw, &secret_refs),
+                    created_at: r.get("created_at"),
+                }
             })
             .collect())
     }

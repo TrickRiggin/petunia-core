@@ -39,6 +39,41 @@ max_wall_seconds = 180
 [review]
 enabled = true
 min_tool_calls = 1
+poll_interval_seconds = 5
+max_actions_per_run = 1
+
+[admin]
+# Admin bearer token (>= 32 chars) supplied via PETUNIA_ADMIN_TOKEN
+bearer_token_env = "PETUNIA_ADMIN_TOKEN"
+# Optional Cloudflare Access JWT verification:
+# cloudflare_access_team_domain = "example.cloudflareaccess.com"
+# cloudflare_access_aud = "<access-app-aud>"
+sse_heartbeat_seconds = 15
+
+[channels.http_intake]
+enabled = false
+bearer_token_env = "PETUNIA_INTAKE_TOKEN"
+
+[channels.m365_mail]
+enabled = false
+# Dedicated read-only intake Entra app (separate from packs/m365)
+# mailbox_upn = "intake@example.com"
+# tenant_id = "<tenant-guid>"
+# client_id = "<intake-app-guid>"
+# client_secret_env = "PETUNIA_MAIL_INTAKE_CLIENT_SECRET"
+# internal_domains = ["example.com"]
+# allow_external_senders = []
+
+[channels.teams_bot]
+enabled = false
+# app_id = "<bot-app-guid>"
+# app_password_env = "PETUNIA_TEAMS_BOT_SECRET"
+# allowed_tenant_ids = ["<tenant-guid>"]
+# allow_group_channels = false
+
+[channels.cron]
+enabled = false
+tick_interval_seconds = 15
 
 [roles.executive]
 provider = "openai"

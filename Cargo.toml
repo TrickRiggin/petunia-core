@@ -7,8 +7,10 @@ members = [
     "crates/petunia-sandbox",
     "crates/petunia-mcp",
     "crates/petunia-engine",
+    "crates/petunia-channels",
     "crates/petunia-compat-hermes",
     "crates/petunia-server",
+    "packs/m365",
 ]
 
 [workspace.package]
@@ -25,6 +27,7 @@ petunia-providers = { version = "0.1.0", path = "crates/petunia-providers" }
 petunia-sandbox = { version = "0.1.0", path = "crates/petunia-sandbox" }
 petunia-mcp = { version = "0.1.0", path = "crates/petunia-mcp" }
 petunia-engine = { version = "0.1.0", path = "crates/petunia-engine" }
+petunia-channels = { version = "0.1.0", path = "crates/petunia-channels" }
 petunia-compat-hermes = { version = "0.1.0", path = "crates/petunia-compat-hermes" }
 
 async-trait = "0.1"
@@ -35,10 +38,13 @@ clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
 http = "1"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2", "gzip"] }
+jiff = "1.1"
+mime_guess = "2.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "form", "stream", "http2", "gzip"] }
 ring = "0.17"
 rmcp = { version = "3.17.1", default-features = false, features = ["base64", "client", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh"] }
+rust-embed = "8.14"
 rust_decimal = { version = "1.37", features = ["serde", "serde-str", "db-postgres"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -52,6 +58,7 @@ tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "ti
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
+tower-http = { version = "0.7", features = ["compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }

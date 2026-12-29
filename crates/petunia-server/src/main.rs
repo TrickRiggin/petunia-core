@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use axum::{routing::get, Json, Router};
 use clap::{Parser, Subcommand, ValueEnum};
-use petunia_compat_hermes::{
-    compat_router, CompatHermesState, ReplayCase, ReplayConfig, ReplayRunner,
+use petunia_channels::{
+    CronSchedulerWorker, HttpIntakeState, M365MailPoller, TeamsBotState, TeamsOutboxWorker,
 };
+use petunia_compat_hermes::{CompatHermesState, ReplayCase, ReplayConfig, ReplayRunner};
 use petunia_db::PetuniaDb;
-use petunia_engine::{CompositeToolExecutor, DbProfileKeyProvider, SubagentRunner, WorkerPool};
+use petunia_engine::{
+    AsyncReviewerWorker, CompositeToolExecutor, DbProfileKeyProvider, SubagentRunner, WorkerPool,
+};
 use petunia_mcp::McpRegistry;
 use petunia_providers::{
     AnthropicMessagesProvider, GoogleGeminiProvider, OpenAiResponsesProvider, ProviderRegistry,
@@ -14,6 +16,7 @@ use petunia_providers::{
 use petunia_sandbox::{
     ProfileKeyProvider, PrunePolicy, SandboxBackend, SshSandboxBackend, SshSandboxConfig,
 };
+use petunia_server::{build_app_router, AdminAuth, AdminEventBus, ServerComponents};
 use petunia_types::{PetuniaConfig, PricingTable, ServerRole};
 use serde_json::json;
 use std::path::PathBuf;
@@ -164,10 +167,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let db = PetuniaDb::connect(&database_url, &cfg.database).await?;
             db.verify_schema_current().await?;
 
-            // Register any configured MCP pack bearer tokens on `PetuniaDb` right at startup
-            // (covering split `api` and `worker` roles alike so prompt/session redaction always
-            // knows every configured MCP secret).
-            let mut startup_mcp_secrets: Vec<String> = cfg
+            // Register configured MCP pack bearers & compat root key on `PetuniaDb` at startup.
+            let mut startup_secrets: Vec<String> = cfg
                 .mcp_packs
                 .iter()
                 .filter_map(|p| p.bearer_token_env.as_deref())
@@ -178,12 +179,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && let Ok(root_k) = std::env::var(&cfg.compat.hermes_runs.api_key_env)
                 && !root_k.trim().is_empty()
             {
-                startup_mcp_secrets.push(root_k);
+                startup_secrets.push(root_k);
             }
-            db.register_redaction_secrets(startup_mcp_secrets);
+            for env_var in [
+                "OPENAI_API_KEY",
+                "OPENROUTER_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+            ] {
+                if let Ok(k) = std::env::var(env_var)
+                    && !k.trim().is_empty()
+                {
+                    startup_secrets.push(k);
+                }
+            }
+            db.register_redaction_secrets(startup_secrets);
 
             let runs_api = matches!(cfg.server.role, ServerRole::All | ServerRole::Api);
             let runs_worker = matches!(cfg.server.role, ServerRole::All | ServerRole::Worker);
+
+            let shared_http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
 
             // Validate required providers BEFORE binding/spawning worker loops.
             let providers = if runs_worker {
@@ -194,76 +212,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            // Initialize SSH chroot sandbox once when enabled (needed by worker execution AND by
-            // `--compat-hermes` `/plugins/petunia-profiles/ensure-profile` enrollment!).
+            // Initialize SSH chroot sandbox once when enabled.
             type SandboxWiring = (
                 Option<Arc<dyn SandboxBackend>>,
                 Option<Arc<dyn ProfileKeyProvider>>,
             );
             let (sandbox, key_provider): SandboxWiring =
                 if cfg.sandbox.is_ssh_enabled() && (runs_worker || cfg.compat.hermes_runs.enabled) {
-                let host_key = if !cfg.sandbox.pinned_host_public_key.trim().is_empty() {
-                    cfg.sandbox.pinned_host_public_key.clone()
+                    let host_key = if !cfg.sandbox.pinned_host_public_key.trim().is_empty() {
+                        cfg.sandbox.pinned_host_public_key.clone()
+                    } else {
+                        std::env::var(&cfg.sandbox.host_key_env).map_err(|_| {
+                            format!(
+                                "sandbox enabled but {} is not set",
+                                cfg.sandbox.host_key_env
+                            )
+                        })?
+                    };
+                    let control_key =
+                        std::env::var(&cfg.sandbox.control_private_key_env).map_err(|_| {
+                            format!(
+                                "sandbox enabled but {} is not set",
+                                cfg.sandbox.control_private_key_env
+                            )
+                        })?;
+                    let key_enc_secret =
+                        std::env::var(&cfg.sandbox.key_encryption_secret_env).map_err(|_| {
+                            format!(
+                                "sandbox enabled but {} is not set",
+                                cfg.sandbox.key_encryption_secret_env
+                            )
+                        })?;
+                    db.register_redaction_secrets([
+                        control_key.clone(),
+                        key_enc_secret.clone(),
+                    ]);
+                    let kp: Arc<dyn ProfileKeyProvider> =
+                        Arc::new(DbProfileKeyProvider::new(db.clone(), key_enc_secret)?);
+                    let backend = Arc::new(SshSandboxBackend::new(
+                        SshSandboxConfig {
+                            host: cfg.sandbox.host.clone(),
+                            port: cfg.sandbox.port,
+                            pinned_host_public_key: host_key,
+                            control_username: cfg.sandbox.control_username.clone(),
+                            control_private_key_openssh: control_key,
+                            connect_timeout: Duration::from_secs(
+                                cfg.sandbox.connect_timeout_seconds,
+                            ),
+                            control_timeout: Duration::from_secs(
+                                cfg.sandbox.control_timeout_seconds,
+                            ),
+                            force_legacy_protocol: false,
+                        },
+                        kp.clone(),
+                    )?);
+                    let health = backend.health().await?;
+                    info!(
+                        protocol = %health.protocol,
+                        chunked = health.supports_chunked,
+                        prune = health.supports_prune,
+                        "SSH chroot sandbox healthy"
+                    );
+                    (Some(backend), Some(kp))
                 } else {
-                    std::env::var(&cfg.sandbox.host_key_env).map_err(|_| {
-                        format!(
-                            "sandbox enabled but {} is not set",
-                            cfg.sandbox.host_key_env
-                        )
-                    })?
+                    (None, None)
                 };
-                let control_key =
-                    std::env::var(&cfg.sandbox.control_private_key_env).map_err(|_| {
-                        format!(
-                            "sandbox enabled but {} is not set",
-                            cfg.sandbox.control_private_key_env
-                        )
-                    })?;
-                let key_enc_secret =
-                    std::env::var(&cfg.sandbox.key_encryption_secret_env).map_err(|_| {
-                        format!(
-                            "sandbox enabled but {} is not set (required to AES-256-GCM encrypt per-user SSH keys)",
-                            cfg.sandbox.key_encryption_secret_env
-                        )
-                    })?;
-                let kp: Arc<dyn ProfileKeyProvider> =
-                    Arc::new(DbProfileKeyProvider::new(db.clone(), key_enc_secret)?);
-                let backend = Arc::new(SshSandboxBackend::new(
-                    SshSandboxConfig {
-                        host: cfg.sandbox.host.clone(),
-                        port: cfg.sandbox.port,
-                        pinned_host_public_key: host_key,
-                        control_username: cfg.sandbox.control_username.clone(),
-                        control_private_key_openssh: control_key,
-                        connect_timeout: Duration::from_secs(
-                            cfg.sandbox.connect_timeout_seconds,
-                        ),
-                        control_timeout: Duration::from_secs(
-                            cfg.sandbox.control_timeout_seconds,
-                        ),
-                        force_legacy_protocol: false,
-                    },
-                    kp.clone(),
-                )?);
-                let health = backend.health().await?;
-                info!(
-                    protocol = %health.protocol,
-                    chunked = health.supports_chunked,
-                    prune = health.supports_prune,
-                    "SSH chroot sandbox healthy"
-                );
-                (Some(backend), Some(kp))
-            } else {
-                (None, None)
-            };
 
-            // Validate `--compat-hermes` root API key BEFORE binding HTTP listener so startup fails fast!
+            // Initialize optional `--compat-hermes`, generic HTTP intake, Teams Bot & Admin Auth.
             let compat_state = if runs_api && cfg.compat.hermes_runs.enabled {
                 let env_name = &cfg.compat.hermes_runs.api_key_env;
                 let root_key = std::env::var(env_name).map_err(|_| {
-                    format!(
-                        "compat.hermes_runs enabled but env var '{env_name}' is not set"
-                    )
+                    format!("compat.hermes_runs enabled but env var '{env_name}' is not set")
                 })?;
                 let st = Arc::new(CompatHermesState::new(
                     db.clone(),
@@ -277,6 +296,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+
+            let http_intake_state = if runs_api && cfg.channels.http_intake.enabled {
+                let env_name = cfg
+                    .channels
+                    .http_intake
+                    .bearer_token_env
+                    .as_deref()
+                    .ok_or("channels.http_intake.bearer_token_env is required when enabled")?;
+                let tok = std::env::var(env_name).map_err(|_| {
+                    format!("channels.http_intake enabled but env var '{env_name}' is not set")
+                })?;
+                Some(Arc::new(HttpIntakeState::new(db.clone(), tok)?))
+            } else {
+                None
+            };
+
+            let teams_bot_state = if (runs_api || runs_worker) && cfg.channels.teams_bot.enabled {
+                let secret = std::env::var(&cfg.channels.teams_bot.app_password_env).map_err(
+                    |_| {
+                        format!(
+                            "channels.teams_bot enabled but env var '{}' is not set",
+                            cfg.channels.teams_bot.app_password_env
+                        )
+                    },
+                )?;
+                Some(Arc::new(TeamsBotState::new(
+                    db.clone(),
+                    shared_http.clone(),
+                    cfg.channels.teams_bot.clone(),
+                    secret,
+                )))
+            } else {
+                None
+            };
+
+            let admin_bearer = cfg
+                .admin
+                .bearer_token_env
+                .as_deref()
+                .and_then(|env_name| std::env::var(env_name).ok())
+                .filter(|v| !v.trim().is_empty());
+            let admin_auth = AdminAuth::from_config(
+                db.clone(),
+                shared_http.clone(),
+                &cfg.admin,
+                admin_bearer,
+            )?;
 
             // Bind HTTP listener BEFORE spawning background tasks so bind errors fail fast.
             let listener = if runs_api {
@@ -298,13 +364,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut tasks: JoinSet<Result<&'static str, String>> = JoinSet::new();
 
             if let Some(listener) = listener {
-                let api_shutdown = shutdown.clone();
+                let event_bus = AdminEventBus::init(
+                    db.clone(),
+                    cfg.admin.sse_channel_capacity,
+                    cfg.admin.sse_heartbeat_seconds,
+                )
+                .await;
+                let tailer_bus = event_bus.clone();
+                let tailer_sd = shutdown.clone();
                 tasks.spawn(async move {
-                    let app = match compat_state {
-                        Some(st) => compat_router(st),
-                        None => Router::new()
-                            .route("/health", get(|| async { Json(json!({"status": "ok"})) })),
-                    };
+                    tailer_bus
+                        .run_tailer_until_shutdown(tailer_sd)
+                        .await
+                        .map(|()| "admin_event_tailer")
+                });
+
+                let api_shutdown = shutdown.clone();
+                let app = build_app_router(ServerComponents {
+                    db: db.clone(),
+                    admin_auth,
+                    event_bus,
+                    embedded_ui_enabled: cfg.server.embedded_ui_enabled,
+                    http_intake: http_intake_state,
+                    teams_bot: teams_bot_state.clone(),
+                    compat_hermes: compat_state,
+                });
+                tasks.spawn(async move {
                     axum::serve(listener, app)
                         .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
                         .await
@@ -314,8 +399,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(providers) = providers {
-                // Connect configured Streamable HTTP MCP packs (fail-fast if configured pack is unreachable).
+                // Connect configured Streamable HTTP MCP packs (fail-fast if unreachable)
+                // and forward any connected MCP bearer secrets directly into `PetuniaDb`.
                 let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest()?));
+                {
+                    let secret_db = db.clone();
+                    mcp.register_secret_sink(Arc::new(move |token| {
+                        secret_db.register_redaction_secrets([token]);
+                    }));
+                }
                 for pack in &cfg.mcp_packs {
                     let token = match pack.bearer_token_env.as_deref() {
                         Some(env_name) if !env_name.trim().is_empty() => Some(
@@ -331,7 +423,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mcp.connect_pack(pack.clone(), token).await?;
                 }
 
-                // Periodic supervised sandbox TTL prune loop (when SSH sandbox is enabled).
+                // Periodic supervised sandbox TTL prune loop.
                 if let Some(sb) = sandbox.clone() {
                     let prune_db = db.clone();
                     let prune_interval =
@@ -340,7 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tasks.spawn(async move {
                         let mut ticker = tokio::time::interval(prune_interval);
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        ticker.tick().await; // skip immediate tick at t=0
+                        ticker.tick().await;
                         loop {
                             tokio::select! {
                                 biased;
@@ -367,7 +459,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
 
-                // Periodic supervised MCP tool catalog drift monitor (when packs are configured).
+                // Periodic supervised MCP tool catalog drift monitor.
                 if !cfg.mcp_packs.is_empty() {
                     let drift_mcp = mcp.clone();
                     let drift_db = db.clone();
@@ -406,6 +498,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                    });
+                }
+
+                // Taint-gated async cheap-model reviewer (`SPEC.md` §6.5).
+                if cfg.review.enabled {
+                    let reviewer = AsyncReviewerWorker::new(
+                        db.clone(),
+                        cfg.clone(),
+                        providers.clone(),
+                        format!("reviewer-{}", uuid::Uuid::now_v7().simple()),
+                    );
+                    let rev_sd = shutdown.clone();
+                    tasks.spawn(async move {
+                        reviewer
+                            .run_until_shutdown(rev_sd)
+                            .await
+                            .map(|()| "async_reviewer")
+                    });
+                }
+
+                // Optional M365 Graph delta mail poller (`SPEC.md` §8.1).
+                if cfg.channels.m365_mail.enabled {
+                    let secret = std::env::var(&cfg.channels.m365_mail.client_secret_env)
+                        .map_err(|_| {
+                            format!(
+                                "channels.m365_mail enabled but env var '{}' is not set",
+                                cfg.channels.m365_mail.client_secret_env
+                            )
+                        })?;
+                    let poller = M365MailPoller::new(
+                        db.clone(),
+                        shared_http.clone(),
+                        cfg.channels.m365_mail.clone(),
+                        secret,
+                    );
+                    let poll_sd = shutdown.clone();
+                    tasks.spawn(async move {
+                        poller
+                            .run_until_shutdown(poll_sd)
+                            .await
+                            .map(|()| "m365_mail_poller")
+                    });
+                }
+
+                // Optional Teams Bot durable outbox delivery worker (`SPEC.md` §8.1).
+                if let Some(teams_st) = teams_bot_state {
+                    let outbox_worker = TeamsOutboxWorker::new(
+                        teams_st,
+                        format!("teams-outbox-{}", uuid::Uuid::now_v7().simple()),
+                    );
+                    let ob_sd = shutdown.clone();
+                    tasks.spawn(async move {
+                        outbox_worker
+                            .run_until_shutdown(ob_sd)
+                            .await
+                            .map(|()| "teams_outbox")
+                    });
+                }
+
+                // Optional claim-based Cron scheduler (`SPEC.md` §8.1).
+                if cfg.channels.cron.enabled {
+                    let cron_worker = CronSchedulerWorker::new(
+                        db.clone(),
+                        format!("cron-{}", uuid::Uuid::now_v7().simple()),
+                        Duration::from_secs(cfg.channels.cron.tick_interval_seconds.max(1)),
+                    );
+                    let cr_sd = shutdown.clone();
+                    tasks.spawn(async move {
+                        cron_worker
+                            .run_until_shutdown(cr_sd)
+                            .await
+                            .map(|()| "cron_scheduler")
                     });
                 }
 
@@ -491,8 +655,6 @@ fn validate_configured_providers(
 }
 
 fn build_providers_from_env() -> Result<ProviderRegistry, Box<dyn std::error::Error>> {
-    // Disable HTTP redirects on credentialed provider clients so custom API-key headers
-    // (`x-api-key`, `x-goog-api-key`, `Authorization`) can never leak across origins.
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())

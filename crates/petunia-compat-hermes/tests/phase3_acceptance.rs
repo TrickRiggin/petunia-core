@@ -128,6 +128,9 @@ fn base_p3_config(max_concurrent_runs: Option<usize>) -> PetuniaConfig {
                 max_concurrent_runs,
             },
         },
+        review: Default::default(),
+        admin: Default::default(),
+        channels: Default::default(),
         mcp_packs: Vec::new(),
         roles: RolesModelConfig {
             executive: main_model.clone(),

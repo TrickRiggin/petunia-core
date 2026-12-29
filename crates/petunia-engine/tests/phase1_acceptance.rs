@@ -335,6 +335,9 @@ fn base_test_config(context_window: u64, keep_recent_tokens: u64) -> PetuniaConf
         sandbox: Default::default(),
         subagents: Default::default(),
         compat: Default::default(),
+        review: Default::default(),
+        admin: Default::default(),
+        channels: Default::default(),
         mcp_packs: Vec::new(),
         roles: RolesModelConfig {
             executive: main_model.clone(),

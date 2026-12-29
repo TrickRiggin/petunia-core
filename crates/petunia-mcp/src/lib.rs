@@ -875,6 +875,8 @@ mod tests {
 
     #[test]
     fn secret_sink_and_concurrent_secret_recording_never_drop_tokens() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let reg = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
         let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let barrier = Arc::new(std::sync::Barrier::new(2));
