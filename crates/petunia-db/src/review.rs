@@ -178,8 +178,8 @@ pub fn evidence_quotes_grounded_in_trusted_user_rows(
 }
 
 /// Strict canonical identifier check for automated `user_memory.subject_key`:
-/// lowercase ASCII slug `^[a-z0-9][a-z0-9_-]{0,47}$` (zero whitespace, newlines, brackets,
-/// colons, or prose). Prevents prompt-line forgery via `subject_key`.
+/// exact raw lowercase ASCII slug `^[a-z0-9][a-z0-9_-]{0,47}$` (zero whitespace, newlines,
+/// uppercase letters, brackets, colons, or prose). Prevents prompt-line forgery via `subject_key`.
 pub fn is_valid_memory_subject_key(key: &str) -> bool {
     let b = key.as_bytes();
     !b.is_empty()
@@ -189,22 +189,76 @@ pub fn is_valid_memory_subject_key(key: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
+/// Checks whether `slug` (or any `_`-delimited suffix of `slug`, or its ASCII-lowercased copy)
+/// triggers secret redaction. Catches both registered runtime secrets and `_`-prefixed token
+/// patterns such as `api_sk-proj-...`, `tok_ghp_...`, `my_petunia_ctx_...`, or uppercased copies.
+pub fn contains_secret_in_slug(slug: &str, secret_refs: &[&str]) -> bool {
+    let check_one = |s: &str| -> bool {
+        if redact_sensitive_text_with_secrets(s, secret_refs) != s {
+            return true;
+        }
+        for (idx, b) in s.bytes().enumerate() {
+            if b == b'_' {
+                let suffix = &s[idx + 1..];
+                if !suffix.is_empty()
+                    && redact_sensitive_text_with_secrets(suffix, secret_refs) != suffix
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if check_one(slug) {
+        return true;
+    }
+    let lower = slug.to_ascii_lowercase();
+    lower != slug && check_one(&lower)
+}
+
+/// Checks that `needle` occurs in `haystack` on non-alphanumeric word boundaries at both ends
+/// (when `needle` starts/ends with an alphanumeric character), so `"disapprove"` NEVER matches
+/// `"approve"`.
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let starts_alnum = n_bytes[0].is_ascii_alphanumeric();
+    let ends_alnum = n_bytes[n_bytes.len() - 1].is_ascii_alphanumeric();
+
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok =
+            !starts_alnum || start == 0 || !h_bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok =
+            !ends_alnum || end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
 /// Strict anti-laundering check for automated memory upserts:
-/// 1. `subject_key` MUST be a valid lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`).
+/// 1. `subject_key` MUST be an exact raw lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`).
 /// 2. Every evidence item MUST pass `evidence_quotes_grounded_in_trusted_user_rows` verbatim.
-/// 3. The proposed memory `content` itself (`>= 4` chars) MUST appear **verbatim** inside at least
-///    one verified trusted user quote.
-/// 4. Every non-empty identifier token of `subject_key` (split on `_`/`-`) MUST appear
-///    case-insensitively inside that same verified trusted user quote, so an unverified
-///    `subject_key` can NEVER smuggle a fabricated claim into active user memory!
+/// 3. The proposed memory `content` itself (`>= 4` chars) MUST appear **verbatim** on clean word
+///    boundaries inside at least one verified trusted user quote.
+/// 4. Every non-empty identifier token of `subject_key` (split on `_`/`-`) MUST appear on clean
+///    word boundaries (case-insensitively) inside that same verified trusted user quote.
 pub fn memory_entry_grounded_verbatim(
     subject_key: &str,
     content: &str,
     evidence: &[(String, String)],
     transcripts: &[(i64, String, Value)],
 ) -> bool {
-    let norm_key = subject_key.trim().to_ascii_lowercase();
-    if !is_valid_memory_subject_key(&norm_key) {
+    if !is_valid_memory_subject_key(subject_key) {
         return false;
     }
     let trimmed_content = content.trim();
@@ -214,7 +268,7 @@ pub fn memory_entry_grounded_verbatim(
     if !evidence_quotes_grounded_in_trusted_user_rows(evidence, transcripts) {
         return false;
     }
-    let key_tokens: Vec<&str> = norm_key
+    let key_tokens: Vec<&str> = subject_key
         .split(['_', '-'])
         .filter(|tok| !tok.is_empty())
         .collect();
@@ -223,11 +277,13 @@ pub fn memory_entry_grounded_verbatim(
     }
     evidence.iter().any(|(_, raw_quote)| {
         let q = raw_quote.trim();
-        if !q.contains(trimmed_content) {
+        if !contains_word_bounded(q, trimmed_content) {
             return false;
         }
         let q_lower = q.to_ascii_lowercase();
-        key_tokens.iter().all(|tok| q_lower.contains(tok))
+        key_tokens
+            .iter()
+            .all(|tok| contains_word_bounded(&q_lower, tok))
     })
 }
 
@@ -538,16 +594,18 @@ impl PetuniaDb {
 
     /// Inserts a reviewer-proposed `user_memory` row enforcing ALL anti-poisoning & anti-laundering
     /// rules directly against Postgres inside one transaction (`SPEC.md` §6.5):
-    /// 1. Verifies `requests.ingested_untrusted_external` and verifies `input.evidence` + `content`
-    ///    verbatim against `job.run_id`'s actual `user`/`steer` transcript rows (blocking evidence
-    ///    laundering where an innocuous user quote backs an unrelated claim!).
-    /// 2. If externally tainted, ungrounded, risky-flagged, or secret-scrubbed -> forces
-    ///    `trust = 'external'` and `status = 'quarantined'` (matching DB CHECK & `0004` trigger).
-    /// 3. If the run executed ANY tool call (`tool_calls` / `tool_result`) or contained any
-    ///    `<untrusted-content>` envelope -> ALWAYS quarantines (`trust = 'user', status = 'quarantined'`)
-    ///    because a tool-exposed reviewer call can be prompt-injected by tool outputs.
-    /// 4. Serializes concurrent upserts on `(user_email, lower(subject_key))` via advisory xact
-    ///    lock and NEVER overwrites or shadows existing active `confirmed` or `user` facts.
+    /// 1. Requires `input.subject_key` raw (zero pre-trimming or case-folding) to match strict
+    ///    lowercase ASCII slug `^[a-z0-9][a-z0-9_-]{0,47}$`, rejecting invalid keys without echo.
+    /// 2. Detects secrets across BOTH `subject_key` (including `_`-delimited secret prefixes) and
+    ///    `content`, scrubbing secret-bearing keys to `"redacted_subject"` with `"secrets"` flag.
+    /// 3. Verifies `requests.ingested_untrusted_external` and checks quote/entry grounding verbatim
+    ///    on clean word boundaries against `job.run_id`'s actual `user`/`steer` transcript rows.
+    /// 4. **Always lands automated reviewer memories in `status = 'quarantined'`** (never
+    ///    auto-activating into system prompts without explicit admin/human promotion):
+    ///    - `trust = 'external'` when secret-redacted, externally tainted/ungrounded, or risky-flagged.
+    ///    - `trust = 'user'` when cleanly grounded on an internal run (recording exact
+    ///      `quarantine_reason`: `tool_exposed_run`, `untrusted_envelope_in_run`,
+    ///      `protected_subject_exists`, or `reviewer_requires_confirmation`).
     pub async fn apply_review_memory_upsert(
         &self,
         job: &ClaimedReviewJob,
@@ -555,34 +613,31 @@ impl PetuniaDb {
     ) -> Result<(Uuid, String, String), DbError> {
         let db_secrets = self.redaction_secrets();
         let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
-        let raw_subject = input.subject_key.trim();
-        let raw_content = input.content.trim();
-        let norm_raw_subject = raw_subject.to_ascii_lowercase();
-        // Reject arbitrary prose, newlines, brackets, or overlong keys outright (never echoing raw text).
-        if !is_valid_memory_subject_key(&norm_raw_subject) {
+        // Validate raw `subject_key` BEFORE any trimming or lowercasing (never echoing raw input).
+        let raw_subject = input.subject_key.as_str();
+        if !is_valid_memory_subject_key(raw_subject) {
             return Err(DbError::InvalidData(
                 "memory_upsert subject_key must match ^[a-z0-9][a-z0-9_-]{0,47}$".into(),
             ));
         }
-        let scrubbed_raw_subject = redact_sensitive_text_with_secrets(raw_subject, &refs);
+        let raw_content = input.content.trim();
         let safe_content = redact_sensitive_text_with_secrets(raw_content, &refs);
         if safe_content.is_empty() {
             return Err(DbError::InvalidData(
                 "memory_upsert requires non-empty subject_key and content".into(),
             ));
         }
-        let subject_had_secret = scrubbed_raw_subject != raw_subject;
-        let scrubbed_secret = subject_had_secret || safe_content != raw_content;
+        let subject_had_secret = contains_secret_in_slug(raw_subject, &refs);
+        let content_had_secret = safe_content != raw_content;
+        let scrubbed_secret = subject_had_secret || content_had_secret;
         let safe_subject = if subject_had_secret {
             "redacted_subject".to_string()
         } else {
-            norm_raw_subject
+            raw_subject.to_string()
         };
 
         let mut tx = self.pool.begin().await?;
-        // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`
-        // so one cleanly becomes `active` and any concurrent duplicate is quarantined (never
-        // creating duplicate active rows or crashing on `idx_user_memory_active_subject`).
+        // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`.
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtext('petunia_mem:' || $1), hashtext(lower($2)))",
         )
@@ -629,8 +684,20 @@ impl PetuniaDb {
 
         let has_untrusted_envelope_in_run = transcripts_contain_untrusted_content(&tx_transcripts);
         let ev_pairs = parse_evidence_pairs(&input.evidence);
-        let entry_verbatim_grounded =
-            memory_entry_grounded_verbatim(&safe_subject, &safe_content, &ev_pairs, &tx_transcripts);
+        let redacted_ev_pairs: Vec<(String, String)> = ev_pairs
+            .iter()
+            .map(|(s, q)| (s.clone(), redact_sensitive_text_with_secrets(q, &refs)))
+            .collect();
+        let quotes_grounded = evidence_quotes_grounded_in_trusted_user_rows(&ev_pairs, &tx_transcripts)
+            || evidence_quotes_grounded_in_trusted_user_rows(&redacted_ev_pairs, &tx_transcripts);
+        // When a secret was redacted from subject_key/content, evaluate quote grounding BEFORE
+        // redaction substitution so a grounded secret gets exact `secret_redacted` provenance
+        // instead of a spurious `external_evidence` label.
+        let entry_verbatim_grounded = if scrubbed_secret {
+            quotes_grounded
+        } else {
+            memory_entry_grounded_verbatim(raw_subject, raw_content, &ev_pairs, &tx_transcripts)
+        };
 
         let mut merged_flags = input.risk_flags.clone();
         if scrubbed_secret && !merged_flags.iter().any(|f| f == "secrets") {
@@ -653,8 +720,7 @@ impl PetuniaDb {
             )
         });
 
-        // Refuse to overwrite or shadow an existing active `confirmed` OR `user` fact with an
-        // automated review upsert (`SPEC.md` §6.5); quarantine instead for visibility.
+        // Check whether an existing active `confirmed` OR `user` fact owns this subject (`SPEC.md` §6.5).
         let has_protected_fact: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM user_memory
@@ -669,21 +735,23 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        let (final_trust, final_status, quarantine_reason): (&str, &str, Option<&str>) =
-            if external_taint {
-                ("external", "quarantined", Some("external_or_ungrounded_evidence"))
-            } else if scrubbed_secret {
-                ("external", "quarantined", Some("secret_redacted"))
+        // Automated reviewer memory NEVER auto-activates into system prompts — every entry lands
+        // in `status = 'quarantined'` awaiting explicit human/admin confirmation.
+        let (final_trust, final_status, quarantine_reason): (&str, &str, &str) =
+            if scrubbed_secret {
+                ("external", "quarantined", "secret_redacted")
+            } else if external_taint {
+                ("external", "quarantined", "external_or_ungrounded_evidence")
             } else if has_risky_flag {
-                ("external", "quarantined", Some("risk_flag_triggered"))
+                ("external", "quarantined", "risk_flag_triggered")
             } else if has_tool_exposure {
-                ("user", "quarantined", Some("tool_exposed_run"))
+                ("user", "quarantined", "tool_exposed_run")
             } else if has_untrusted_envelope_in_run {
-                ("user", "quarantined", Some("untrusted_envelope_in_run"))
+                ("user", "quarantined", "untrusted_envelope_in_run")
             } else if has_protected_fact {
-                ("user", "quarantined", Some("protected_subject_exists"))
+                ("user", "quarantined", "protected_subject_exists")
             } else {
-                ("user", "active", None)
+                ("user", "quarantined", "reviewer_requires_confirmation")
             };
 
         let provenance = sanitize_safe_output_with_secrets(
@@ -717,44 +785,6 @@ impl PetuniaDb {
         .bind(job.run_id)
         .execute(&mut *tx)
         .await?;
-
-        if final_status == "active" {
-            // Refresh idle conversations immediately; defer running conversations until between runs!
-            sqlx::query(
-                "UPDATE conversations
-                 SET prompt_epoch = prompt_epoch + 1,
-                     frozen_system_hash = NULL,
-                     frozen_request_shape = NULL,
-                     frozen_tool_contract_hash = NULL,
-                     frozen_memory_snapshot = NULL,
-                     frozen_skills_index = NULL,
-                     updated_at = clock_timestamp()
-                 WHERE user_email = $1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM runs r
-                       WHERE r.conversation_id = conversations.conversation_id
-                         AND r.status = 'running'
-                   )",
-            )
-            .bind(&job.user_email)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "UPDATE conversations
-                 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{prefix_refresh_pending}', 'true'::jsonb),
-                     updated_at = clock_timestamp()
-                 WHERE user_email = $1
-                   AND EXISTS (
-                       SELECT 1 FROM runs r
-                       WHERE r.conversation_id = conversations.conversation_id
-                         AND r.status = 'running'
-                   )",
-            )
-            .bind(&job.user_email)
-            .execute(&mut *tx)
-            .await?;
-        }
 
         tx.commit().await?;
         Ok((memory_id, final_trust.to_string(), final_status.to_string()))
@@ -796,32 +826,17 @@ impl PetuniaDb {
             )));
         }
 
-        let (new_id, new_trust, new_status) = self
-            .apply_review_memory_upsert(
-                job,
-                &ReviewMemoryUpsertInput {
-                    subject_key: input.subject_key.clone(),
-                    content: input.content.clone(),
-                    external_evidence: input.external_evidence,
-                    evidence: input.evidence.clone(),
-                    risk_flags: input.risk_flags.clone(),
-                },
-            )
-            .await?;
-
-        if new_status == "active" {
-            sqlx::query(
-                "UPDATE user_memory
-                 SET status = 'superseded', superseded_by = $2
-                 WHERE memory_id = $1 AND user_email = $3 AND trust = 'external'",
-            )
-            .bind(input.supersedes_memory_id)
-            .bind(new_id)
-            .bind(&job.user_email)
-            .execute(&self.pool)
-            .await?;
-        }
-        Ok((new_id, new_trust, new_status))
+        self.apply_review_memory_upsert(
+            job,
+            &ReviewMemoryUpsertInput {
+                subject_key: input.subject_key.clone(),
+                content: input.content.clone(),
+                external_evidence: input.external_evidence,
+                evidence: input.evidence.clone(),
+                risk_flags: input.risk_flags.clone(),
+            },
+        )
+        .await
     }
 
     /// Inserts a `pending` `skill_proposals` row (`user` or `company` scope).
