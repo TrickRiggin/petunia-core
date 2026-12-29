@@ -177,16 +177,36 @@ pub fn evidence_quotes_grounded_in_trusted_user_rows(
     true
 }
 
+/// Strict canonical identifier check for automated `user_memory.subject_key`:
+/// lowercase ASCII slug `^[a-z0-9][a-z0-9_-]{0,47}$` (zero whitespace, newlines, brackets,
+/// colons, or prose). Prevents prompt-line forgery via `subject_key`.
+pub fn is_valid_memory_subject_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    !b.is_empty()
+        && b.len() <= 48
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
 /// Strict anti-laundering check for automated memory upserts:
-/// 1. Every evidence item MUST pass `evidence_quotes_grounded_in_trusted_user_rows` verbatim.
-/// 2. The proposed memory `content` itself (`>= 4` chars) MUST appear **verbatim** inside at least
-///    one verified trusted user quote — blocking an influenced reviewer from attaching an
-///    innocuous real user quote to an unrelated or fabricated claim!
-pub fn memory_content_grounded_verbatim(
+/// 1. `subject_key` MUST be a valid lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`).
+/// 2. Every evidence item MUST pass `evidence_quotes_grounded_in_trusted_user_rows` verbatim.
+/// 3. The proposed memory `content` itself (`>= 4` chars) MUST appear **verbatim** inside at least
+///    one verified trusted user quote.
+/// 4. Every non-empty identifier token of `subject_key` (split on `_`/`-`) MUST appear
+///    case-insensitively inside that same verified trusted user quote, so an unverified
+///    `subject_key` can NEVER smuggle a fabricated claim into active user memory!
+pub fn memory_entry_grounded_verbatim(
+    subject_key: &str,
     content: &str,
     evidence: &[(String, String)],
     transcripts: &[(i64, String, Value)],
 ) -> bool {
+    let norm_key = subject_key.trim().to_ascii_lowercase();
+    if !is_valid_memory_subject_key(&norm_key) {
+        return false;
+    }
     let trimmed_content = content.trim();
     if trimmed_content.chars().count() < 4 {
         return false;
@@ -194,9 +214,21 @@ pub fn memory_content_grounded_verbatim(
     if !evidence_quotes_grounded_in_trusted_user_rows(evidence, transcripts) {
         return false;
     }
-    evidence
-        .iter()
-        .any(|(_, raw_quote)| raw_quote.trim().contains(trimmed_content))
+    let key_tokens: Vec<&str> = norm_key
+        .split(['_', '-'])
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if key_tokens.is_empty() {
+        return false;
+    }
+    evidence.iter().any(|(_, raw_quote)| {
+        let q = raw_quote.trim();
+        if !q.contains(trimmed_content) {
+            return false;
+        }
+        let q_lower = q.to_ascii_lowercase();
+        key_tokens.iter().all(|tok| q_lower.contains(tok))
+    })
 }
 
 /// Returns true if any transcript row on the run contains `tool_result` or an `<untrusted-content>`
@@ -525,14 +557,27 @@ impl PetuniaDb {
         let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         let raw_subject = input.subject_key.trim();
         let raw_content = input.content.trim();
-        let safe_subject = redact_sensitive_text_with_secrets(raw_subject, &refs);
+        let norm_raw_subject = raw_subject.to_ascii_lowercase();
+        // Reject arbitrary prose, newlines, brackets, or overlong keys outright (never echoing raw text).
+        if !is_valid_memory_subject_key(&norm_raw_subject) {
+            return Err(DbError::InvalidData(
+                "memory_upsert subject_key must match ^[a-z0-9][a-z0-9_-]{0,47}$".into(),
+            ));
+        }
+        let scrubbed_raw_subject = redact_sensitive_text_with_secrets(raw_subject, &refs);
         let safe_content = redact_sensitive_text_with_secrets(raw_content, &refs);
-        if safe_subject.is_empty() || safe_content.is_empty() {
+        if safe_content.is_empty() {
             return Err(DbError::InvalidData(
                 "memory_upsert requires non-empty subject_key and content".into(),
             ));
         }
-        let scrubbed_secret = safe_subject != raw_subject || safe_content != raw_content;
+        let subject_had_secret = scrubbed_raw_subject != raw_subject;
+        let scrubbed_secret = subject_had_secret || safe_content != raw_content;
+        let safe_subject = if subject_had_secret {
+            "redacted_subject".to_string()
+        } else {
+            norm_raw_subject
+        };
 
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`
@@ -584,8 +629,8 @@ impl PetuniaDb {
 
         let has_untrusted_envelope_in_run = transcripts_contain_untrusted_content(&tx_transcripts);
         let ev_pairs = parse_evidence_pairs(&input.evidence);
-        let content_verbatim_grounded =
-            memory_content_grounded_verbatim(&safe_content, &ev_pairs, &tx_transcripts);
+        let entry_verbatim_grounded =
+            memory_entry_grounded_verbatim(&safe_subject, &safe_content, &ev_pairs, &tx_transcripts);
 
         let mut merged_flags = input.risk_flags.clone();
         if scrubbed_secret && !merged_flags.iter().any(|f| f == "secrets") {
@@ -594,21 +639,19 @@ impl PetuniaDb {
         let external_taint = job.ingested_untrusted_external
             || run_is_external
             || input.external_evidence
-            || !content_verbatim_grounded;
+            || !entry_verbatim_grounded;
         if external_taint && !merged_flags.iter().any(|f| f == "external_evidence") {
             merged_flags.push("external_evidence".to_string());
         }
         merged_flags.sort();
         merged_flags.dedup();
 
-        let tainted = external_taint
-            || scrubbed_secret
-            || merged_flags.iter().any(|f| {
-                matches!(
-                    f.as_str(),
-                    "external_evidence" | "injection_attempt" | "directive_language" | "secrets"
-                )
-            });
+        let has_risky_flag = merged_flags.iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "external_evidence" | "injection_attempt" | "directive_language" | "secrets"
+            )
+        });
 
         // Refuse to overwrite or shadow an existing active `confirmed` OR `user` fact with an
         // automated review upsert (`SPEC.md` §6.5); quarantine instead for visibility.
@@ -627,8 +670,12 @@ impl PetuniaDb {
         .await?;
 
         let (final_trust, final_status, quarantine_reason): (&str, &str, Option<&str>) =
-            if tainted {
-                ("external", "quarantined", Some("tainted_or_ungrounded_evidence"))
+            if external_taint {
+                ("external", "quarantined", Some("external_or_ungrounded_evidence"))
+            } else if scrubbed_secret {
+                ("external", "quarantined", Some("secret_redacted"))
+            } else if has_risky_flag {
+                ("external", "quarantined", Some("risk_flag_triggered"))
             } else if has_tool_exposure {
                 ("user", "quarantined", Some("tool_exposed_run"))
             } else if has_untrusted_envelope_in_run {
@@ -646,7 +693,7 @@ impl PetuniaDb {
                 "request_id": job.request_id,
                 "external_evidence": external_taint,
                 "tool_exposed_run": has_tool_exposure,
-                "content_verbatim_grounded": content_verbatim_grounded,
+                "entry_verbatim_grounded": entry_verbatim_grounded,
                 "quarantine_reason": quarantine_reason,
                 "evidence": input.evidence,
                 "risk_flags": merged_flags,

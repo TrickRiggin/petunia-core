@@ -112,10 +112,20 @@ pub async fn assemble_or_load_prefix(
         let memories = db.list_active_user_memory(scope).await?;
         let mut mem_lines = Vec::with_capacity(memories.len());
         for m in memories {
-            mem_lines.push(format!(
-                "- [{}] ({}): {}",
-                m.subject_key, m.trust, m.content
-            ));
+            let safe_key: String = m
+                .subject_key
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(64)
+                .collect();
+            let safe_content = m.content.replace(['\r', '\n'], " ");
+            mem_lines.push(format!("- [{}] ({}): {}", safe_key, m.trust, safe_content));
         }
         let mem_snapshot = if mem_lines.is_empty() {
             String::new()
