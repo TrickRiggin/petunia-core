@@ -11,6 +11,226 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+fn collect_plain_text_parts(content: &Value, parts: &mut Vec<String>) {
+    match content {
+        Value::String(s) => parts.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(s) => parts.push(s.clone()),
+                    Value::Object(obj) => {
+                        let ty = obj.get("type").and_then(Value::as_str);
+                        if matches!(ty, None | Some("text"))
+                            && let Some(t) = obj.get("text").and_then(Value::as_str)
+                        {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(obj) => {
+            let ty = obj.get("type").and_then(Value::as_str);
+            if matches!(ty, None | Some("text")) {
+                if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                    parts.push(s.to_string());
+                }
+                if let Some(s) = obj.get("message").and_then(Value::as_str) {
+                    parts.push(s.to_string());
+                }
+            }
+            if let Some(blocks) = obj.get("blocks").and_then(Value::as_array) {
+                for b in blocks {
+                    collect_plain_text_parts(b, parts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts ONLY genuine human text payloads from canonical transcript rows (`Vec<ContentBlock>`,
+/// legacy string, or `{text, message, blocks}` objects). NEVER falls back to serialized JSON so
+/// JSON metadata keys like `"type":"text"` can never satisfy evidence grounding.
+pub fn extract_transcript_plain_text(content: &Value) -> String {
+    let mut parts = Vec::new();
+    collect_plain_text_parts(content, &mut parts);
+    parts.join("\n")
+}
+
+/// Finds the start byte offset of `<` followed by optional ASCII whitespace and
+/// `untrusted-content` (followed by EOF, whitespace, `>`, or `/`) in an ASCII-lowercased string.
+pub fn find_untrusted_open(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let tag = b"untrusted-content";
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(tag) {
+                let after = j + tag.len();
+                if after == bytes.len()
+                    || bytes[after].is_ascii_whitespace()
+                    || bytes[after] == b'>'
+                    || bytes[after] == b'/'
+                {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the end byte offset (immediately after `>`) of `</` + optional whitespace +
+/// `untrusted-content` + optional whitespace + `>` in an ASCII-lowercased string.
+pub fn find_untrusted_close_end(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let tag = b"untrusted-content";
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(tag) {
+                let mut k = j + tag.len();
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'>' {
+                    return Some(k + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn has_untrusted_envelope(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    find_untrusted_open(&lower, 0).is_some() || find_untrusted_close_end(&lower, 0).is_some()
+}
+
+pub fn strip_untrusted_envelopes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    // `to_ascii_lowercase` preserves exact UTF-8 byte offsets 1:1.
+    let lower = raw.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(start) = find_untrusted_open(&lower, pos) {
+        out.push_str(&raw[pos..start]);
+        if let Some(end_after) = find_untrusted_close_end(&lower, start) {
+            pos = end_after;
+        } else {
+            return out;
+        }
+    }
+    out.push_str(&raw[pos..]);
+    out
+}
+
+pub fn parse_transcript_seq_ref(source_ref: &str) -> Option<i64> {
+    let s = source_ref.trim().to_ascii_lowercase();
+    let rest = s
+        .strip_prefix("transcript:seq=")
+        .or_else(|| s.strip_prefix("seq="))?;
+    rest.trim().parse::<i64>().ok()
+}
+
+/// Verifies that every `(source_ref, quote)` pair resolves to a real `role IN ('user', 'steer')`
+/// transcript row on this run whose plain text (outside any `<untrusted-content>` envelope)
+/// contains `quote` verbatim.
+pub fn evidence_quotes_grounded_in_trusted_user_rows(
+    evidence: &[(String, String)],
+    transcripts: &[(i64, String, Value)],
+) -> bool {
+    if evidence.is_empty() {
+        return false;
+    }
+    for (source_ref, raw_quote) in evidence {
+        let Some(seq) = parse_transcript_seq_ref(source_ref) else {
+            return false;
+        };
+        let Some((_, role, content)) = transcripts.iter().find(|(s, _, _)| *s == seq) else {
+            return false;
+        };
+        if !matches!(role.as_str(), "user" | "steer") {
+            return false;
+        }
+        let quote = raw_quote.trim();
+        if quote.chars().count() < 4 {
+            return false;
+        }
+        let plain = extract_transcript_plain_text(content);
+        let trusted_only = strip_untrusted_envelopes(&plain);
+        if !trusted_only.contains(quote) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strict anti-laundering check for automated memory upserts:
+/// 1. Every evidence item MUST pass `evidence_quotes_grounded_in_trusted_user_rows` verbatim.
+/// 2. The proposed memory `content` itself (`>= 4` chars) MUST appear **verbatim** inside at least
+///    one verified trusted user quote — blocking an influenced reviewer from attaching an
+///    innocuous real user quote to an unrelated or fabricated claim!
+pub fn memory_content_grounded_verbatim(
+    content: &str,
+    evidence: &[(String, String)],
+    transcripts: &[(i64, String, Value)],
+) -> bool {
+    let trimmed_content = content.trim();
+    if trimmed_content.chars().count() < 4 {
+        return false;
+    }
+    if !evidence_quotes_grounded_in_trusted_user_rows(evidence, transcripts) {
+        return false;
+    }
+    evidence
+        .iter()
+        .any(|(_, raw_quote)| raw_quote.trim().contains(trimmed_content))
+}
+
+/// Returns true if any transcript row on the run contains `tool_result` or an `<untrusted-content>`
+/// envelope (meaning a single-pass reviewer context was exposed to untrusted external/tool data).
+pub fn transcripts_contain_untrusted_content(transcripts: &[(i64, String, Value)]) -> bool {
+    transcripts.iter().any(|(_, role, content)| {
+        if role == "tool_result" {
+            return true;
+        }
+        let plain = extract_transcript_plain_text(content);
+        if has_untrusted_envelope(&plain) {
+            return true;
+        }
+        !matches!(role.as_str(), "user" | "steer") && has_untrusted_envelope(&content.to_string())
+    })
+}
+
+fn parse_evidence_pairs(evidence: &Value) -> Vec<(String, String)> {
+    let Some(arr) = evidence.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(src) = item.get("source_ref").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let Some(q) = item.get("quote").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        out.push((src.to_string(), q.to_string()));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct ClaimedReviewJob {
     pub review_job_id: Uuid,
@@ -284,11 +504,18 @@ impl PetuniaDb {
         Ok((transcripts, tool_calls))
     }
 
-    /// Inserts a reviewer-proposed `user_memory` row enforcing ALL anti-poisoning rules:
-    /// - If `job.ingested_untrusted_external` OR `input.external_evidence` OR any risky flag
-    ///   (`external_evidence`, `injection_attempt`, `directive_language`, `secrets`), forces
-    ///   `trust = 'external'` and `status = 'quarantined'` (matching DB CHECK & trigger).
-    /// - Never overwrites existing `user` or `confirmed` memory rows!
+    /// Inserts a reviewer-proposed `user_memory` row enforcing ALL anti-poisoning & anti-laundering
+    /// rules directly against Postgres inside one transaction (`SPEC.md` §6.5):
+    /// 1. Verifies `requests.ingested_untrusted_external` and verifies `input.evidence` + `content`
+    ///    verbatim against `job.run_id`'s actual `user`/`steer` transcript rows (blocking evidence
+    ///    laundering where an innocuous user quote backs an unrelated claim!).
+    /// 2. If externally tainted, ungrounded, risky-flagged, or secret-scrubbed -> forces
+    ///    `trust = 'external'` and `status = 'quarantined'` (matching DB CHECK & `0004` trigger).
+    /// 3. If the run executed ANY tool call (`tool_calls` / `tool_result`) or contained any
+    ///    `<untrusted-content>` envelope -> ALWAYS quarantines (`trust = 'user', status = 'quarantined'`)
+    ///    because a tool-exposed reviewer call can be prompt-injected by tool outputs.
+    /// 4. Serializes concurrent upserts on `(user_email, lower(subject_key))` via advisory xact
+    ///    lock and NEVER overwrites or shadows existing active `confirmed` or `user` facts.
     pub async fn apply_review_memory_upsert(
         &self,
         job: &ClaimedReviewJob,
@@ -296,30 +523,16 @@ impl PetuniaDb {
     ) -> Result<(Uuid, String, String), DbError> {
         let db_secrets = self.redaction_secrets();
         let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
-        let safe_subject = redact_sensitive_text_with_secrets(input.subject_key.trim(), &refs);
-        let safe_content = redact_sensitive_text_with_secrets(input.content.trim(), &refs);
+        let raw_subject = input.subject_key.trim();
+        let raw_content = input.content.trim();
+        let safe_subject = redact_sensitive_text_with_secrets(raw_subject, &refs);
+        let safe_content = redact_sensitive_text_with_secrets(raw_content, &refs);
         if safe_subject.is_empty() || safe_content.is_empty() {
             return Err(DbError::InvalidData(
                 "memory_upsert requires non-empty subject_key and content".into(),
             ));
         }
-
-        let tainted = job.ingested_untrusted_external
-            || input.external_evidence
-            || input.risk_flags.iter().any(|f| {
-                matches!(
-                    f.as_str(),
-                    "external_evidence" | "injection_attempt" | "directive_language" | "secrets"
-                )
-            });
-
-        // Automated reviewer memory without external taint still starts as `user` or quarantined
-        // when risky; when tainted it MUST be `trust = 'external', status = 'quarantined'`!
-        let (trust, status) = if tainted {
-            ("external", "quarantined")
-        } else {
-            ("user", "active")
-        };
+        let scrubbed_secret = safe_subject != raw_subject || safe_content != raw_content;
 
         let mut tx = self.pool.begin().await?;
         // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`
@@ -332,6 +545,70 @@ impl PetuniaDb {
         .bind(&safe_subject)
         .execute(&mut *tx)
         .await?;
+
+        // Load authoritative external-taint flag, tool-exposure state, and run transcripts directly
+        // inside this transaction so neither callers nor a tool-influenced reviewer can bypass checks.
+        let run_is_external: bool = sqlx::query_scalar(
+            "SELECT COALESCE(req.ingested_untrusted_external, true)
+             FROM runs r
+             JOIN requests req ON req.request_id = r.request_id
+             WHERE r.run_id = $1 AND r.user_email = $2",
+        )
+        .bind(job.run_id)
+        .bind(&job.user_email)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(true);
+
+        let has_tool_exposure: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tool_calls WHERE run_id = $1)
+                 OR EXISTS (SELECT 1 FROM transcripts WHERE run_id = $1 AND role = 'tool_result')",
+        )
+        .bind(job.run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let tx_transcript_rows = sqlx::query(
+            "SELECT seq, role, content
+             FROM transcripts
+             WHERE run_id = $1
+             ORDER BY seq ASC",
+        )
+        .bind(job.run_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let tx_transcripts: Vec<(i64, String, Value)> = tx_transcript_rows
+            .into_iter()
+            .map(|r| (r.get("seq"), r.get("role"), r.get("content")))
+            .collect();
+
+        let has_untrusted_envelope_in_run = transcripts_contain_untrusted_content(&tx_transcripts);
+        let ev_pairs = parse_evidence_pairs(&input.evidence);
+        let content_verbatim_grounded =
+            memory_content_grounded_verbatim(&safe_content, &ev_pairs, &tx_transcripts);
+
+        let mut merged_flags = input.risk_flags.clone();
+        if scrubbed_secret && !merged_flags.iter().any(|f| f == "secrets") {
+            merged_flags.push("secrets".to_string());
+        }
+        let external_taint = job.ingested_untrusted_external
+            || run_is_external
+            || input.external_evidence
+            || !content_verbatim_grounded;
+        if external_taint && !merged_flags.iter().any(|f| f == "external_evidence") {
+            merged_flags.push("external_evidence".to_string());
+        }
+        merged_flags.sort();
+        merged_flags.dedup();
+
+        let tainted = external_taint
+            || scrubbed_secret
+            || merged_flags.iter().any(|f| {
+                matches!(
+                    f.as_str(),
+                    "external_evidence" | "injection_attempt" | "directive_language" | "secrets"
+                )
+            });
 
         // Refuse to overwrite or shadow an existing active `confirmed` OR `user` fact with an
         // automated review upsert (`SPEC.md` §6.5); quarantine instead for visibility.
@@ -349,21 +626,30 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
 
-        let (final_trust, final_status) = if has_protected_fact {
-            // Never overwrite or shadow a confirmed/user fact with active automated memory!
-            (if tainted { "external" } else { "user" }, "quarantined")
-        } else {
-            (trust, status)
-        };
+        let (final_trust, final_status, quarantine_reason): (&str, &str, Option<&str>) =
+            if tainted {
+                ("external", "quarantined", Some("tainted_or_ungrounded_evidence"))
+            } else if has_tool_exposure {
+                ("user", "quarantined", Some("tool_exposed_run"))
+            } else if has_untrusted_envelope_in_run {
+                ("user", "quarantined", Some("untrusted_envelope_in_run"))
+            } else if has_protected_fact {
+                ("user", "quarantined", Some("protected_subject_exists"))
+            } else {
+                ("user", "active", None)
+            };
 
         let provenance = sanitize_safe_output_with_secrets(
             &json!({
                 "origin": "reviewer_auto",
                 "run_id": job.run_id,
                 "request_id": job.request_id,
-                "external_evidence": job.ingested_untrusted_external || input.external_evidence,
+                "external_evidence": external_taint,
+                "tool_exposed_run": has_tool_exposure,
+                "content_verbatim_grounded": content_verbatim_grounded,
+                "quarantine_reason": quarantine_reason,
                 "evidence": input.evidence,
-                "risk_flags": input.risk_flags,
+                "risk_flags": merged_flags,
             }),
             &refs,
         );
