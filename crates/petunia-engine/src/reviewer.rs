@@ -1008,7 +1008,23 @@ mod tests {
         assert!(!ext_exact_red);
         assert_eq!(flags_exact_red, vec!["secrets".to_string()]);
 
-        // 10. Exact verbatim multi-line + quoted human text with grounded slug subject_key MUST pass!
+        // 10. Whitespace-padded quote NOT verbatim in stored transcript MUST fail grounding!
+        let padded_ev = vec![ReviewEvidence {
+            source_ref: "transcript:seq=1".into(),
+            quote: " My alias is \"ops-lead\". ".into(),
+        }];
+        let (ext_pad, flags_pad) = detect_review_risk_flags_grounded_with_memory_content(
+            false,
+            Some(("ops_lead_alias", "My alias is \"ops-lead\".")),
+            &["ops_lead_alias", "My alias is \"ops-lead\"."],
+            &padded_ev,
+            &transcripts,
+            &[],
+        );
+        assert!(ext_pad);
+        assert!(flags_pad.contains(&"external_evidence".to_string()));
+
+        // 11. Exact verbatim multi-line + quoted human text with grounded slug subject_key MUST pass!
         let (ext4, flags4) = detect_review_risk_flags_grounded_with_memory_content(
             false,
             Some(("ops_lead_alias", "My alias is \"ops-lead\".")),

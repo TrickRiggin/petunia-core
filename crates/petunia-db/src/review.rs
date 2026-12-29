@@ -164,13 +164,13 @@ pub fn evidence_quotes_grounded_in_trusted_user_rows(
         if !matches!(role.as_str(), "user" | "steer") {
             return false;
         }
-        let quote = raw_quote.trim();
-        if quote.chars().count() < 4 {
+        if raw_quote.trim().chars().count() < 4 {
             return false;
         }
         let plain = extract_transcript_plain_text(content);
         let trusted_only = strip_untrusted_envelopes(&plain);
-        if !trusted_only.contains(quote) {
+        // Require the exact raw quote verbatim (zero leading/trailing whitespace trimming).
+        if !trusted_only.contains(raw_quote.as_str()) {
             return false;
         }
     }
@@ -276,11 +276,10 @@ pub fn memory_entry_grounded_verbatim(
         return false;
     }
     evidence.iter().any(|(_, raw_quote)| {
-        let q = raw_quote.trim();
-        if !contains_word_bounded(q, trimmed_content) {
+        if !contains_word_bounded(raw_quote, trimmed_content) {
             return false;
         }
-        let q_lower = q.to_ascii_lowercase();
+        let q_lower = raw_quote.to_ascii_lowercase();
         key_tokens
             .iter()
             .all(|tok| contains_word_bounded(&q_lower, tok))

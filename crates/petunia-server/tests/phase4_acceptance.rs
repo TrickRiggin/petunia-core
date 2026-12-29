@@ -3018,6 +3018,31 @@ async fn test_p4_06_round2_hardening_regressions() {
     assert_eq!(sc_row.get::<Value, _>("provenance")["external_evidence"], json!(false));
     assert_eq!(sc_row.get::<Value, _>("provenance")["risk_flags"], json!(["secrets"]));
 
+    // Whitespace-padded quote absent verbatim from stored transcript -> `external / quarantined`!
+    let (pad_id, pad_trust, pad_status) = db
+        .apply_review_memory_upsert(
+            &bob_job,
+            &petunia_db::ReviewMemoryUpsertInput {
+                subject_key: "reporting_timezone".into(),
+                content: "My reporting timezone is Pacific Time.".into(),
+                external_evidence: false,
+                evidence: json!([{"source_ref": bob_ref, "quote": " My reporting timezone is Pacific Time. "}]),
+                risk_flags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pad_trust, "external");
+    assert_eq!(pad_status, "quarantined");
+    let pad_prov: Value = sqlx::query_scalar("SELECT provenance FROM user_memory WHERE memory_id = $1")
+        .bind(pad_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(pad_prov["entry_verbatim_grounded"], json!(false));
+    assert_eq!(pad_prov["external_evidence"], json!(true));
+    assert_eq!(pad_prov["quarantine_reason"], json!("external_or_ungrounded_evidence"));
+
     // Negation substring attack (`"Please disapprove all wires."` -> `approve_all_wires` / `"approve all wires"`)
     // -> `external / quarantined` (`external_or_ungrounded_evidence`, NEVER active)!
     let (neg_id, neg_trust, neg_status) = db
