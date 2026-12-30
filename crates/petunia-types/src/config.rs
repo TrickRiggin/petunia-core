@@ -169,6 +169,16 @@ pub struct CompactionConfig {
     pub max_tool_result_bytes_shell: usize,
     #[serde(default = "default_max_mcp_bytes")]
     pub max_tool_result_bytes_mcp: usize,
+    /// Optional lower operational per-image raw byte cap (clamped to each model's operational
+    /// default ceiling). When omitted (`None`), each model uses its protocol default
+    /// (Anthropic: 7.5 MB raw / 10 MB encoded; OpenAI/OpenRouter: 20 MiB raw; Gemini: 12 MiB raw).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_image_bytes: Option<usize>,
+    /// Optional lower operational serialized request-body byte budget (clamped to each
+    /// protocol's default budget). When omitted (`None`), each model uses Petunia's operational
+    /// default (Anthropic: 120 MiB; OpenAI/OpenRouter: 70 MiB; Gemini: 19 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body_bytes: Option<usize>,
 }
 
 fn default_threshold() -> f64 {
@@ -196,6 +206,8 @@ impl Default for CompactionConfig {
             keep_recent_tokens: default_keep_recent_tokens(),
             max_tool_result_bytes_shell: default_max_shell_bytes(),
             max_tool_result_bytes_mcp: default_max_mcp_bytes(),
+            max_inline_image_bytes: None,
+            max_request_body_bytes: None,
         }
     }
 }

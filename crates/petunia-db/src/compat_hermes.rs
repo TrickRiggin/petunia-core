@@ -3,8 +3,8 @@
 use crate::{DbError, PetuniaDb, CHANNEL_RUNS, CHANNEL_SIGNALS};
 use petunia_types::{
     canonical_json_sha256, normalize_email, redact_sensitive_text_with_secrets,
-    sanitize_safe_output_with_secrets, sandbox_profile_for_email, Authority, RequestStatus,
-    RunStatus, SignalType, UserStatus,
+    sanitize_safe_output_with_secrets, sandbox_profile_for_email, Authority, ContentBlock,
+    RequestStatus, RunStatus, SignalType, UserStatus,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub struct SubmitCompatHermesRunInput<'a> {
     pub idempotency_key: &'a str,
     pub payload_sha256: &'a str,
     pub input_text: &'a str,
+    pub initial_blocks: Option<&'a [ContentBlock]>,
+    pub validated_blocks: Option<&'a petunia_types::ValidatedUserBlocks>,
     pub session_id: &'a str,
     pub session_key: &'a str,
     pub max_concurrent_runs: Option<usize>,
@@ -167,6 +169,121 @@ impl PetuniaDb {
         Ok(())
     }
 
+    /// Lightweight index-only check for whether `(profile, idempotency_key)` already has a
+    /// recorded compat admission (used by HTTP admission to allow idempotent retries even after
+    /// switching to a provider with a smaller request budget — C2).
+    pub async fn has_compat_hermes_idempotency_key(
+        &self,
+        profile: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, DbError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM compat_hermes_runs
+                 WHERE profile = $1 AND idempotency_key = $2
+             )",
+        )
+        .bind(profile)
+        .bind(idempotency_key)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(exists)
+    }
+
+    /// Checks whether an authenticated `(profile, idempotency_key)` already exists and compares
+    /// `payload_sha256` BEFORE new-run provider validation runs (C2), so identical retries of a
+    /// previously admitted run (e.g. an OpenAI GIF retried after switching to Gemini) still
+    /// replay the existing run instead of failing with HTTP 400.
+    pub async fn lookup_compat_hermes_idempotency(
+        &self,
+        profile: &str,
+        user_email: &str,
+        idempotency_key: &str,
+        payload_sha256: &str,
+    ) -> Result<Option<CompatSubmitOutcome>, DbError> {
+        let email = normalize_email(user_email);
+        if sandbox_profile_for_email(&email) != profile {
+            return Err(DbError::Forbidden(
+                "profile does not match authenticated user".into(),
+            ));
+        }
+
+        let existing = sqlx::query(
+            "SELECT c.compat_run_id, c.run_id, c.request_id, c.payload_sha256,
+                    c.session_id, c.admission_id, c.execution_generation,
+                    c.resolved_generation, c.resolved_lease_epoch, c.resolved_outcome,
+                    r.status AS run_status, r.lease_epoch AS run_lease_epoch,
+                    (r.status = 'running' AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= clock_timestamp())) AS lease_expired,
+                    EXISTS (
+                        SELECT 1 FROM run_signals s
+                        JOIN users u ON u.email = s.sender_email AND u.status = 'active'
+                        WHERE s.run_id = r.run_id
+                          AND s.signal_type = 'cancel'
+                          AND s.status = 'pending'
+                          AND (u.email = r.user_email OR u.authority = 'admin')
+                    ) AS has_pending_cancel
+             FROM compat_hermes_runs c
+             JOIN runs r ON r.run_id = c.run_id
+             WHERE c.profile = $1 AND c.idempotency_key = $2",
+        )
+        .bind(profile)
+        .bind(idempotency_key)
+        .fetch_optional(self.pool())
+        .await?;
+
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+
+        let u_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM users WHERE email = $1 AND sandbox_profile = $2",
+        )
+        .bind(&email)
+        .bind(profile)
+        .fetch_optional(self.pool())
+        .await?;
+        if u_status.as_deref() != Some(UserStatus::Active.as_str()) {
+            return Err(DbError::Forbidden(format!("user {email} is disabled")));
+        }
+
+        let existing_sha: String = row.get("payload_sha256");
+        if existing_sha != payload_sha256 {
+            return Ok(Some(CompatSubmitOutcome::PayloadConflict));
+        }
+
+        let run_status: String = row.get("run_status");
+        let lease_expired: bool = row.get("lease_expired");
+        let has_pending_cancel: bool = row.get("has_pending_cancel");
+        let db_gen: i32 = row.get("execution_generation");
+        let resolved_gen: Option<i32> = row.get("resolved_generation");
+        let resolved_epoch: Option<i64> = row.get("resolved_lease_epoch");
+        let resolved_outcome: Option<String> = row.get("resolved_outcome");
+        let run_lease_epoch: i64 = row.get("run_lease_epoch");
+        let (eff_gen, active_resolved) = effective_generation_and_resolution(
+            db_gen,
+            resolved_gen,
+            resolved_epoch,
+            resolved_outcome.as_deref(),
+            run_lease_epoch,
+        );
+        let mapped = map_hermes_status(
+            &run_status,
+            lease_expired,
+            has_pending_cancel,
+            active_resolved,
+        );
+        Ok(Some(CompatSubmitOutcome::Replayed(CompatSubmitAccepted {
+            compat_run_id: row.get("compat_run_id"),
+            run_id: row.get("run_id"),
+            request_id: row.get("request_id"),
+            session_id: row.get("session_id"),
+            admission_id: row.get("admission_id"),
+            execution_generation: eff_gen,
+            status: mapped,
+            replayed: true,
+        })))
+    }
+
     /// Atomically submits or idempotently replays a `--compat-hermes` run under a per-key
     /// transaction advisory lock so concurrent duplicate retries never produce 23505 or orphan rows.
     pub async fn submit_compat_hermes_run(
@@ -179,6 +296,23 @@ impl PetuniaDb {
                 "profile does not match authenticated user".into(),
             ));
         }
+
+        // Q5: Validate and redact multimodal user blocks BEFORE starting the Postgres transaction
+        // or acquiring advisory/concurrency locks, reusing pre-validated blocks from the HTTP
+        // handler so large photographs are never decoded twice (or decoded under DB locks)!
+        let db_secrets = self.redaction_secrets();
+        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let safe_initial_blocks: Option<Value> = if let Some(validated) = input.validated_blocks {
+            let redacted = validated.redact_for_storage(&secret_refs);
+            Some(serde_json::to_value(&redacted).map_err(|e| DbError::InvalidData(e.to_string()))?)
+        } else if let Some(blocks) = input.initial_blocks.filter(|b| !b.is_empty()) {
+            let validated =
+                petunia_types::ValidatedUserBlocks::try_new(blocks).map_err(DbError::InvalidData)?;
+            let redacted = validated.redact_for_storage(&secret_refs);
+            Some(serde_json::to_value(&redacted).map_err(|e| DbError::InvalidData(e.to_string()))?)
+        } else {
+            None
+        };
 
         let mut tx = self.pool.begin().await?;
 
@@ -338,8 +472,6 @@ impl PetuniaDb {
         let request_id = format!("req_hermes_{}", run_id.simple());
         let admission_id = format!("adm_{}", Uuid::now_v7().simple());
         let source_msg_id = format!("compat_hermes:{}:{}", input.profile, input.idempotency_key);
-        let db_secrets = self.redaction_secrets();
-        let secret_refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         let safe_input = redact_sensitive_text_with_secrets(input.input_text, &secret_refs);
         let source_capture = sanitize_safe_output_with_secrets(
             &json!({
@@ -358,9 +490,9 @@ impl PetuniaDb {
         sqlx::query(
             "INSERT INTO requests (
                 request_id, conversation_id, channel, source_message_id, user_email,
-                authority_snapshot, subject, initial_user_message, source_capture,
-                source_capture_sha256, ingested_untrusted_external, status
-             ) VALUES ($1, $2, 'compat_hermes', $3, $4, $5, NULL, $6, $7, $8, false, $9)",
+                authority_snapshot, subject, initial_user_message, initial_user_blocks,
+                source_capture, source_capture_sha256, ingested_untrusted_external, status
+             ) VALUES ($1, $2, 'compat_hermes', $3, $4, $5, NULL, $6, $7, $8, $9, false, $10)",
         )
         .bind(&request_id)
         .bind(conversation_id)
@@ -368,6 +500,7 @@ impl PetuniaDb {
         .bind(&email)
         .bind(authority.as_str())
         .bind(&safe_input)
+        .bind(safe_initial_blocks.as_ref())
         .bind(&source_capture)
         .bind(&source_capture_sha256)
         .bind(RequestStatus::Queued.as_str())
@@ -993,10 +1126,12 @@ impl PetuniaDb {
         };
 
         let clamped = limit.clamp(1, 200);
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT seq, role, content, turn_index
              FROM (
-                 SELECT seq, role, content, turn_index
+                 SELECT seq, role, ",
+            sql_strip_canonical_inline_images!(),
+            " AS content, turn_index
                  FROM transcripts
                  WHERE conversation_id = $1
                    AND run_kind = 'primary'
@@ -1004,8 +1139,8 @@ impl PetuniaDb {
                  ORDER BY seq DESC
                  LIMIT $2
              ) recent
-             ORDER BY seq ASC",
-        )
+             ORDER BY seq ASC"
+        ))
         .bind(conversation_id)
         .bind(clamped)
         .fetch_all(&self.pool)
@@ -1046,14 +1181,33 @@ fn project_visible_message_content(content: &Value, secret_refs: &[&str]) -> Opt
                 .iter()
                 .filter_map(|b| {
                     let obj = b.as_object()?;
-                    if obj.get("type").and_then(Value::as_str) != Some("text") {
-                        return None;
+                    match obj.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let text = obj.get("text").and_then(Value::as_str)?;
+                            Some(json!({
+                                "type": "text",
+                                "text": redact_sensitive_text_with_secrets(text, secret_refs),
+                            }))
+                        }
+                        Some("image") => {
+                            let media_type = obj
+                                .get("media_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("application/octet-stream");
+                            let mut out = json!({
+                                "type": "image",
+                                "media_type": media_type,
+                                "data_base64_omitted": true,
+                            });
+                            if let Some(sp) = obj.get("source_path").and_then(Value::as_str) {
+                                out["source_path"] = Value::String(
+                                    redact_sensitive_text_with_secrets(sp, secret_refs),
+                                );
+                            }
+                            Some(out)
+                        }
+                        _ => None,
                     }
-                    let text = obj.get("text").and_then(Value::as_str)?;
-                    Some(json!({
-                        "type": "text",
-                        "text": redact_sensitive_text_with_secrets(text, secret_refs),
-                    }))
                 })
                 .collect();
             if visible.is_empty() {

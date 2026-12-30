@@ -46,6 +46,10 @@ impl AnthropicMessagesProvider {
     /// Builds request body with deterministic prefix order (`tools`, `system`, `messages`)
     /// and strictly <= 4 `cache_control` breakpoints.
     pub fn build_request_body(&self, req: &TurnRequest) -> Result<Value, ProviderError> {
+        Self::build_request_body_static(req)
+    }
+
+    pub(crate) fn build_request_body_static(req: &TurnRequest) -> Result<Value, ProviderError> {
         let origin = req.model.origin();
         let adapted = adapt_messages_for_origin(&req.messages, &origin)?;
 
@@ -76,6 +80,66 @@ impl AnthropicMessagesProvider {
             last_sys["cache_control"] = json!({"type": "ephemeral"});
         }
 
+        // B4: Count total candidate inline images across the request so Anthropic's stricter
+        // 2,000 px per-image limit (when total request images > 20) and 8,000 px limit (<= 20)
+        // are enforced consistently across both user uploads and tool results!
+        let max_b64 = req.model.max_inline_image_b64_bytes();
+        let resolve_dims = |media_type: &str,
+                            data_base64: &str,
+                            w: Option<u32>,
+                            h: Option<u32>|
+         -> Option<(u32, u32)> {
+            match (w, h) {
+                (Some(pw), Some(ph)) => Some((pw, ph)),
+                _ => petunia_types::image_dimensions_from_base64(media_type, data_base64),
+            }
+        };
+        let mut total_candidate_images: usize = 0;
+        for msg in &adapted {
+            for blk in &msg.blocks {
+                match blk {
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                        width,
+                        height,
+                        ..
+                    } if data_base64.len() <= max_b64 => {
+                        let ok_8k = resolve_dims(media_type, data_base64, *width, *height)
+                            .is_none_or(|(w, h)| {
+                                req.model.validate_image_dimensions(w, h, 1).is_ok()
+                            });
+                        if ok_8k {
+                            total_candidate_images += 1;
+                        }
+                    }
+                    ContentBlock::ToolResult { images, .. } => {
+                        for img in images {
+                            if img.data_base64.len() <= max_b64 {
+                                let ok_8k = resolve_dims(
+                                    &img.media_type,
+                                    &img.data_base64,
+                                    img.width,
+                                    img.height,
+                                )
+                                .is_none_or(|(w, h)| {
+                                    req.model.validate_image_dimensions(w, h, 1).is_ok()
+                                });
+                                if ok_8k {
+                                    total_candidate_images += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let max_request_images = req.model.anthropic_max_images_per_request();
+        let mut remaining_to_drop_for_limit = total_candidate_images.saturating_sub(max_request_images);
+        let effective_image_count = total_candidate_images.min(max_request_images);
+
         let mut messages_json: Vec<Value> = Vec::new();
         for msg in &adapted {
             let (role_str, blocks) = match msg.role {
@@ -86,6 +150,57 @@ impl AnthropicMessagesProvider {
                         .filter_map(|blk| match blk {
                             ContentBlock::Text { text, .. } => {
                                 Some(json!({"type": "text", "text": text}))
+                            }
+                            ContentBlock::Image {
+                                media_type,
+                                data_base64,
+                                source_path,
+                                width,
+                                height,
+                                ..
+                            } => {
+                                let ok_8k = resolve_dims(media_type, data_base64, *width, *height)
+                                    .is_none_or(|(w, h)| {
+                                        req.model.validate_image_dimensions(w, h, 1).is_ok()
+                                    });
+                                let count_dropped = if data_base64.len() <= max_b64
+                                    && ok_8k
+                                    && remaining_to_drop_for_limit > 0
+                                {
+                                    remaining_to_drop_for_limit -= 1;
+                                    true
+                                } else {
+                                    false
+                                };
+                                let dim_rejected =
+                                    resolve_dims(media_type, data_base64, *width, *height)
+                                        .is_some_and(|(w, h)| {
+                                            req.model
+                                                .validate_image_dimensions(
+                                                    w,
+                                                    h,
+                                                    effective_image_count,
+                                                )
+                                                .is_err()
+                                        });
+                                if data_base64.len() > max_b64 || count_dropped || dim_rejected {
+                                    Some(json!({
+                                        "type": "text",
+                                        "text": petunia_types::format_omitted_image_notice(
+                                            source_path.as_deref(),
+                                            false,
+                                        )
+                                    }))
+                                } else {
+                                    Some(json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": media_type,
+                                            "data": data_base64,
+                                        }
+                                    }))
+                                }
                             }
                             _ => None,
                         })
@@ -102,6 +217,7 @@ impl AnthropicMessagesProvider {
                                 provider_call_id,
                                 is_error,
                                 content,
+                                images,
                                 ..
                             } => {
                                 let wire_id = provider_call_id.as_deref().unwrap_or(call_id);
@@ -109,11 +225,76 @@ impl AnthropicMessagesProvider {
                                     Value::String(s) => s.clone(),
                                     other => serde_json::to_string(other).unwrap_or_default(),
                                 };
+                                let content_val = if images.is_empty() {
+                                    Value::String(text)
+                                } else {
+                                    let mut parts = Vec::with_capacity(images.len() + 1);
+                                    if !text.is_empty() {
+                                        parts.push(json!({"type": "text", "text": text}));
+                                    }
+                                    for img in images {
+                                        let ok_8k = resolve_dims(
+                                            &img.media_type,
+                                            &img.data_base64,
+                                            img.width,
+                                            img.height,
+                                        )
+                                        .is_none_or(|(w, h)| {
+                                            req.model.validate_image_dimensions(w, h, 1).is_ok()
+                                        });
+                                        let count_dropped = if img.data_base64.len() <= max_b64
+                                            && ok_8k
+                                            && remaining_to_drop_for_limit > 0
+                                        {
+                                            remaining_to_drop_for_limit -= 1;
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        let dim_rejected = resolve_dims(
+                                            &img.media_type,
+                                            &img.data_base64,
+                                            img.width,
+                                            img.height,
+                                        )
+                                        .is_some_and(|(w, h)| {
+                                            req.model
+                                                .validate_image_dimensions(
+                                                    w,
+                                                    h,
+                                                    effective_image_count,
+                                                )
+                                                .is_err()
+                                        });
+                                        if img.data_base64.len() > max_b64
+                                            || count_dropped
+                                            || dim_rejected
+                                        {
+                                            parts.push(json!({
+                                                "type": "text",
+                                                "text": petunia_types::format_omitted_image_notice(
+                                                    img.source_path.as_deref(),
+                                                    true,
+                                                )
+                                            }));
+                                        } else {
+                                            parts.push(json!({
+                                                "type": "image",
+                                                "source": {
+                                                    "type": "base64",
+                                                    "media_type": img.media_type,
+                                                    "data": img.data_base64,
+                                                }
+                                            }));
+                                        }
+                                    }
+                                    Value::Array(parts)
+                                };
                                 Some(json!({
                                     "type": "tool_result",
                                     "tool_use_id": wire_id,
                                     "is_error": is_error,
-                                    "content": text,
+                                    "content": content_val,
                                 }))
                             }
                             _ => None,
@@ -145,7 +326,7 @@ impl AnthropicMessagesProvider {
                                     "input": canonicalize_json(arguments),
                                 }))
                             }
-                            ContentBlock::ToolResult { .. } => None,
+                            ContentBlock::Image { .. } | ContentBlock::ToolResult { .. } => None,
                         })
                         .collect();
                     ("assistant", b)
@@ -171,7 +352,7 @@ impl AnthropicMessagesProvider {
             && let Some(last_blk) = arr.last_mut()
         {
             let blk_type = last_blk.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(blk_type, "text" | "tool_result" | "tool_use") {
+            if matches!(blk_type, "text" | "tool_result" | "tool_use" | "image") {
                 last_blk["cache_control"] = json!({"type": "ephemeral"});
             }
         }
@@ -182,6 +363,16 @@ impl AnthropicMessagesProvider {
             "stream": true,
             "messages": messages_json,
         });
+        let (thinking_val, output_config_val) = build_anthropic_thinking_and_effort(
+            &req.model.model,
+            req.model.reasoning_effort.as_deref(),
+        )?;
+        if let Some(thinking) = thinking_val {
+            body["thinking"] = thinking;
+        }
+        if let Some(output_config) = output_config_val {
+            body["output_config"] = output_config;
+        }
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
             if !req.allow_parallel_tool_calls {
@@ -192,6 +383,230 @@ impl AnthropicMessagesProvider {
             body["system"] = Value::Array(system_blocks);
         }
         Ok(body)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AnthropicThinkingCaps {
+    allow_disabled: bool,
+    allow_between_tools: bool,
+    allow_adaptive_thinking: bool,
+    /// Whether Anthropic enables adaptive thinking by default when `thinking` / `reasoning_effort`
+    /// is omitted (true for Claude 5.x/6+ including hybrid Haiku 5.5, Opus 5, and Sonnet 5; false
+    /// for opt-in Claude <= 4.x — AH6).
+    default_thinking_enabled: bool,
+    allow_effort: bool,
+    allow_xhigh: bool,
+    allow_max: bool,
+}
+
+/// Model-specific thinking & effort capabilities per Anthropic's Messages API docs
+/// (`platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration` & `effort`):
+/// - Always-on adaptive (rejects `thinking.type="disabled"`): Opus 5.5/5.6, Sonnet 5.5/5.6,
+///   Fable 5/5.1/5.2, Mythos 5/5.1/5.2 (and future Opus/Sonnet 5.5+ / 6+).
+/// - Hybrid Claude 5 (`claude-haiku-5-5`, `claude-opus-5`, `claude-sonnet-5`): defaults to
+///   adaptive thinking when omitted (`default_thinking_enabled = true`) while supporting both
+///   `disabled` and adaptive `low|medium|high|xhigh|max`.
+/// - Claude 4.7+ (`4.7..=4.99`): opt-in (`default_thinking_enabled = false`); supports `disabled`
+///   and adaptive `low|medium|high|xhigh|max`.
+/// - Claude 4.6 (`opus-4-6`, `sonnet-4-6`): opt-in; supports `disabled` and adaptive
+///   `low|medium|high|max`; rejects `xhigh`.
+/// - Claude Opus 4.5 (`claude-opus-4-5*`): opt-in; supports `disabled` and `output_config.effort`
+///   (`low|medium|high`) independently of adaptive thinking (omits `thinking.type="adaptive"`).
+/// - Other legacy Claude (`<= 4.5`): opt-in; supports `disabled`; rejects `output_config.effort`.
+fn anthropic_model_thinking_caps(model: &str) -> AnthropicThinkingCaps {
+    let bare = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let version = petunia_types::parse_anthropic_claude_version(&bare);
+    let is_opus = bare.contains("opus");
+    let is_sonnet = bare.contains("sonnet");
+    let is_haiku = bare.contains("haiku");
+    let is_fable_or_mythos = bare.contains("fable") || bare.contains("mythos");
+
+    // E3: Explicit capability entry for unversioned `claude-mythos-preview` / `claude-mythos`
+    // (always-on adaptive thinking; rejects `disabled` and `xhigh`).
+    if version.is_none() && (bare.contains("mythos-preview") || bare == "claude-mythos") {
+        return AnthropicThinkingCaps {
+            allow_disabled: false,
+            allow_between_tools: false,
+            allow_adaptive_thinking: true,
+            default_thinking_enabled: true,
+            allow_effort: true,
+            allow_xhigh: false,
+            allow_max: true,
+        };
+    }
+
+    match version {
+        Some((4, 5)) if is_opus => AnthropicThinkingCaps {
+            allow_disabled: true,
+            allow_between_tools: false,
+            allow_adaptive_thinking: false,
+            default_thinking_enabled: false,
+            allow_effort: true,
+            allow_xhigh: false,
+            allow_max: false,
+        },
+        Some((major, minor)) if major < 4 || (major == 4 && minor < 6) => AnthropicThinkingCaps {
+            allow_disabled: true,
+            allow_between_tools: false,
+            allow_adaptive_thinking: false,
+            default_thinking_enabled: false,
+            allow_effort: false,
+            allow_xhigh: false,
+            allow_max: false,
+        },
+        Some((4, 6)) => AnthropicThinkingCaps {
+            allow_disabled: true,
+            allow_between_tools: false,
+            allow_adaptive_thinking: true,
+            default_thinking_enabled: false,
+            allow_effort: true,
+            allow_xhigh: false,
+            allow_max: true,
+        },
+        Some((4, _)) => AnthropicThinkingCaps {
+            allow_disabled: true,
+            allow_between_tools: false,
+            allow_adaptive_thinking: true,
+            default_thinking_enabled: false,
+            allow_effort: true,
+            allow_xhigh: true,
+            allow_max: true,
+        },
+        Some((5, minor)) => {
+            let always_on = if is_haiku {
+                false
+            } else if is_fable_or_mythos {
+                // Fable 5/5.1/5.2 and Mythos 5/5.1/5.2 always require adaptive thinking.
+                true
+            } else {
+                // Opus 5 / Sonnet 5 (`minor == 0`) allow `disabled`; Opus/Sonnet 5.5+ require adaptive.
+                minor >= 5
+            };
+            // Anthropic explicitly supports `thinking.type="between_tools"` ONLY on Claude Sonnet 5.5.
+            let allow_between_tools = is_sonnet && minor == 5;
+            AnthropicThinkingCaps {
+                allow_disabled: !always_on,
+                allow_between_tools,
+                allow_adaptive_thinking: true,
+                // AH6: All Claude 5.x models (including Haiku 5.5, Opus 5, Sonnet 5) default to
+                // adaptive thinking when `thinking` is omitted, even when `disabled` is allowed.
+                default_thinking_enabled: true,
+                allow_effort: true,
+                allow_xhigh: true,
+                allow_max: true,
+            }
+        }
+        Some((major, _)) if major >= 6 => AnthropicThinkingCaps {
+            allow_disabled: is_haiku,
+            allow_between_tools: false,
+            allow_adaptive_thinking: true,
+            default_thinking_enabled: true,
+            allow_effort: true,
+            allow_xhigh: true,
+            allow_max: true,
+        },
+        _ => AnthropicThinkingCaps {
+            allow_disabled: true,
+            allow_between_tools: false,
+            allow_adaptive_thinking: true,
+            default_thinking_enabled: false,
+            allow_effort: true,
+            allow_xhigh: true,
+            allow_max: true,
+        },
+    }
+}
+
+/// Validates and maps `ModelSpec.reasoning_effort` to Anthropic Messages `thinking` and
+/// `output_config.effort`, rejecting model/effort combinations that Anthropic returns HTTP 400 on.
+fn build_anthropic_thinking_and_effort(
+    model: &str,
+    raw_effort: Option<&str>,
+) -> Result<(Option<Value>, Option<Value>), ProviderError> {
+    let Some(raw) = raw_effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    let norm = raw.to_ascii_lowercase();
+    let caps = anthropic_model_thinking_caps(model);
+
+    if matches!(norm.as_str(), "none" | "off" | "disabled" | "between_tools") {
+        if norm == "between_tools" {
+            if !caps.allow_between_tools {
+                return Err(ProviderError::InvalidPayload(format!(
+                    "Anthropic model '{model}' does not support thinking.type=between_tools"
+                )));
+            }
+            return Ok((Some(json!({"type": "between_tools"})), None));
+        }
+        if caps.allow_disabled {
+            return Ok((Some(json!({"type": "disabled"})), None));
+        }
+        if caps.allow_between_tools {
+            return Ok((Some(json!({"type": "between_tools"})), None));
+        }
+        return Err(ProviderError::InvalidPayload(format!(
+            "Anthropic model '{model}' requires adaptive thinking and rejects thinking.type=disabled (reasoning_effort='{norm}'); use 'low' instead"
+        )));
+    }
+
+    if !caps.allow_effort {
+        return Err(ProviderError::InvalidPayload(format!(
+            "Anthropic model '{model}' does not support output_config.effort; omit reasoning_effort or use Claude Opus 4.5 / 4.6+ / 5.x"
+        )));
+    }
+
+    let effort = match norm.as_str() {
+        "minimal" => "low",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        other => {
+            return Err(ProviderError::InvalidPayload(format!(
+                "unsupported Anthropic reasoning_effort '{other}' for model '{model}'"
+            )));
+        }
+    };
+
+    if effort == "xhigh" && !caps.allow_xhigh {
+        return Err(ProviderError::InvalidPayload(format!(
+            "Anthropic model '{model}' does not support reasoning_effort='xhigh'"
+        )));
+    }
+    if effort == "max" && !caps.allow_max {
+        return Err(ProviderError::InvalidPayload(format!(
+            "Anthropic model '{model}' does not support reasoning_effort='max'; supported effort levels are low, medium, high (or none/disabled)"
+        )));
+    }
+
+    let thinking = if caps.allow_adaptive_thinking {
+        Some(json!({"type": "adaptive"}))
+    } else {
+        None
+    };
+
+    Ok((thinking, Some(json!({"effort": effort}))))
+}
+
+/// Returns `true` iff Anthropic will emit signed thinking blocks for `(model, raw_effort)`,
+/// accounting for BOTH explicit thinking configurations (`adaptive` or `between_tools`) AND
+/// models whose documented provider default enables adaptive thinking when `thinking` /
+/// `reasoning_effort` is omitted (all Claude 5.x/6+ including Haiku 5.5, Opus 5, Sonnet 5, Opus
+/// 5.5/5.6, Sonnet 5.5/5.6, Fable 5.x, Mythos 5.x — M4 + AE7 + AH6).
+pub fn anthropic_model_enables_thinking(model: &str, raw_effort: Option<&str>) -> bool {
+    match build_anthropic_thinking_and_effort(model, raw_effort) {
+        Ok((Some(ref thinking), _)) => {
+            thinking.get("type").and_then(Value::as_str) != Some("disabled")
+        }
+        Ok((None, _)) => anthropic_model_thinking_caps(model).default_thinking_enabled,
+        Err(_) => false,
     }
 }
 

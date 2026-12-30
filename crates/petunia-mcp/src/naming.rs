@@ -12,6 +12,7 @@ pub const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
     "file_read",
     "file_list",
     "file_write",
+    "view_image",
     "read_skill",
     "delegate_read",
 ];
@@ -181,6 +182,7 @@ mod tests {
         assert!(file_read_mcp.starts_with("file_read_"));
         assert!(file_read_mcp.len() <= 64);
         assert_ne!(external_tool_name("shell", "exec"), "shell_exec");
+        assert_ne!(external_tool_name("view", "image"), "view_image");
         assert_ne!(external_tool_name("read", "skill"), "read_skill");
         assert_ne!(external_tool_name("delegate", "read"), "delegate_read");
     }

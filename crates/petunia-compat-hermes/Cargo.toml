@@ -24,6 +24,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 petunia-engine = { workspace = true }
 petunia-mcp = { workspace = true }
 petunia-providers = { workspace = true }

@@ -17,6 +17,16 @@ pub fn adapt_messages_for_origin(
     messages: &[CanonicalMessage],
     target_origin: &ModelOrigin,
 ) -> Result<Vec<CanonicalMessage>, ProviderError> {
+    adapt_messages_for_origin_with_kept_indices(messages, target_origin).map(|(msgs, _)| msgs)
+}
+
+/// Same as `adapt_messages_for_origin`, also returning the original 0-based index in `messages`
+/// corresponding to each emitted message so callers tracking transcript sequence numbers per
+/// message stay exact even if empty foreign-reasoning messages are dropped (AH7).
+pub fn adapt_messages_for_origin_with_kept_indices(
+    messages: &[CanonicalMessage],
+    target_origin: &ModelOrigin,
+) -> Result<(Vec<CanonicalMessage>, Vec<usize>), ProviderError> {
     let mut pending_call_origins: HashMap<String, VecDeque<Option<ModelOrigin>>> = HashMap::new();
     let mut result_origin_queues: HashMap<String, VecDeque<Option<ModelOrigin>>> = HashMap::new();
 
@@ -48,7 +58,9 @@ pub fn adapt_messages_for_origin(
                         }
                     }
                 }
-                ContentBlock::OpaqueReasoning { .. } | ContentBlock::Text { .. } => {}
+                ContentBlock::OpaqueReasoning { .. }
+                | ContentBlock::Text { .. }
+                | ContentBlock::Image { .. } => {}
             }
         }
     }
@@ -63,7 +75,8 @@ pub fn adapt_messages_for_origin(
     }
 
     let mut out = Vec::with_capacity(messages.len());
-    for msg in messages {
+    let mut kept_indices = Vec::with_capacity(messages.len());
+    for (orig_idx, msg) in messages.iter().enumerate() {
         let msg_origin = msg.origin.as_ref().or_else(|| {
             msg.blocks.iter().find_map(|b| match b {
                 ContentBlock::OpaqueReasoning { origin, .. } => Some(origin),
@@ -99,6 +112,9 @@ pub fn adapt_messages_for_origin(
                         thought_signature: sig,
                     });
                 }
+                ContentBlock::Image { .. } => {
+                    filtered_blocks.push(block.clone());
+                }
                 ContentBlock::ToolCall {
                     call_id,
                     provider_call_id,
@@ -128,6 +144,7 @@ pub fn adapt_messages_for_origin(
                     tool_name,
                     is_error,
                     content,
+                    images,
                 } => {
                     let matched_origin = result_origin_queues
                         .get_mut(call_id)
@@ -145,6 +162,7 @@ pub fn adapt_messages_for_origin(
                         tool_name: tool_name.clone(),
                         is_error: *is_error,
                         content: content.clone(),
+                        images: images.clone(),
                     });
                 }
             }
@@ -159,10 +177,11 @@ pub fn adapt_messages_for_origin(
                     msg.origin.clone()
                 },
             });
+            kept_indices.push(orig_idx);
         }
     }
 
-    Ok(out)
+    Ok((out, kept_indices))
 }
 
 #[cfg(test)]
@@ -220,6 +239,7 @@ mod tests {
                     tool_name: "read_file".into(),
                     is_error: false,
                     content: json!({"ok": true}),
+                    images: Vec::new(),
                 }],
             },
         ];

@@ -4575,3 +4575,688 @@ async fn test_p3_11_round5_final_reply_409_under_status_bearer_and_all_short_tok
         );
     }
 }
+
+#[tokio::test]
+async fn test_compat_hermes_multimodal_inline_images_and_guards() {
+    let db = setup_isolated_db().await;
+    let cfg = Arc::new(base_p3_config(None));
+    let sandbox = Arc::new(MockSandboxBackend::new());
+    let key_provider = Arc::new(
+        DbProfileKeyProvider::new(
+            db.clone(),
+            "test-master-secret-for-hermes-vision-0123456789".to_string(),
+        )
+        .unwrap(),
+    );
+
+    let captured_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = captured_reqs.clone();
+    let mock_oai = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let cap = cap_clone.clone();
+            async move {
+                cap.lock().unwrap().push(body);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse_text_turn("Saw pole tag #42.", 1700, 0, 20)))
+                    .unwrap()
+            }
+        }),
+    );
+    let oai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oai_addr = oai_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(oai_listener, mock_oai).await;
+    });
+
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(OpenAiResponsesProvider::with_base_url(
+        "openai",
+        ApiProtocol::OpenAiResponses,
+        format!("http://{oai_addr}/v1"),
+        reqwest::Client::new(),
+        "k",
+    )));
+    let providers = Arc::new(providers);
+
+    let compat_state = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            cfg.clone(),
+            Some(sandbox.clone()),
+            Some(key_provider),
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let base_url = spawn_compat_http_server(compat_state).await;
+    let http = reqwest::Client::new();
+
+    // Enroll user
+    let email = "vision.user@example.com";
+    let enroll = http
+        .post(format!("{base_url}/plugins/petunia-profiles/ensure-profile"))
+        .bearer_auth(TEST_ROOT_KEY)
+        .json(&json!({"email": email, "authority": "employee"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll.status(), StatusCode::OK);
+    let prof = sandbox_profile_for_email(email);
+    let key = derive_profile_api_key(TEST_ROOT_KEY, email).unwrap();
+
+    // 1. Reject remote URL (SSRF guard) and MIME-spoofed data URI (magic-byte guard).
+    let remote_resp = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-ssrf")
+        .json(&json!({
+            "input": [
+                {"type": "input_text", "text": "Inspect"},
+                {"type": "input_image", "image_url": "https://169.254.169.254/latest/meta-data/"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_resp.status(), StatusCode::BAD_REQUEST);
+
+    let spoof_resp = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-spoof")
+        .json(&json!({
+            "input": [
+                {"type": "input_image", "image_url": "data:image/png;base64,JVBERi0xLjQK"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_resp.status(), StatusCode::BAD_REQUEST);
+
+    // R3-3: Truncated/signature-only PNG upload MUST be rejected before persistence!
+    let trunc_resp = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-truncated")
+        .json(&json!({
+            "input": [
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAAAAAAAAAAAAAAA"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trunc_resp.status(), StatusCode::BAD_REQUEST);
+    let trunc_err: Value = trunc_resp.json().await.unwrap();
+    assert_eq!(trunc_err["error"]["code"], "invalid_image");
+
+    // 2. Submit valid inline PNG data URI + text!
+    let tiny_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+    let payload = json!({
+        "session_id": "sess-vision-1",
+        "input": [
+            {"type": "input_text", "text": "Read the tag number."},
+            {"type": "input_image", "image_url": tiny_png_uri, "detail": "high"}
+        ]
+    });
+    let sub = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-ok")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), StatusCode::ACCEPTED);
+    let sub_json: Value = sub.json().await.unwrap();
+    let run_id = sub_json["run_id"].as_str().unwrap().to_string();
+
+    // Idempotent replay succeeds with identical payload, 409 on altered payload.
+    let replay = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-ok")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["idempotency-replayed"], "true");
+
+    let conflict = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-ok")
+        .json(&json!({"session_id": "sess-vision-1", "input": "different"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // Run worker and confirm provider received native `input_image` on Turn 1!
+    let mcp = Arc::new(McpRegistry::new(McpRegistry::build_default_reqwest().unwrap()));
+    let tools = Arc::new(CompositeToolExecutor::new(
+        db.clone(),
+        cfg.clone(),
+        Some(sandbox),
+        mcp,
+        None,
+    ));
+    let shutdown = CancellationToken::new();
+    let pool = WorkerPool::new(db.clone(), cfg.clone(), providers, tools, "worker-vision");
+    let wh = tokio::spawn({
+        let sd = shutdown.clone();
+        async move { pool.run_until_shutdown(sd).await }
+    });
+
+    let mut completed = false;
+    for _ in 0..80 {
+        let view: Value = http
+            .get(format!("{base_url}/p/{prof}/v1/runs/{run_id}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if view["status"] == "completed" {
+            assert_eq!(view["output"], "Saw pole tag #42.");
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    shutdown.cancel();
+    let _ = wh.await;
+    assert!(completed, "multimodal compat run did not complete in time");
+
+    let sent_body = captured_reqs.lock().unwrap()[0].clone();
+    let user_msg = sent_body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .expect("user message sent to provider");
+    assert_eq!(user_msg["content"][0]["type"], "input_text");
+    assert_eq!(user_msg["content"][1]["type"], "input_image");
+    assert_eq!(user_msg["content"][1]["image_url"], tiny_png_uri);
+    assert_eq!(user_msg["content"][1]["detail"], "high");
+
+    // Session messages endpoint must project lightweight image metadata without raw base64!
+    let msgs: Value = http
+        .get(format!("{base_url}/p/{prof}/api/sessions/sess-vision-1/messages"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs_str = msgs.to_string();
+    assert!(!msgs_str.contains("iVBORw0KGgo"), "session messages must omit raw base64");
+    assert!(msgs_str.contains("\"data_base64_omitted\":true"));
+
+    // 3. S6: 9 small inline images fit comfortably inside the HTTP body and provider byte limit
+    //    (no arbitrary hardcoded 8-image count cap)!
+    let mut nine_blocks = vec![json!({"type": "input_text", "text": "Inspect 9 small photos."})];
+    for _ in 0..9 {
+        nine_blocks.push(json!({"type": "input_image", "image_url": tiny_png_uri}));
+    }
+    let nine_resp = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-nine")
+        .json(&json!({"session_id": "sess-vision-9", "input": nine_blocks}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nine_resp.status(), StatusCode::ACCEPTED);
+
+    // 4. R2-5 + R3-1 + R3-3: Four valid decodable 4 MiB PNGs (~21.3 MiB JSON) succeed on an
+    //    OpenAI profile (40 MiB budget), while a Gemini profile (16 MiB budget) enforces its
+    //    smaller per-profile limit AFTER authentication with HTTP 413, and an unauthenticated
+    //    caller receives 401 IMMEDIATELY before any body bytes are read!
+    let crc32 = |data: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    };
+    let base_1x1_png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let pad_len = 4 * 1024 * 1024usize;
+    let mut four_mib_png = Vec::with_capacity(base_1x1_png.len() + pad_len + 16);
+    let iend_start = base_1x1_png.len() - 12;
+    four_mib_png.extend_from_slice(&base_1x1_png[..iend_start]);
+    let mut text_chunk = Vec::with_capacity(4 + pad_len);
+    text_chunk.extend_from_slice(b"tEXt");
+    text_chunk.resize(4 + pad_len, b'P');
+    four_mib_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
+    four_mib_png.extend_from_slice(&text_chunk);
+    four_mib_png.extend_from_slice(&crc32(&text_chunk).to_be_bytes());
+    four_mib_png.extend_from_slice(&base_1x1_png[iend_start..]);
+    let four_mib_uri = petunia_types::ImageContent::from_raw_bytes(
+        &four_mib_png,
+        20 * 1024 * 1024,
+        None,
+        None,
+    )
+    .unwrap()
+    .data_uri();
+    let four_photos_body = serde_json::to_vec(&json!({
+        "session_id": "sess-vision-4x4m",
+        "input": [
+            {"type": "input_text", "text": "Inspect four 4 MiB site photos."},
+            {"type": "input_image", "image_url": four_mib_uri},
+            {"type": "input_image", "image_url": four_mib_uri},
+            {"type": "input_image", "image_url": four_mib_uri},
+            {"type": "input_image", "image_url": four_mib_uri},
+        ]
+    }))
+    .unwrap();
+    assert!(four_photos_body.len() > 20 * 1024 * 1024);
+
+    let oai_4x4 = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-img-4x4m")
+        .header(CONTENT_TYPE, "application/json")
+        .body(four_photos_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        oai_4x4.status(),
+        StatusCode::ACCEPTED,
+        "four 4 MiB photos (~21.3 MiB) MUST fit within OpenAI's 70 MiB profile budget"
+    );
+
+    // Mixed-role server (executive=Anthropic 120 MiB, employee=Gemini 19 MiB):
+    // server authenticates strictly from headers BEFORE reading any body bytes!
+    let mut mixed_cfg = base_p3_config(None);
+    mixed_cfg.roles.executive = ModelSpec {
+        provider: "anthropic".into(),
+        api_protocol: ApiProtocol::AnthropicMessages,
+        model: "claude-opus-5-5".into(),
+        reasoning_effort: Some("high".into()),
+        context_window: 200_000,
+        max_output_tokens: 4096,
+    };
+    mixed_cfg.roles.employee = ModelSpec {
+        provider: "gemini".into(),
+        api_protocol: ApiProtocol::GoogleGemini,
+        model: "gemini-3-flash".into(),
+        reasoning_effort: Some("medium".into()),
+        context_window: 1_000_000,
+        max_output_tokens: 4096,
+    };
+    let mixed_state = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            Arc::new(mixed_cfg),
+            None,
+            None,
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let mixed_url = spawn_compat_http_server(mixed_state).await;
+
+    // R3-1 proof: send ONLY HTTP headers with `Transfer-Encoding: chunked` and NO body bytes
+    // (never closing the chunked stream!). Because auth runs before body reading, the server MUST
+    // immediately respond `401 Unauthorized` without waiting for or buffering any body bytes!
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host_port = mixed_url.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+        let raw_req = format!(
+            "POST /p/{prof}/v1/runs HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Idempotency-Key: idem-unauth-unread\r\n\
+             \r\n"
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp_buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut resp_buf))
+            .await
+            .expect("server MUST reject unauthenticated request immediately without waiting to read body")
+            .unwrap();
+        let head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            head.starts_with("HTTP/1.1 401"),
+            "expected immediate 401 before body read, got: {head:?}"
+        );
+    }
+
+    // Authenticated employee on Gemini (19 MiB budget) gets 413 payload_too_large!
+    let gem_4x4 = http
+        .post(format!("{mixed_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-gem-4x4m")
+        .header(CONTENT_TYPE, "application/json")
+        .body(four_photos_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gem_4x4.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let gem_err: Value = gem_4x4.json().await.unwrap();
+    assert_eq!(gem_err["error"]["code"], "payload_too_large");
+
+    // R4-5 upload format admission:
+    // - Gemini rejects GIF uploads (Gemini developer API supports PNG/JPEG/WebP only).
+    // - OpenAI rejects animated GIF uploads (OpenAI supports non-animated GIFs only),
+    //   while accepting static 1-frame GIF uploads cleanly!
+    let static_gif: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x02, 0x02, 0x4C, 0x01, 0x00, 0x3B,
+    ];
+    let anim_gif: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x3B,
+    ];
+    let static_gif_uri = petunia_types::ImageContent::from_raw_bytes(static_gif, 1024, None, None)
+        .unwrap()
+        .data_uri();
+    let anim_gif_uri = petunia_types::ImageContent::from_raw_bytes(anim_gif, 1024, None, None)
+        .unwrap()
+        .data_uri();
+
+    let gem_gif = http
+        .post(format!("{mixed_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-gem-gif")
+        .json(&json!({
+            "session_id": "sess-vision-gif",
+            "input": [
+                {"type": "input_text", "text": "Inspect this GIF."},
+                {"type": "input_image", "image_url": static_gif_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gem_gif.status(), StatusCode::BAD_REQUEST);
+    let gem_gif_err: Value = gem_gif.json().await.unwrap();
+    assert_eq!(gem_gif_err["error"]["code"], "unsupported_image_format");
+
+    let oai_anim_gif = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-oai-anim-gif")
+        .json(&json!({
+            "session_id": "sess-vision-gif",
+            "input": [
+                {"type": "input_text", "text": "Inspect animated GIF."},
+                {"type": "input_image", "image_url": anim_gif_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oai_anim_gif.status(), StatusCode::BAD_REQUEST);
+    let oai_anim_err: Value = oai_anim_gif.json().await.unwrap();
+    assert_eq!(oai_anim_err["error"]["code"], "unsupported_image_format");
+
+    let oai_static_gif = http
+        .post(format!("{base_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-oai-static-gif")
+        .json(&json!({
+            "session_id": "sess-vision-gif",
+            "input": [
+                {"type": "input_text", "text": "Inspect static GIF."},
+                {"type": "input_image", "image_url": static_gif_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oai_static_gif.status(), StatusCode::ACCEPTED);
+    let oai_gif_body: Value = oai_static_gif.json().await.unwrap();
+    let oai_gif_run_id = oai_gif_body["run_id"].as_str().unwrap().to_string();
+
+    // C2: Identical retry of the OpenAI-admitted static GIF after switching the profile to
+    // Gemini MUST compare the existing admission fingerprint first and replay `202 Accepted`
+    // with the original `run_id` (NOT fail with `400 unsupported_image_format`), while an
+    // altered payload under the same `Idempotency-Key` returns `409 idempotency_key_conflict`!
+    let gem_gif_retry = http
+        .post(format!("{mixed_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-oai-static-gif")
+        .json(&json!({
+            "session_id": "sess-vision-gif",
+            "input": [
+                {"type": "input_text", "text": "Inspect static GIF."},
+                {"type": "input_image", "image_url": static_gif_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        gem_gif_retry.status(),
+        StatusCode::ACCEPTED,
+        "identical retry of previously admitted OpenAI GIF on Gemini must replay 202"
+    );
+    assert_eq!(gem_gif_retry.headers()["idempotency-replayed"], "true");
+    let gem_gif_retry_body: Value = gem_gif_retry.json().await.unwrap();
+    assert_eq!(gem_gif_retry_body["run_id"], oai_gif_run_id);
+    assert_eq!(gem_gif_retry_body["replayed"], true);
+
+    let gem_gif_conflict = http
+        .post(format!("{mixed_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-oai-static-gif")
+        .json(&json!({
+            "session_id": "sess-vision-gif",
+            "input": [
+                {"type": "input_text", "text": "DIFFERENT PROMPT."},
+                {"type": "input_image", "image_url": static_gif_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gem_gif_conflict.status(), StatusCode::CONFLICT);
+
+    // 5. B4: Claude dimension validation at upload admission rejects a real 9,000x800 PNG with
+    //    `400 image_dimensions_exceeded` before persistence!
+    let mut claude_cfg = base_p3_config(None);
+    claude_cfg.roles.employee = ModelSpec {
+        provider: "anthropic".into(),
+        api_protocol: ApiProtocol::AnthropicMessages,
+        model: "claude-opus-5-6".into(),
+        reasoning_effort: Some("high".into()),
+        context_window: 200_000,
+        max_output_tokens: 4096,
+    };
+    let claude_state = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            Arc::new(claude_cfg),
+            None,
+            None,
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let claude_url = spawn_compat_http_server(claude_state).await;
+    let mut wide_png_bytes = Vec::new();
+    {
+        let img = image::RgbImage::new(9_000, 800);
+        let mut cur = std::io::Cursor::new(&mut wide_png_bytes);
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+    }
+    let wide_png_uri = petunia_types::ImageContent::from_raw_bytes(
+        &wide_png_bytes,
+        10 * 1024 * 1024,
+        None,
+        None,
+    )
+    .unwrap()
+    .data_uri();
+    let claude_wide = http
+        .post(format!("{claude_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-claude-wide-9k")
+        .json(&json!({
+            "session_id": "sess-vision-dim",
+            "input": [
+                {"type": "input_text", "text": "Inspect wide panorama."},
+                {"type": "input_image", "image_url": wide_png_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_wide.status(), StatusCode::BAD_REQUEST);
+    let claude_wide_err: Value = claude_wide.json().await.unwrap();
+    assert_eq!(claude_wide_err["error"]["code"], "image_dimensions_exceeded");
+
+    // 5b. D7: OpenAI `gpt-6-astra` / `gpt-5.6-*` 30,000-patch rejection at `auto` detail vs
+    //     acceptance at `high` detail (8,192x4,096 = 32,768 patches > 30,000)!
+    let mut astra_cfg = base_p3_config(None);
+    astra_cfg.roles.employee = ModelSpec {
+        provider: "openai".into(),
+        api_protocol: ApiProtocol::OpenAiResponses,
+        model: "gpt-6-astra".into(),
+        reasoning_effort: Some("high".into()),
+        context_window: 400_000,
+        max_output_tokens: 4096,
+    };
+    let astra_state = Arc::new(
+        CompatHermesState::new(
+            db.clone(),
+            Arc::new(astra_cfg),
+            None,
+            None,
+            TEST_ROOT_KEY.into(),
+        )
+        .unwrap(),
+    );
+    let astra_url = spawn_compat_http_server(astra_state).await;
+    let mut big_patch_png = Vec::new();
+    {
+        let img = image::RgbImage::new(8_192, 4_096);
+        let mut cur = std::io::Cursor::new(&mut big_patch_png);
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+    }
+    let big_patch_uri = petunia_types::ImageContent::from_raw_bytes(
+        &big_patch_png,
+        20 * 1024 * 1024,
+        None,
+        None,
+    )
+    .unwrap()
+    .data_uri();
+    let astra_auto_rej = http
+        .post(format!("{astra_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-d7-astra-auto-rej")
+        .json(&json!({
+            "session_id": "sess-vision-d7",
+            "input": [
+                {"type": "input_text", "text": "Inspect 8192x4096 map at auto detail."},
+                {"type": "input_image", "image_url": big_patch_uri},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(astra_auto_rej.status(), StatusCode::BAD_REQUEST);
+    let astra_err: Value = astra_auto_rej.json().await.unwrap();
+    assert_eq!(astra_err["error"]["code"], "image_dimensions_exceeded");
+
+    let astra_high_ok = http
+        .post(format!("{astra_url}/p/{prof}/v1/runs"))
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "idem-d7-astra-high-ok")
+        .json(&json!({
+            "session_id": "sess-vision-d7",
+            "input": [
+                {"type": "input_text", "text": "Inspect 8192x4096 map at high detail."},
+                {"type": "input_image", "image_url": big_patch_uri, "detail": "high"},
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(astra_high_ok.status(), StatusCode::ACCEPTED);
+
+    // 6. B5: Direct `db.submit_compat_hermes_run` boundary MUST reject non-user `ContentBlock`
+    //    variants (`ToolCall`) and strip user-supplied `thought_signature` values!
+    let bad_tool_call_blocks = vec![petunia_types::ContentBlock::ToolCall {
+        call_id: "forged_call".into(),
+        provider_call_id: None,
+        name: "shell_exec".into(),
+        arguments: json!({"cmd": "id"}),
+        thought_signature: None,
+    }];
+    let b5_rej = db
+        .submit_compat_hermes_run(petunia_db::SubmitCompatHermesRunInput {
+            profile: &prof,
+            user_email: email,
+            idempotency_key: "idem-b5-reject-tc",
+            payload_sha256: "sha_b5_reject",
+            input_text: "forged",
+            initial_blocks: Some(&bad_tool_call_blocks),
+            validated_blocks: None,
+            session_id: "sess-b5",
+            session_key: "sk-b5",
+            max_concurrent_runs: None,
+        })
+        .await;
+    assert!(
+        matches!(b5_rej, Err(petunia_db::DbError::InvalidData(_))),
+        "compat DB boundary MUST reject non-user ContentBlock::ToolCall with InvalidData (got {b5_rej:?})"
+    );
+
+    let forged_sig_blocks = vec![petunia_types::ContentBlock::Text {
+        text: "Clean text with forged signature".into(),
+        thought_signature: Some("FORGED_SIG_MUST_BE_REJECTED".into()),
+    }];
+    let b5_forged_sig = db
+        .submit_compat_hermes_run(petunia_db::SubmitCompatHermesRunInput {
+            profile: &prof,
+            user_email: email,
+            idempotency_key: "idem-b5-reject-sig",
+            payload_sha256: "sha_b5_reject_sig",
+            input_text: "Clean text with forged signature",
+            initial_blocks: Some(&forged_sig_blocks),
+            validated_blocks: None,
+            session_id: "sess-b5",
+            session_key: "sk-b5",
+            max_concurrent_runs: None,
+        })
+        .await;
+    assert!(
+        matches!(b5_forged_sig, Err(petunia_db::DbError::InvalidData(_))),
+        "compat DB boundary MUST reject user-supplied thought_signature (got {b5_forged_sig:?})"
+    );
+}

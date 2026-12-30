@@ -29,6 +29,32 @@ pub enum ProfileKeyResolution {
 
 const PROFILE_SSH_KEY_LOCK_PREFIX: &str = "petunia_profile_ssh_key:";
 
+/// Invalidates all frozen conversation prefixes and skill snapshots for `email` inside the
+/// caller's transaction whenever the user's authority changes (`BB1`), so demotions never retain
+/// higher-rank skill indices or request shapes across mid-run compaction.
+async fn invalidate_user_frozen_prefixes_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    email: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE conversations
+         SET prompt_epoch = prompt_epoch + 1,
+             frozen_system_hash = NULL,
+             frozen_request_shape = NULL,
+             frozen_tool_contract_hash = NULL,
+             frozen_memory_snapshot = NULL,
+             frozen_skills_index = NULL,
+             last_prompt_tokens = NULL,
+             last_usage_epoch = NULL,
+             updated_at = now()
+         WHERE user_email = $1",
+    )
+    .bind(email)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl PetuniaDb {
     pub async fn upsert_user(
         &self,
@@ -40,6 +66,14 @@ impl PetuniaDb {
     ) -> Result<UserRow, DbError> {
         let email = normalize_email(email);
         let profile = sandbox_profile_for_email(&email);
+        let mut tx = self.pool.begin().await?;
+
+        let prev_rank: Option<i16> = sqlx::query_scalar(
+            "SELECT authority_rank FROM users WHERE email = $1 FOR UPDATE",
+        )
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let row = sqlx::query(
             "INSERT INTO users (email, display_name, authority, authority_rank, status, sandbox_profile, soul_markdown)
@@ -60,9 +94,14 @@ impl PetuniaDb {
         .bind(status.as_str())
         .bind(&profile)
         .bind(soul_markdown)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
 
+        if prev_rank.is_some_and(|r| r != authority.rank()) {
+            invalidate_user_frozen_prefixes_tx(&mut tx, &email).await?;
+        }
+
+        tx.commit().await?;
         parse_user_row(&row)
     }
 
@@ -182,23 +221,7 @@ impl PetuniaDb {
             .await?;
 
             if user.authority != authority {
-                // Invalidate frozen prefixes / skills snapshots on authority change.
-                sqlx::query(
-                    "UPDATE conversations
-                     SET prompt_epoch = prompt_epoch + 1,
-                         frozen_system_hash = NULL,
-                         frozen_request_shape = NULL,
-                         frozen_tool_contract_hash = NULL,
-                         frozen_memory_snapshot = NULL,
-                         frozen_skills_index = NULL,
-                         last_prompt_tokens = NULL,
-                         last_usage_epoch = NULL,
-                         updated_at = now()
-                     WHERE user_email = $1",
-                )
-                .bind(&email)
-                .execute(&mut *tx)
-                .await?;
+                invalidate_user_frozen_prefixes_tx(&mut tx, &email).await?;
             }
 
             sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
@@ -283,22 +306,7 @@ impl PetuniaDb {
         .fetch_one(&mut *tx)
         .await?;
         if user.authority != authority {
-            sqlx::query(
-                "UPDATE conversations
-                 SET prompt_epoch = prompt_epoch + 1,
-                     frozen_system_hash = NULL,
-                     frozen_request_shape = NULL,
-                     frozen_tool_contract_hash = NULL,
-                     frozen_memory_snapshot = NULL,
-                     frozen_skills_index = NULL,
-                     last_prompt_tokens = NULL,
-                     last_usage_epoch = NULL,
-                     updated_at = now()
-                 WHERE user_email = $1",
-            )
-            .bind(&email)
-            .execute(&mut *tx)
-            .await?;
+            invalidate_user_frozen_prefixes_tx(&mut tx, &email).await?;
         }
         sqlx::query("DELETE FROM compat_pending_profile_keys WHERE sandbox_profile = $1")
             .bind(&profile)
@@ -612,22 +620,7 @@ impl PetuniaDb {
 
         // Invalidate frozen prefixes / skills snapshots on all of this user's conversations
         // so demotions never retain higher-rank skills or request shapes.
-        sqlx::query(
-            "UPDATE conversations
-             SET prompt_epoch = prompt_epoch + 1,
-                 frozen_system_hash = NULL,
-                 frozen_request_shape = NULL,
-                 frozen_tool_contract_hash = NULL,
-                 frozen_memory_snapshot = NULL,
-                 frozen_skills_index = NULL,
-                 last_prompt_tokens = NULL,
-                 last_usage_epoch = NULL,
-                 updated_at = now()
-             WHERE user_email = $1",
-        )
-        .bind(&email)
-        .execute(&mut *tx)
-        .await?;
+        invalidate_user_frozen_prefixes_tx(&mut tx, &email).await?;
 
         tx.commit().await?;
         Ok(())

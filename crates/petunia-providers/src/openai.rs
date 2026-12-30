@@ -64,6 +64,13 @@ impl OpenAiResponsesProvider {
 
     /// Builds the deterministic JSON request body (public for snapshot/cache-prefix tests).
     pub fn build_request_body(&self, req: &TurnRequest) -> Result<Value, ProviderError> {
+        Self::build_request_body_for_protocol(req, self.api_protocol)
+    }
+
+    pub(crate) fn build_request_body_for_protocol(
+        req: &TurnRequest,
+        api_protocol: ApiProtocol,
+    ) -> Result<Value, ProviderError> {
         let origin = req.model.origin();
         let adapted = adapt_messages_for_origin(&req.messages, &origin)?;
 
@@ -82,6 +89,95 @@ impl OpenAiResponsesProvider {
             }));
         }
 
+        // G4: Enforce OpenAI's documented 1,500-image aggregate per-request limit on replay,
+        // degrading oldest excess images to fixed omission notices if > 1,500 survive.
+        let max_oai_images = req
+            .model
+            .max_images_per_request()
+            .unwrap_or(petunia_types::ModelSpec::OPENAI_MAX_IMAGES_PER_REQUEST);
+        let mut total_oai_candidate_images = 0usize;
+        for msg in &adapted {
+            for blk in &msg.blocks {
+                match blk {
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                        detail,
+                        width,
+                        height,
+                        is_animated,
+                        ..
+                    } if data_base64.len() <= req.model.max_inline_image_b64_bytes() => {
+                        let is_anim = is_animated.unwrap_or_else(|| {
+                            petunia_types::is_animated_gif_base64(media_type, data_base64)
+                        });
+                        let dims = match (*width, *height) {
+                            (Some(w), Some(h)) => Some((w, h)),
+                            _ => petunia_types::image_dimensions_from_base64(
+                                media_type,
+                                data_base64,
+                            ),
+                        };
+                        let ok = req
+                            .model
+                            .validate_image_support(media_type, is_anim, false)
+                            .is_ok()
+                            && dims.is_none_or(|(w, h)| {
+                                req.model
+                                    .validate_image_dimensions_with_detail(
+                                        w,
+                                        h,
+                                        detail.as_deref(),
+                                        1,
+                                    )
+                                    .is_ok()
+                            });
+                        if ok {
+                            total_oai_candidate_images += 1;
+                        }
+                    }
+                    ContentBlock::ToolResult { images, .. } => {
+                        for img in images {
+                            if img.data_base64.len() <= req.model.max_inline_image_b64_bytes() {
+                                let is_anim = img.is_animated.unwrap_or_else(|| {
+                                    petunia_types::is_animated_gif_base64(
+                                        &img.media_type,
+                                        &img.data_base64,
+                                    )
+                                });
+                                let dims = match (img.width, img.height) {
+                                    (Some(w), Some(h)) => Some((w, h)),
+                                    _ => petunia_types::image_dimensions_from_base64(
+                                        &img.media_type,
+                                        &img.data_base64,
+                                    ),
+                                };
+                                let ok = req
+                                    .model
+                                    .validate_tool_result_image_support(&img.media_type, is_anim)
+                                    .is_ok()
+                                    && dims.is_none_or(|(w, h)| {
+                                        req.model
+                                            .validate_image_dimensions_with_detail(
+                                                w,
+                                                h,
+                                                img.detail.as_deref(),
+                                                1,
+                                            )
+                                            .is_ok()
+                                    });
+                                if ok {
+                                    total_oai_candidate_images += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut remaining_oai_excess = total_oai_candidate_images.saturating_sub(max_oai_images);
+
         for msg in &adapted {
             match msg.role {
                 CanonicalRole::User => {
@@ -91,6 +187,74 @@ impl OpenAiResponsesProvider {
                         .filter_map(|b| match b {
                             ContentBlock::Text { text, .. } => {
                                 Some(json!({"type": "input_text", "text": text}))
+                            }
+                            ContentBlock::Image {
+                                media_type,
+                                data_base64,
+                                detail,
+                                source_path,
+                                width,
+                                height,
+                                is_animated,
+                            } => {
+                                let is_anim = is_animated.unwrap_or_else(|| {
+                                    petunia_types::is_animated_gif_base64(media_type, data_base64)
+                                });
+                                let dims = match (*width, *height) {
+                                    (Some(w), Some(h)) => Some((w, h)),
+                                    _ => petunia_types::image_dimensions_from_base64(
+                                        media_type,
+                                        data_base64,
+                                    ),
+                                };
+                                let dim_rejected = dims.is_some_and(|(w, h)| {
+                                    req.model
+                                        .validate_image_dimensions_with_detail(
+                                            w,
+                                            h,
+                                            detail.as_deref(),
+                                            1,
+                                        )
+                                        .is_err()
+                                });
+                                if data_base64.len() > req.model.max_inline_image_b64_bytes()
+                                    || dim_rejected
+                                {
+                                    Some(json!({
+                                        "type": "input_text",
+                                        "text": petunia_types::format_omitted_image_notice(
+                                            source_path.as_deref(),
+                                            false,
+                                        )
+                                    }))
+                                } else if req
+                                    .model
+                                    .validate_image_support(media_type, is_anim, false)
+                                    .is_err()
+                                {
+                                    Some(json!({
+                                        "type": "input_text",
+                                        "text": "[stored image omitted because the active OpenAI model does not support animated GIFs]"
+                                    }))
+                                } else if remaining_oai_excess > 0 {
+                                    remaining_oai_excess -= 1;
+                                    Some(json!({
+                                        "type": "input_text",
+                                        "text": petunia_types::format_omitted_image_notice(
+                                            source_path.as_deref(),
+                                            false,
+                                        )
+                                    }))
+                                } else {
+                                    let mut part = json!({
+                                        "type": "input_image",
+                                        "image_url": format!("data:{media_type};base64,{data_base64}"),
+                                    });
+                                    if let Some(d) = detail {
+                                        part["detail"] = Value::String(d.clone());
+                                    }
+                                    Some(part)
+                                }
                             }
                             _ => None,
                         })
@@ -138,7 +302,7 @@ impl OpenAiResponsesProvider {
                                     "arguments": args_str,
                                 }));
                             }
-                            ContentBlock::ToolResult { .. } => {}
+                            ContentBlock::Image { .. } | ContentBlock::ToolResult { .. } => {}
                         }
                     }
                     if !text_parts.is_empty() {
@@ -151,6 +315,7 @@ impl OpenAiResponsesProvider {
                             call_id,
                             provider_call_id,
                             content,
+                            images,
                             ..
                         } = block
                         {
@@ -159,10 +324,88 @@ impl OpenAiResponsesProvider {
                                 Value::String(s) => s.clone(),
                                 other => serde_json::to_string(other).unwrap_or_default(),
                             };
+                            let output_val = if images.is_empty() {
+                                Value::String(output_str)
+                            } else {
+                                let mut parts = Vec::with_capacity(images.len() + 1);
+                                if !output_str.is_empty() {
+                                    parts.push(json!({
+                                        "type": "input_text",
+                                        "text": output_str,
+                                    }));
+                                }
+                                for img in images {
+                                    let is_anim = img.is_animated.unwrap_or_else(|| {
+                                        petunia_types::is_animated_gif_base64(
+                                            &img.media_type,
+                                            &img.data_base64,
+                                        )
+                                    });
+                                    let dims = match (img.width, img.height) {
+                                        (Some(w), Some(h)) => Some((w, h)),
+                                        _ => petunia_types::image_dimensions_from_base64(
+                                            &img.media_type,
+                                            &img.data_base64,
+                                        ),
+                                    };
+                                    let dim_rejected = dims.is_some_and(|(w, h)| {
+                                        req.model
+                                            .validate_image_dimensions_with_detail(
+                                                w,
+                                                h,
+                                                img.detail.as_deref(),
+                                                1,
+                                            )
+                                            .is_err()
+                                    });
+                                    if img.data_base64.len() > req.model.max_inline_image_b64_bytes()
+                                        || dim_rejected
+                                    {
+                                        parts.push(json!({
+                                            "type": "input_text",
+                                            "text": petunia_types::format_omitted_image_notice(
+                                                img.source_path.as_deref(),
+                                                true,
+                                            )
+                                        }));
+                                    } else if req
+                                        .model
+                                        .validate_tool_result_image_support(
+                                            &img.media_type,
+                                            is_anim,
+                                        )
+                                        .is_err()
+                                    {
+                                        parts.push(json!({
+                                            "type": "input_text",
+                                            "text": "[stored tool-result image omitted because the active OpenAI model does not support animated GIFs]"
+                                        }));
+                                    } else if remaining_oai_excess > 0 {
+                                        remaining_oai_excess -= 1;
+                                        parts.push(json!({
+                                            "type": "input_text",
+                                            "text": petunia_types::format_omitted_image_notice(
+                                                img.source_path.as_deref(),
+                                                true,
+                                            )
+                                        }));
+                                    } else {
+                                        let mut img_part = json!({
+                                            "type": "input_image",
+                                            "image_url": img.data_uri(),
+                                        });
+                                        if let Some(d) = &img.detail {
+                                            img_part["detail"] = Value::String(d.clone());
+                                        }
+                                        parts.push(img_part);
+                                    }
+                                }
+                                Value::Array(parts)
+                            };
                             input.push(json!({
                                 "type": "function_call_output",
                                 "call_id": wire_id,
-                                "output": output_str,
+                                "output": output_val,
                             }));
                         }
                     }
@@ -198,10 +441,16 @@ impl OpenAiResponsesProvider {
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
         }
-        if let Some(effort) = &req.model.reasoning_effort {
+        if let Some(effort) = req
+            .model
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["reasoning"] = json!({"effort": effort});
         }
-        if self.api_protocol == ApiProtocol::OpenRouterResponses {
+        if api_protocol == ApiProtocol::OpenRouterResponses {
             body["session_id"] = Value::String(req.prompt_cache_key.clone());
         }
         Ok(body)

@@ -11,8 +11,8 @@ use petunia_providers::{
     OpenAiResponsesProvider, ProviderError, TurnRequest,
 };
 use petunia_types::{
-    ApiProtocol, CanonicalMessage, CanonicalRole, ContentBlock, ModelOrigin, ModelSpec,
-    ToolDefinition, UsageStatus,
+    ApiProtocol, CanonicalMessage, CanonicalRole, ContentBlock, ImageContent, ModelOrigin,
+    ModelSpec, ToolDefinition, UsageStatus,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -288,6 +288,51 @@ async fn gemini_wire_cassette_replaces_cumulative_usage_and_leaves_cache_write_n
     let out = collect_turn_stream(stream, "gemini-2.5-pro", |_| {}).await;
     assert!(out.error.is_none());
     assert_eq!(out.text, "Hi there");
+
+    // Z5: Prefixed `models/gemini-3-flash` MUST strip the optional `models/` prefix when building
+    // the HTTP endpoint URL (`/v1beta/models/gemini-3-flash:streamGenerateContent`), never
+    // producing `/v1beta/models/models/gemini-3-flash:streamGenerateContent`.
+    let flash_sse = vec![
+        "data: {\"responseId\":\"gem_3f\",\"modelVersion\":\"gemini-3-flash\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Prefixed ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4,\"totalTokenCount\":16}}\n\n".to_string(),
+    ];
+    let (flash_url, _, _) = spawn_mock_sse_server(
+        "/v1beta/models/gemini-3-flash:streamGenerateContent",
+        flash_sse,
+        None,
+    )
+    .await;
+    let flash_provider = GoogleGeminiProvider::with_base_url(
+        "gemini",
+        flash_url,
+        test_http_client(),
+        "gem-key",
+    );
+    let flash_req = TurnRequest {
+        model: ModelSpec {
+            provider: "gemini".into(),
+            api_protocol: ApiProtocol::GoogleGemini,
+            model: "models/gemini-3-flash".into(),
+            reasoning_effort: Some("low".into()),
+            context_window: 1_000_000,
+            max_output_tokens: 4096,
+        },
+        prompt_cache_key: "petunia:conv:gem-prefixed".into(),
+        system_blocks: vec!["Sys".into()],
+        tools: vec![],
+        messages: vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("hi")],
+            origin: None,
+        }],
+        allow_parallel_tool_calls: true,
+    };
+    let flash_stream = flash_provider
+        .stream_turn(flash_req, CancellationToken::new())
+        .await
+        .unwrap();
+    let flash_out = collect_turn_stream(flash_stream, "models/gemini-3-flash", |_| {}).await;
+    assert!(flash_out.error.is_none());
+    assert_eq!(flash_out.text, "Prefixed ok");
     assert_eq!(out.usage.usage_status, UsageStatus::Exact);
     assert_eq!(out.usage.uncached_input_tokens, Some(700));
     assert_eq!(out.usage.cache_read_tokens, Some(1500));
@@ -386,6 +431,7 @@ async fn gemini_thought_signature_preserves_visible_text_single_call_and_merges_
                 tool_name: "lookup".into(),
                 is_error: false,
                 content: json!({"found": true}),
+                images: Vec::new(),
             }],
             origin: None,
         },
@@ -1185,4 +1231,1196 @@ async fn non_2xx_error_body_reader_caps_oversized_response_to_64kib() {
         }
         other => panic!("expected ApiStatus, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn anthropic_reasoning_effort_wires_adaptive_thinking_and_output_config_on_wire() {
+    let sse = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_eff\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ];
+    let (base_url, captured, _) = spawn_mock_sse_server("/v1/messages", sse, None).await;
+    let provider = AnthropicMessagesProvider::with_base_url(
+        "anthropic",
+        base_url,
+        test_http_client(),
+        "ant-key",
+    );
+
+    let make_req = |model: &str, effort: Option<&str>| TurnRequest {
+        model: ModelSpec {
+            provider: "anthropic".into(),
+            api_protocol: ApiProtocol::AnthropicMessages,
+            model: model.into(),
+            reasoning_effort: effort.map(ToString::to_string),
+            context_window: 200_000,
+            max_output_tokens: 4096,
+        },
+        prompt_cache_key: "petunia:conv:eff".into(),
+        system_blocks: vec!["System".into()],
+        tools: vec![],
+        messages: vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("hi")],
+            origin: None,
+        }],
+        allow_parallel_tool_calls: true,
+    };
+
+    // Opus 4.6 + high effort -> adaptive thinking + output_config.effort="high" sent on the wire!
+    let stream = provider
+        .stream_turn(make_req("claude-opus-4-6", Some("high")), CancellationToken::new())
+        .await
+        .unwrap();
+    let out = collect_turn_stream(stream, "claude-opus-4-6", |_| {}).await;
+    assert!(out.error.is_none());
+    let wire_body = captured.lock().unwrap()[0].clone();
+    assert_eq!(wire_body["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(wire_body["output_config"], json!({"effort": "high"}));
+
+    // Opus 4.6 supports max, minimal->low, and disabled; rejects xhigh!
+    let max_body = provider
+        .build_request_body(&make_req("claude-opus-4-6", Some("max")))
+        .unwrap();
+    assert_eq!(max_body["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(max_body["output_config"], json!({"effort": "max"}));
+
+    let minimal_body = provider
+        .build_request_body(&make_req("claude-opus-4-6", Some("minimal")))
+        .unwrap();
+    assert_eq!(minimal_body["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(minimal_body["output_config"], json!({"effort": "low"}));
+
+    let disabled_body = provider
+        .build_request_body(&make_req("claude-opus-4-6", Some("none")))
+        .unwrap();
+    assert_eq!(disabled_body["thinking"], json!({"type": "disabled"}));
+    assert!(disabled_body.get("output_config").is_none());
+
+    assert!(matches!(
+        provider.build_request_body(&make_req("claude-opus-4-6", Some("xhigh"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+
+    // Opus 4.7 and Claude 5.x support xhigh; Opus/Sonnet 5.5/5.6 reject disabled/none,
+    // while Haiku 5.5, Opus 5, and Sonnet 5 allow disabled/none!
+    for model in [
+        "claude-opus-4-7",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+    ] {
+        let xhigh_body = provider
+            .build_request_body(&make_req(model, Some("xhigh")))
+            .unwrap();
+        assert_eq!(xhigh_body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(xhigh_body["output_config"], json!({"effort": "xhigh"}));
+    }
+    for model in [
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-mythos-preview",
+    ] {
+        assert!(
+            matches!(
+                provider.build_request_body(&make_req(model, Some("none"))),
+                Err(ProviderError::InvalidPayload(_))
+            ),
+            "{model} must reject thinking.type=disabled"
+        );
+        assert!(
+            matches!(
+                provider.build_request_body(&make_req(model, Some("between_tools"))),
+                Err(ProviderError::InvalidPayload(_))
+            ),
+            "{model} must reject thinking.type=between_tools"
+        );
+    }
+    // E3: `claude-mythos-preview` also rejects `xhigh` while accepting `high`/`max`.
+    assert!(matches!(
+        provider.build_request_body(&make_req("claude-mythos-preview", Some("xhigh"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+    let mythos_high = provider
+        .build_request_body(&make_req("claude-mythos-preview", Some("high")))
+        .unwrap();
+    assert_eq!(mythos_high["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(mythos_high["output_config"], json!({"effort": "high"}));
+    // R5-6 + A4: Anthropic supports `thinking.type = "between_tools"` strictly on Claude Sonnet 5.5!
+    for eff in ["off", "none", "disabled", "between_tools"] {
+        let bt = provider
+            .build_request_body(&make_req("claude-sonnet-5-5", Some(eff)))
+            .unwrap();
+        assert_eq!(
+            bt["thinking"],
+            json!({"type": "between_tools"}),
+            "claude-sonnet-5-5 reasoning_effort={eff} must map to between_tools"
+        );
+        assert!(bt.get("output_config").is_none());
+    }
+    for model in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5"] {
+        let dis = provider
+            .build_request_body(&make_req(model, Some("none")))
+            .unwrap();
+        assert_eq!(dis["thinking"], json!({"type": "disabled"}));
+        assert!(dis.get("output_config").is_none());
+    }
+
+    // Claude Opus 4.5 supports output_config.effort (low/medium/high) independently of adaptive
+    // thinking (omitting `thinking`), rejects xhigh/max, and allows disabled; other <=4.5 models
+    // (e.g. Sonnet 4.5) reject effort while allowing disabled.
+    let opus45_high = provider
+        .build_request_body(&make_req("claude-opus-4-5-20251101", Some("high")))
+        .unwrap();
+    assert!(opus45_high.get("thinking").is_none());
+    assert_eq!(opus45_high["output_config"], json!({"effort": "high"}));
+    for bad in ["xhigh", "max"] {
+        assert!(matches!(
+            provider.build_request_body(&make_req("claude-opus-4-5-20251101", Some(bad))),
+            Err(ProviderError::InvalidPayload(_))
+        ));
+    }
+    let opus45_dis = provider
+        .build_request_body(&make_req("claude-opus-4-5-20251101", Some("none")))
+        .unwrap();
+    assert_eq!(opus45_dis["thinking"], json!({"type": "disabled"}));
+    assert!(matches!(
+        provider.build_request_body(&make_req("claude-sonnet-4-5-20250929", Some("high"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+
+    let omitted_body = provider
+        .build_request_body(&make_req("claude-opus-4-6", None))
+        .unwrap();
+    assert!(omitted_body.get("thinking").is_none());
+    assert!(omitted_body.get("output_config").is_none());
+
+    // AE7 + AH6: `anthropic_model_enables_thinking` accounts for BOTH explicit thinking settings
+    // AND provider-default adaptive thinking when `reasoning_effort` is omitted across ALL Claude
+    // 5.x models (including hybrid Haiku 5.5, Opus 5, Sonnet 5 that default to adaptive thinking
+    // when omitted while still permitting explicit `none`/`disabled`!), while remaining false for
+    // opt-in Claude <= 4.x models with omitted effort or effort-only Opus 4.5!
+    for model in [
+        "claude-haiku-5-5",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-fable-5",
+        "claude-mythos-5",
+        "claude-mythos-preview",
+    ] {
+        assert!(
+            petunia_providers::anthropic_model_enables_thinking(model, None),
+            "AE7+AH6: {model} defaults to adaptive thinking when reasoning_effort is omitted"
+        );
+    }
+    for model in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5"] {
+        assert!(
+            !petunia_providers::anthropic_model_enables_thinking(model, Some("none")),
+            "AH6: hybrid {model} disables thinking when reasoning_effort='none'"
+        );
+    }
+    for model in [
+        "claude-opus-4-5-20251101",
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+    ] {
+        assert!(
+            !petunia_providers::anthropic_model_enables_thinking(model, None),
+            "AE7+AH6: opt-in {model} does NOT enable thinking by default when reasoning_effort is omitted"
+        );
+    }
+    assert!(!petunia_providers::anthropic_model_enables_thinking(
+        "claude-opus-4-5-20251101",
+        Some("high")
+    ));
+    assert!(petunia_providers::anthropic_model_enables_thinking(
+        "claude-opus-4-6",
+        Some("high")
+    ));
+    assert!(!petunia_providers::anthropic_model_enables_thinking(
+        "claude-opus-4-6",
+        Some("none")
+    ));
+    assert!(petunia_providers::anthropic_model_enables_thinking(
+        "claude-sonnet-5-5",
+        Some("none")
+    ));
+}
+
+#[test]
+fn gemini_reasoning_effort_maps_thinking_level_for_v3_plus_and_budget_for_v2_5() {
+    let provider = GoogleGeminiProvider::new(test_http_client(), "gem-key");
+    let make_req = |model: &str, effort: Option<&str>| TurnRequest {
+        model: ModelSpec {
+            provider: "gemini".into(),
+            api_protocol: ApiProtocol::GoogleGemini,
+            model: model.into(),
+            reasoning_effort: effort.map(ToString::to_string),
+            context_window: 1_000_000,
+            max_output_tokens: 4096,
+        },
+        prompt_cache_key: "petunia:conv:gem_eff".into(),
+        system_blocks: vec![],
+        tools: vec![],
+        messages: vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![ContentBlock::text("hi")],
+            origin: None,
+        }],
+        allow_parallel_tool_calls: true,
+    };
+
+    // Gemini 3 Pro Preview: supports ONLY LOW and HIGH (rejects MINIMAL/none, MEDIUM, XHIGH).
+    let v3_high = provider
+        .build_request_body(&make_req("gemini-3-pro-preview", Some("high")))
+        .unwrap();
+    assert_eq!(
+        v3_high["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel": "HIGH"})
+    );
+    let v3_low = provider
+        .build_request_body(&make_req("gemini-3-pro-preview", Some("low")))
+        .unwrap();
+    assert_eq!(
+        v3_low["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel": "LOW"})
+    );
+    for bad in ["none", "minimal", "medium", "xhigh"] {
+        assert!(
+            matches!(
+                provider.build_request_body(&make_req("gemini-3-pro-preview", Some(bad))),
+                Err(ProviderError::InvalidPayload(_))
+            ),
+            "gemini-3-pro-preview must reject effort={bad}"
+        );
+    }
+
+    // Gemini 3.1 Pro Preview: supports LOW, MEDIUM, HIGH (rejects MINIMAL/none and XHIGH).
+    let v31_med = provider
+        .build_request_body(&make_req("gemini-3.1-pro-preview", Some("medium")))
+        .unwrap();
+    assert_eq!(
+        v31_med["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel": "MEDIUM"})
+    );
+    assert!(matches!(
+        provider.build_request_body(&make_req("gemini-3.1-pro-preview", Some("xhigh"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+
+    // Gemini 4 Carbon & Argon: support LOW, MEDIUM, HIGH (reject MINIMAL/none AND XHIGH)!
+    for model in ["gemini-4-carbon", "gemini-4-argon"] {
+        let med = provider
+            .build_request_body(&make_req(model, Some("medium")))
+            .unwrap();
+        assert_eq!(
+            med["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "MEDIUM"})
+        );
+        for bad in ["none", "minimal", "xhigh"] {
+            assert!(
+                matches!(
+                    provider.build_request_body(&make_req(model, Some(bad))),
+                    Err(ProviderError::InvalidPayload(_))
+                ),
+                "{model} must reject effort={bad}"
+            );
+        }
+    }
+
+    // Gemini 4 Neon & Hydrogen: support LOW/MEDIUM/HIGH/XHIGH; reject MINIMAL/none!
+    for model in ["gemini-4-neon", "gemini-4-hydrogen"] {
+        let v4_xhigh = provider
+            .build_request_body(&make_req(model, Some("xhigh")))
+            .unwrap();
+        assert_eq!(
+            v4_xhigh["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "XHIGH"})
+        );
+        assert!(matches!(
+            provider.build_request_body(&make_req(model, Some("none"))),
+            Err(ProviderError::InvalidPayload(_))
+        ));
+    }
+    assert!(matches!(
+        provider.build_request_body(&make_req("gemini-4-neon", Some("minimal"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        provider.build_request_body(&make_req("gemini-4-neon", Some("2048"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+
+    // Models supporting MINIMAL (gemini-3-flash, gemini-helium) map none/minimal -> MINIMAL;
+    // gemini-helium also supports XHIGH.
+    for m in ["gemini-3-flash", "gemini-helium"] {
+        let min_body = provider
+            .build_request_body(&make_req(m, Some("none")))
+            .unwrap();
+        assert_eq!(
+            min_body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "MINIMAL"})
+        );
+    }
+    let hel_xhigh = provider
+        .build_request_body(&make_req("gemini-helium", Some("xhigh")))
+        .unwrap();
+    assert_eq!(
+        hel_xhigh["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel": "XHIGH"})
+    );
+
+    // AI6: Model-specific thinkingLevel families per Google AI Studio docs:
+    // - `gemini-3.1-flash-lite-image`: MINIMAL and HIGH only (rejects LOW, MEDIUM, XHIGH).
+    for (eff, expected) in [("none", "MINIMAL"), ("minimal", "MINIMAL"), ("high", "HIGH")] {
+        let b = provider
+            .build_request_body(&make_req("gemini-3.1-flash-lite-image", Some(eff)))
+            .unwrap();
+        assert_eq!(
+            b["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": expected}),
+            "gemini-3.1-flash-lite-image effort={eff}"
+        );
+    }
+    for bad in ["low", "medium", "xhigh"] {
+        assert!(
+            matches!(
+                provider.build_request_body(&make_req("gemini-3.1-flash-lite-image", Some(bad))),
+                Err(ProviderError::InvalidPayload(_))
+            ),
+            "gemini-3.1-flash-lite-image must reject effort={bad}"
+        );
+    }
+    // - `gemini-nano-banana-3` / `gemini-nano-banana-2.1`: MINIMAL, MEDIUM, HIGH (rejects LOW, XHIGH).
+    for m in ["gemini-nano-banana-3", "gemini-nano-banana-2.1"] {
+        for (eff, expected) in [("minimal", "MINIMAL"), ("medium", "MEDIUM"), ("high", "HIGH")] {
+            let b = provider.build_request_body(&make_req(m, Some(eff))).unwrap();
+            assert_eq!(
+                b["generationConfig"]["thinkingConfig"],
+                json!({"thinkingLevel": expected}),
+                "{m} effort={eff}"
+            );
+        }
+        for bad in ["low", "xhigh"] {
+            assert!(
+                matches!(
+                    provider.build_request_body(&make_req(m, Some(bad))),
+                    Err(ProviderError::InvalidPayload(_))
+                ),
+                "{m} must reject effort={bad}"
+            );
+        }
+    }
+    // - `gemini-robotics-er-2-preview`: MINIMAL, LOW, MEDIUM, HIGH (rejects XHIGH).
+    for (eff, expected) in [
+        ("none", "MINIMAL"),
+        ("minimal", "MINIMAL"),
+        ("low", "LOW"),
+        ("medium", "MEDIUM"),
+        ("high", "HIGH"),
+    ] {
+        let b = provider
+            .build_request_body(&make_req("gemini-robotics-er-2-preview", Some(eff)))
+            .unwrap();
+        assert_eq!(
+            b["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": expected}),
+            "gemini-robotics-er-2-preview effort={eff}"
+        );
+    }
+    assert!(matches!(
+        provider.build_request_body(&make_req("gemini-robotics-er-2-preview", Some("xhigh"))),
+        Err(ProviderError::InvalidPayload(_))
+    ));
+
+    // Still-served `gemini-2.5-flash-lite` preserves documented `thinkingBudget` settings
+    // (`none`/`0` disables thinking, `low|medium|high` map to valid budgets, `-1` enables dynamic),
+    // while deprecated `gemini-2.5-flash` (rerouted to 3.5-flash-lite) and `gemini-2.5-pro`
+    // reject explicit `reasoning_effort` clearly while still accepting `None`!
+    for (eff, expected_budget) in [
+        ("none", 0),
+        ("0", 0),
+        ("low", 1024),
+        ("medium", 8192),
+        ("high", 24576),
+        ("dynamic", -1),
+        ("-1", -1),
+        ("2048", 2048),
+    ] {
+        let lite_body = provider
+            .build_request_body(&make_req("gemini-2.5-flash-lite", Some(eff)))
+            .unwrap();
+        assert_eq!(
+            lite_body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget": expected_budget}),
+            "gemini-2.5-flash-lite reasoning_effort={eff}"
+        );
+    }
+    for bad_eff in ["-2", "100", "99999", "turbo"] {
+        assert!(
+            matches!(
+                provider.build_request_body(&make_req("gemini-2.5-flash-lite", Some(bad_eff))),
+                Err(ProviderError::InvalidPayload(_))
+            ),
+            "gemini-2.5-flash-lite must reject invalid reasoning_effort={bad_eff}"
+        );
+    }
+
+    for deprecated in ["gemini-2.5-pro", "gemini-2.5-flash"] {
+        for eff in ["none", "medium", "2048"] {
+            assert!(
+                matches!(
+                    provider.build_request_body(&make_req(deprecated, Some(eff))),
+                    Err(ProviderError::InvalidPayload(_))
+                ),
+                "deprecated {deprecated} must reject reasoning_effort={eff}"
+            );
+        }
+        let dep_none = provider
+            .build_request_body(&make_req(deprecated, None))
+            .unwrap();
+        assert!(dep_none["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    let none_set = provider
+        .build_request_body(&make_req("gemini-3-pro", None))
+        .unwrap();
+    assert!(none_set["generationConfig"].get("thinkingConfig").is_none());
+}
+
+#[test]
+fn multimodal_user_and_tool_result_images_serialize_natively_across_all_providers() {
+    // 1x1 transparent PNG bytes.
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let img = ImageContent::from_raw_bytes(
+        png_bytes,
+        1024 * 1024,
+        Some("high".into()),
+        Some("inputs/pole_01.png".into()),
+    )
+    .unwrap();
+    let expected_b64 = img.data_base64.clone();
+    let expected_uri = img.data_uri();
+
+    let ant_origin = ModelOrigin {
+        provider: "anthropic".into(),
+        api_protocol: ApiProtocol::AnthropicMessages,
+        model: "claude-opus-4-6".into(),
+    };
+    let messages = vec![
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            blocks: vec![
+                ContentBlock::text("Inspect this pole photo."),
+                ContentBlock::image(img.clone()),
+            ],
+            origin: None,
+        },
+        CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            origin: Some(ant_origin.clone()),
+            blocks: vec![
+                ContentBlock::OpaqueReasoning {
+                    origin: ant_origin,
+                    raw: json!({"type": "thinking", "thinking": "internal", "signature": "sig"}),
+                },
+                ContentBlock::ToolCall {
+                    call_id: "tc_view_1".into(),
+                    provider_call_id: Some("toolu_view_1".into()),
+                    name: "view_image".into(),
+                    arguments: json!({"path": "inputs/pole_01.png", "detail": "high"}),
+                    thought_signature: None,
+                },
+            ],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::Tool,
+            origin: None,
+            blocks: vec![ContentBlock::ToolResult {
+                call_id: "tc_view_1".into(),
+                provider_call_id: Some("toolu_view_1".into()),
+                tool_name: "view_image".into(),
+                is_error: false,
+                content: json!({"relative_path": "inputs/pole_01.png", "media_type": "image/png"}),
+                images: vec![img],
+            }],
+        },
+    ];
+
+    // 1. OpenAI Responses (also exercises cross-provider replay from Anthropic -> OpenAI!)
+    let oai = OpenAiResponsesProvider::openai(test_http_client(), "k");
+    let oai_body = oai
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "openai".into(),
+                api_protocol: ApiProtocol::OpenAiResponses,
+                model: "gpt-6.2-sol".into(),
+                reasoning_effort: Some("high".into()),
+                context_window: 200_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: messages.clone(),
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    assert_eq!(oai_body["input"][1]["content"][1]["type"], "input_image");
+    assert_eq!(oai_body["input"][1]["content"][1]["image_url"], expected_uri);
+    assert_eq!(oai_body["input"][1]["content"][1]["detail"], "high");
+    let fco = &oai_body["input"][3];
+    assert_eq!(fco["type"], "function_call_output");
+    assert_eq!(fco["call_id"], "tc_view_1");
+    assert_eq!(fco["output"][0]["type"], "input_text");
+    assert_eq!(fco["output"][1]["type"], "input_image");
+    assert_eq!(fco["output"][1]["image_url"], expected_uri);
+    assert_eq!(fco["output"][1]["detail"], "high");
+    assert!(
+        !serde_json::to_string(&oai_body).unwrap().contains("\"thinking\""),
+        "foreign Anthropic thinking must be stripped while preserving images"
+    );
+
+    // 2. Anthropic Messages
+    let ant = AnthropicMessagesProvider::new(test_http_client(), "k");
+    let ant_body = ant
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "anthropic".into(),
+                api_protocol: ApiProtocol::AnthropicMessages,
+                model: "claude-opus-4-6".into(),
+                reasoning_effort: Some("medium".into()),
+                context_window: 200_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: messages.clone(),
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    assert_eq!(ant_body["messages"][0]["content"][1]["type"], "image");
+    assert_eq!(ant_body["messages"][0]["content"][1]["source"]["type"], "base64");
+    assert_eq!(ant_body["messages"][0]["content"][1]["source"]["media_type"], "image/png");
+    assert_eq!(ant_body["messages"][0]["content"][1]["source"]["data"], expected_b64);
+    let tr = &ant_body["messages"][2]["content"][0];
+    assert_eq!(tr["type"], "tool_result");
+    assert_eq!(tr["tool_use_id"], "toolu_view_1");
+    assert_eq!(tr["content"][0]["type"], "text");
+    assert_eq!(tr["content"][1]["type"], "image");
+    assert_eq!(tr["content"][1]["source"]["data"], expected_b64);
+    assert!(serde_json::to_string(&ant_body).unwrap().matches("cache_control").count() <= 4);
+
+    // 3. Google Gemini
+    let gem = GoogleGeminiProvider::new(test_http_client(), "k");
+    let gem_body = gem
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "gemini".into(),
+                api_protocol: ApiProtocol::GoogleGemini,
+                model: "gemini-3-pro".into(),
+                reasoning_effort: Some("high".into()),
+                context_window: 1_000_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages,
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    assert_eq!(gem_body["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(gem_body["contents"][0]["parts"][1]["inlineData"]["data"], expected_b64);
+    // Tool result image MUST be nested inside `functionResponse.parts`, NEVER as a sibling part!
+    let tool_turn_parts = gem_body["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(tool_turn_parts.len(), 1);
+    let fr = &tool_turn_parts[0]["functionResponse"];
+    assert_eq!(fr["name"], "view_image");
+    assert_eq!(fr["parts"][0]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(fr["parts"][0]["inlineData"]["data"], expected_b64);
+    assert_eq!(fr["parts"][0]["inlineData"]["displayName"], "inputs/pole_01.png");
+
+    // 4. S3 cross-model replay: switching an existing conversation to Gemini 2.5 (or Gemini 3+
+    //    with a stored GIF tool result) preserves the closed functionResponse and replaces ONLY
+    //    the incompatible image with a fixed replay notice instead of failing the turn!
+    // Valid decodable 1x1 GIF89a container.
+    let valid_gif_bytes: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xFF, 0xFF, 0xFF, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
+        0x02, 0x4C, 0x01, 0x00, 0x3B,
+    ];
+    let gif_img = ImageContent::from_raw_bytes(valid_gif_bytes, 1024, None, None).unwrap();
+    let png_img = ImageContent::from_raw_bytes(png_bytes, 1024, None, None).unwrap();
+    let gem25_replay = gem
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "gemini".into(),
+                api_protocol: ApiProtocol::GoogleGemini,
+                model: "gemini-2.5-pro".into(),
+                reasoning_effort: None,
+                context_window: 1_000_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec![],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::Tool,
+                origin: None,
+                blocks: vec![ContentBlock::ToolResult {
+                    call_id: "tc_1".into(),
+                    provider_call_id: Some("call_1".into()),
+                    tool_name: "view_image".into(),
+                    is_error: false,
+                    content: json!({"ok": true}),
+                    images: vec![png_img.clone()],
+                }],
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let fr25 = &gem25_replay["contents"][0]["parts"][0]["functionResponse"];
+    assert_eq!(fr25["name"], "view_image");
+    assert!(fr25.get("id").is_none(), "foreign provider_call_id is stripped on model switch");
+    assert_eq!(fr25["response"]["ok"], true);
+    assert!(fr25["response"]["_replay_note"].as_str().unwrap().contains("1 stored tool-result image"));
+    assert!(fr25.get("parts").is_none());
+
+    let gem3_mixed_replay = gem
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "gemini".into(),
+                api_protocol: ApiProtocol::GoogleGemini,
+                model: "gemini-3-pro-preview".into(),
+                reasoning_effort: None,
+                context_window: 1_000_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec![],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::Tool,
+                origin: None,
+                blocks: vec![ContentBlock::ToolResult {
+                    call_id: "tc_2".into(),
+                    provider_call_id: None,
+                    tool_name: "view_image".into(),
+                    is_error: false,
+                    content: json!({"ok": true}),
+                    images: vec![gif_img, png_img],
+                }],
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let fr3 = &gem3_mixed_replay["contents"][0]["parts"][0]["functionResponse"];
+    assert_eq!(fr3["response"]["ok"], true);
+    assert!(fr3["response"]["_replay_note"].as_str().unwrap().contains("1 stored tool-result image"));
+    assert_eq!(fr3["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(fr3["parts"][0]["inlineData"]["mimeType"], "image/png");
+
+    // 5. R4-5 cross-model user-turn & animated-GIF replay degradation:
+    //    - Switching to Gemini degrades a stored user-turn GIF to a fixed text notice.
+    //    - Switching to OpenAI degrades an animated 2-frame GIF (both user-turn & tool-result)
+    //      to a fixed text notice while keeping a static 1-frame GIF intact!
+    let anim_gif_bytes: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x3B,
+    ];
+    let static_gif_img = ImageContent::from_raw_bytes(valid_gif_bytes, 1024, None, None).unwrap();
+    let anim_gif_img = ImageContent::from_raw_bytes(anim_gif_bytes, 1024, None, None).unwrap();
+
+    let gem_user_gif = gem
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "gemini".into(),
+                api_protocol: ApiProtocol::GoogleGemini,
+                model: "gemini-3-flash".into(),
+                reasoning_effort: None,
+                context_window: 1_000_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec![],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: vec![
+                    ContentBlock::text("Old user GIF"),
+                    ContentBlock::image(static_gif_img.clone()),
+                ],
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let gem_user_parts = gem_user_gif["contents"][0]["parts"].as_array().unwrap();
+    assert!(gem_user_parts[1].get("inlineData").is_none());
+    assert!(gem_user_parts[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("active Gemini model does not support this image format"));
+
+    let oai_gif_replay = oai
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "openai".into(),
+                api_protocol: ApiProtocol::OpenAiResponses,
+                model: "gpt-6.2-sol".into(),
+                reasoning_effort: None,
+                context_window: 200_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec![],
+            tools: vec![],
+            messages: vec![
+                CanonicalMessage {
+                    role: CanonicalRole::User,
+                    origin: None,
+                    blocks: vec![
+                        ContentBlock::image(static_gif_img),
+                        ContentBlock::image(anim_gif_img.clone()),
+                    ],
+                },
+                CanonicalMessage {
+                    role: CanonicalRole::Tool,
+                    origin: None,
+                    blocks: vec![ContentBlock::ToolResult {
+                        call_id: "tc_anim".into(),
+                        provider_call_id: None,
+                        tool_name: "view_image".into(),
+                        is_error: false,
+                        content: json!({"ok": true}),
+                        images: vec![anim_gif_img],
+                    }],
+                },
+            ],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let oai_user_content = oai_gif_replay["input"][0]["content"].as_array().unwrap();
+    assert_eq!(oai_user_content[0]["type"], "input_image", "static GIF stays inline on OpenAI");
+    assert_eq!(oai_user_content[1]["type"], "input_text", "animated GIF degrades to replay notice");
+    assert!(oai_user_content[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("active OpenAI model does not support animated GIFs"));
+    let oai_fco_out = oai_gif_replay["input"][1]["output"].as_array().unwrap();
+    assert_eq!(oai_fco_out.len(), 2);
+    assert_eq!(oai_fco_out[1]["type"], "input_text");
+    assert!(oai_fco_out[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("stored tool-result image omitted"));
+
+    // 6. A6 cross-model per-image size guard: an 8 MiB JPEG (~11.2 MB b64, valid on OpenAI's
+    //    20 MiB per-image limit) degrades cleanly to a fixed omission notice when replayed on
+    //    Claude (10 MB encoded limit) across BOTH user turns and tool results!
+    let huge_oai_img = ImageContent {
+        media_type: "image/jpeg".into(),
+        data_base64: "A".repeat(11_200_000),
+        detail: None,
+        source_path: Some("inputs/huge_aerial.jpg".into()),
+        width: None,
+        height: None,
+        is_animated: Some(false),
+    };
+    let claude_oversized_replay = ant
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "anthropic".into(),
+                api_protocol: ApiProtocol::AnthropicMessages,
+                model: "claude-opus-5-6".into(),
+                reasoning_effort: Some("high".into()),
+                context_window: 200_000,
+                max_output_tokens: 4096,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![
+                CanonicalMessage {
+                    role: CanonicalRole::User,
+                    origin: None,
+                    blocks: vec![
+                        ContentBlock::text("Old OpenAI aerial photo"),
+                        ContentBlock::image(huge_oai_img.clone()),
+                    ],
+                },
+                CanonicalMessage {
+                    role: CanonicalRole::Assistant,
+                    origin: None,
+                    blocks: vec![ContentBlock::ToolCall {
+                        call_id: "tc_big_jpg".into(),
+                        provider_call_id: None,
+                        name: "view_image".into(),
+                        arguments: json!({"path": "inputs/huge_aerial.jpg"}),
+                        thought_signature: None,
+                    }],
+                },
+                CanonicalMessage {
+                    role: CanonicalRole::Tool,
+                    origin: None,
+                    blocks: vec![ContentBlock::ToolResult {
+                        call_id: "tc_big_jpg".into(),
+                        provider_call_id: None,
+                        tool_name: "view_image".into(),
+                        is_error: false,
+                        content: json!({"ok": true}),
+                        images: vec![huge_oai_img],
+                    }],
+                },
+            ],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let c_user = claude_oversized_replay["messages"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(c_user[1]["type"], "text", "oversized OpenAI image must degrade on Claude user turn");
+    assert!(c_user[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier uploaded image omitted"));
+    let c_tr = claude_oversized_replay["messages"][2]["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(c_tr[1]["type"], "text", "oversized OpenAI image must degrade on Claude tool result");
+    assert!(c_tr[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier workspace image omitted"));
+
+    // 7. B4 Claude dimension limits on replay:
+    //    - A real 9,000x800 PNG (even with `width: None, height: None`, proving header dimension
+    //      detection works on legacy rows!) degrades cleanly on Claude replay.
+    //    - When total request images exceed 20 (21 images: 20 small 100x100 + one 2,500x2,500),
+    //      the 2,500x2,500 image degrades cleanly while the 20 small images remain inline!
+    let mut wide_png_bytes = Vec::new();
+    {
+        let img = image::RgbImage::new(9_000, 800);
+        let mut cur = std::io::Cursor::new(&mut wide_png_bytes);
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+    }
+    let mut wide_img =
+        ImageContent::from_raw_bytes(&wide_png_bytes, 10 * 1024 * 1024, None, Some("panorama.png".into()))
+            .unwrap();
+    assert_eq!((wide_img.width, wide_img.height), (Some(9_000), Some(800)));
+    // Clear cached dims to verify fallback header inspection on legacy persisted rows!
+    wide_img.width = None;
+    wide_img.height = None;
+
+    let claude_dim_model = ModelSpec {
+        provider: "anthropic".into(),
+        api_protocol: ApiProtocol::AnthropicMessages,
+        model: "claude-opus-5-6".into(),
+        reasoning_effort: Some("high".into()),
+        context_window: 200_000,
+        max_output_tokens: 4096,
+    };
+    let wide_replay = ant
+        .build_request_body(&TurnRequest {
+            model: claude_dim_model.clone(),
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: vec![
+                    ContentBlock::text("Panorama"),
+                    ContentBlock::image(wide_img),
+                ],
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let wide_user_blks = wide_replay["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(wide_user_blks[1]["type"], "text", "9000x800 image must degrade on Claude replay");
+    assert!(wide_user_blks[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier uploaded image omitted"));
+
+    // B4: When >20 images are sent on Claude:
+    // - 2,500x2,500 is VALID (<= 3,000 px documented limit for >20 images), so all 21 stay inline!
+    // - 4,000x4,000 exceeds the 3,000 px >20-image limit, so it degrades while the 20 small stay!
+    // - 105 small images on 200k-context Claude caps at 100, while 1M-context Claude keeps all 105!
+    let mut twenty_one_valid = vec![ContentBlock::text("21 valid images")];
+    for idx in 0..20 {
+        twenty_one_valid.push(ContentBlock::Image {
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            detail: None,
+            source_path: Some(format!("small_{idx}.png")),
+            width: Some(100),
+            height: Some(100),
+            is_animated: Some(false),
+        });
+    }
+    twenty_one_valid.push(ContentBlock::Image {
+        media_type: "image/png".into(),
+        data_base64: "AAAA".into(),
+        detail: None,
+        source_path: Some("valid_2500.png".into()),
+        width: Some(2_500),
+        height: Some(2_500),
+        is_animated: Some(false),
+    });
+    let valid_21_replay = ant
+        .build_request_body(&TurnRequest {
+            model: claude_dim_model.clone(),
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: twenty_one_valid.clone(),
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let valid_21_imgs = valid_21_replay["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .count();
+    assert_eq!(
+        valid_21_imgs, 21,
+        "2500x2500 image is valid under Claude's 3000px >20-image limit"
+    );
+
+    let mut twenty_one_over_3k = twenty_one_valid;
+    twenty_one_over_3k[21] = ContentBlock::Image {
+        media_type: "image/png".into(),
+        data_base64: "AAAA".into(),
+        detail: None,
+        source_path: Some("over_3k.png".into()),
+        width: Some(4_000),
+        height: Some(4_000),
+        is_animated: Some(false),
+    };
+    let many_replay = ant
+        .build_request_body(&TurnRequest {
+            model: claude_dim_model.clone(),
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: twenty_one_over_3k,
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let many_blks = many_replay["messages"][0]["content"].as_array().unwrap();
+    let inline_img_count = many_blks.iter().filter(|b| b["type"] == "image").count();
+    assert_eq!(
+        inline_img_count, 20,
+        "20 small images remain inline; 4000x4000 degrades on >20 image request"
+    );
+    assert_eq!(many_blks[21]["type"], "text");
+    assert!(many_blks[21]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier uploaded image omitted"));
+
+    let mut hundred_five = vec![ContentBlock::text("105 images")];
+    for idx in 0..105 {
+        hundred_five.push(ContentBlock::Image {
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            detail: None,
+            source_path: Some(format!("s_{idx}.png")),
+            width: Some(64),
+            height: Some(64),
+            is_animated: Some(false),
+        });
+    }
+    let cap_200k = ant
+        .build_request_body(&TurnRequest {
+            model: claude_dim_model.clone(),
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: hundred_five.clone(),
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let c200_imgs = cap_200k["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .count();
+    assert_eq!(c200_imgs, 100, "200k Claude model caps at 100 images per request");
+
+    let claude_1m = ModelSpec {
+        context_window: 1_000_000,
+        ..claude_dim_model
+    };
+    let cap_1m = ant
+        .build_request_body(&TurnRequest {
+            model: claude_1m,
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: hundred_five,
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let c1m_imgs = cap_1m["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .count();
+    assert_eq!(c1m_imgs, 105, ">200k Claude tier permits up to 600 images per request");
+
+    // G4: OpenAI caps total inline images at 1,500 per request, degrading oldest excess image(s)
+    // to fixed omission notices while keeping the newest 1,500 inline!
+    let mut oai_1501 = vec![ContentBlock::text("1501 tiny photos")];
+    for idx in 0..1_501 {
+        oai_1501.push(ContentBlock::Image {
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            detail: Some("low".into()),
+            source_path: Some(format!("o_{idx}.png")),
+            width: Some(1),
+            height: Some(1),
+            is_animated: Some(false),
+        });
+    }
+    let oai_prov = OpenAiResponsesProvider::openai(test_http_client(), "k");
+    let oai_cap_body = oai_prov
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "openai".into(),
+                api_protocol: ApiProtocol::OpenAiResponses,
+                model: "gpt-6.2-sol".into(),
+                reasoning_effort: None,
+                context_window: 272_000,
+                max_output_tokens: 1024,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: oai_1501,
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let oai_parts = oai_cap_body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "user")
+        .unwrap()["content"]
+        .as_array()
+        .unwrap();
+    let oai_inline_imgs = oai_parts.iter().filter(|p| p["type"] == "input_image").count();
+    assert_eq!(
+        oai_inline_imgs, 1_500,
+        "G4: OpenAI serializer MUST cap total inline images at 1,500 per request"
+    );
+    assert_eq!(oai_parts[1]["type"], "input_text");
+    assert!(oai_parts[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier uploaded image omitted"));
+
+    // H3: Gemini caps total inline images at 3,600 per request, degrading oldest excess image(s)
+    // to fixed omission notices while keeping the newest 3,600 inline!
+    let mut gem_3601 = vec![ContentBlock::text("3601 tiny photos")];
+    for idx in 0..3_601 {
+        gem_3601.push(ContentBlock::Image {
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            detail: None,
+            source_path: Some(format!("g_{idx}.png")),
+            width: Some(1),
+            height: Some(1),
+            is_animated: Some(false),
+        });
+    }
+    let gem_prov = GoogleGeminiProvider::new(test_http_client(), "k");
+    let gem_cap_body = gem_prov
+        .build_request_body(&TurnRequest {
+            model: ModelSpec {
+                provider: "gemini".into(),
+                api_protocol: ApiProtocol::GoogleGemini,
+                model: "gemini-3-flash".into(),
+                reasoning_effort: None,
+                context_window: 1_000_000,
+                max_output_tokens: 1024,
+            },
+            prompt_cache_key: "k".into(),
+            system_blocks: vec!["Sys".into()],
+            tools: vec![],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                origin: None,
+                blocks: gem_3601,
+            }],
+            allow_parallel_tool_calls: true,
+        })
+        .unwrap();
+    let gem_parts = gem_cap_body["contents"][0]["parts"].as_array().unwrap();
+    let gem_inline_imgs = gem_parts
+        .iter()
+        .filter(|p| p.get("inlineData").is_some())
+        .count();
+    assert_eq!(
+        gem_inline_imgs, 3_600,
+        "H3: Gemini serializer MUST cap total inline images at 3,600 per request"
+    );
+    assert!(gem_parts[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier uploaded image omitted"));
 }

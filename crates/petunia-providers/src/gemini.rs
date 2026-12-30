@@ -50,8 +50,49 @@ impl GoogleGeminiProvider {
     }
 
     pub fn build_request_body(&self, req: &TurnRequest) -> Result<Value, ProviderError> {
+        Self::build_request_body_static(req)
+    }
+
+    pub(crate) fn build_request_body_static(req: &TurnRequest) -> Result<Value, ProviderError> {
         let origin = req.model.origin();
         let adapted = adapt_messages_for_origin(&req.messages, &origin)?;
+
+        // H3: Enforce Gemini's documented 3,600-image per-request ceiling across user uploads
+        // and tool results, degrading the oldest excess images to fixed omission notices on replay!
+        let max_gem_images = req
+            .model
+            .max_images_per_request()
+            .unwrap_or(petunia_types::ModelSpec::GEMINI_MAX_IMAGES_PER_REQUEST);
+        let mut total_gem_candidate_images = 0usize;
+        for msg in &adapted {
+            for blk in &msg.blocks {
+                match blk {
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                        ..
+                    } if data_base64.len() <= req.model.max_inline_image_b64_bytes()
+                        && req.model.validate_image_support(media_type, false, false).is_ok() =>
+                    {
+                        total_gem_candidate_images += 1;
+                    }
+                    ContentBlock::ToolResult { images, .. } => {
+                        for img in images {
+                            if img.data_base64.len() <= req.model.max_inline_image_b64_bytes()
+                                && req
+                                    .model
+                                    .validate_tool_result_image_support(&img.media_type, false)
+                                    .is_ok()
+                            {
+                                total_gem_candidate_images += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut remaining_gem_excess = total_gem_candidate_images.saturating_sub(max_gem_images);
 
         let mut contents: Vec<Value> = Vec::new();
         for msg in &adapted {
@@ -62,6 +103,47 @@ impl GoogleGeminiProvider {
                         .iter()
                         .filter_map(|b| match b {
                             ContentBlock::Text { text, .. } => Some(json!({"text": text})),
+                            ContentBlock::Image {
+                                media_type,
+                                data_base64,
+                                source_path,
+                                ..
+                            } => {
+                                // Degrade historical incompatible or oversized user-turn images
+                                // (e.g., GIF or 20 MiB OpenAI photo replayed on Gemini's 12 MiB
+                                // limit) into a fixed text notice without mutating stored DB.
+                                if data_base64.len() > req.model.max_inline_image_b64_bytes() {
+                                    Some(json!({
+                                        "text": petunia_types::format_omitted_image_notice(
+                                            source_path.as_deref(),
+                                            false,
+                                        )
+                                    }))
+                                } else if req
+                                    .model
+                                    .validate_image_support(media_type, false, false)
+                                    .is_err()
+                                {
+                                    Some(json!({
+                                        "text": "[stored image omitted because the active Gemini model does not support this image format]"
+                                    }))
+                                } else if remaining_gem_excess > 0 {
+                                    remaining_gem_excess -= 1;
+                                    Some(json!({
+                                        "text": petunia_types::format_omitted_image_notice(
+                                            source_path.as_deref(),
+                                            false,
+                                        )
+                                    }))
+                                } else {
+                                    Some(json!({
+                                        "inlineData": {
+                                            "mimeType": media_type,
+                                            "data": data_base64,
+                                        }
+                                    }))
+                                }
+                            }
                             _ => None,
                         })
                         .collect();
@@ -103,38 +185,89 @@ impl GoogleGeminiProvider {
                                 }
                                 Some(part)
                             }
-                            ContentBlock::ToolResult { .. } => None,
+                            ContentBlock::Image { .. } | ContentBlock::ToolResult { .. } => None,
                         })
                         .collect();
                     ("model", p)
                 }
                 CanonicalRole::Tool => {
-                    let p: Vec<Value> = msg
-                        .blocks
-                        .iter()
-                        .filter_map(|b| match b {
-                            ContentBlock::ToolResult {
-                                provider_call_id,
-                                tool_name,
-                                content,
-                                ..
-                            } => {
-                                let resp_obj = match content {
-                                    Value::Object(_) => content.clone(),
-                                    other => json!({"result": other}),
-                                };
-                                let mut fr = json!({
-                                    "name": tool_name,
-                                    "response": resp_obj,
-                                });
-                                if let Some(pid) = provider_call_id {
-                                    fr["id"] = Value::String(pid.clone());
+                    let mut p: Vec<Value> = Vec::new();
+                    for b in &msg.blocks {
+                        if let ContentBlock::ToolResult {
+                            provider_call_id,
+                            tool_name,
+                            content,
+                            images,
+                            ..
+                        } = b
+                        {
+                            let mut resp_obj = match content {
+                                Value::Object(_) => content.clone(),
+                                other => json!({"result": other}),
+                            };
+                            let mut fr_parts: Vec<Value> = Vec::new();
+                            let mut omitted_incompatible: usize = 0;
+                            let mut omitted_excess: usize = 0;
+                            for img in images {
+                                // Preserve closed tool-result turns cleanly after a model switch
+                                // (e.g., OpenAI/Anthropic -> Gemini 2.5, or Gemini 3+ replaying
+                                // a stored GIF): drop only incompatible images in the replay copy
+                                // and attach a fixed notice without mutating stored history.
+                                if img.data_base64.len() > req.model.max_inline_image_b64_bytes()
+                                    || req
+                                        .model
+                                        .validate_tool_result_image_support(&img.media_type, false)
+                                        .is_err()
+                                {
+                                    omitted_incompatible += 1;
+                                    continue;
                                 }
-                                Some(json!({"functionResponse": fr}))
+                                if remaining_gem_excess > 0 {
+                                    remaining_gem_excess -= 1;
+                                    omitted_excess += 1;
+                                    continue;
+                                }
+                                let mut blob = json!({
+                                    "mimeType": img.media_type,
+                                    "data": img.data_base64,
+                                });
+                                if let Some(ref sp) = img.source_path {
+                                    blob["displayName"] = Value::String(sp.clone());
+                                }
+                                fr_parts.push(json!({"inlineData": blob}));
                             }
-                            _ => None,
-                        })
-                        .collect();
+                            if (omitted_incompatible > 0 || omitted_excess > 0)
+                                && let Some(obj) = resp_obj.as_object_mut()
+                            {
+                                let mut notes = Vec::new();
+                                if omitted_incompatible > 0 {
+                                    notes.push(format!(
+                                        "{omitted_incompatible} stored tool-result image(s) omitted because the active Gemini model does not support that image format in function responses"
+                                    ));
+                                }
+                                if omitted_excess > 0 {
+                                    notes.push(format!(
+                                        "{omitted_excess} stored tool-result image(s) omitted to stay within Gemini's {max_gem_images}-image per-request limit"
+                                    ));
+                                }
+                                obj.insert(
+                                    "_replay_note".to_string(),
+                                    Value::String(notes.join("; ")),
+                                );
+                            }
+                            let mut fr = json!({
+                                "name": tool_name,
+                                "response": resp_obj,
+                            });
+                            if let Some(pid) = provider_call_id {
+                                fr["id"] = Value::String(pid.clone());
+                            }
+                            if !fr_parts.is_empty() {
+                                fr["parts"] = Value::Array(fr_parts);
+                            }
+                            p.push(json!({"functionResponse": fr}));
+                        }
+                    }
                     ("user", p)
                 }
             };
@@ -152,11 +285,18 @@ impl GoogleGeminiProvider {
             contents.push(json!({"role": role, "parts": parts}));
         }
 
+        let mut gen_cfg = json!({
+            "maxOutputTokens": req.model.max_output_tokens,
+        });
+        if let Some(thinking_cfg) =
+            build_gemini_thinking_config(&req.model.model, req.model.reasoning_effort.as_deref())?
+        {
+            gen_cfg["thinkingConfig"] = thinking_cfg;
+        }
+
         let mut body = json!({
             "contents": contents,
-            "generationConfig": {
-                "maxOutputTokens": req.model.max_output_tokens,
-            }
+            "generationConfig": gen_cfg,
         });
 
         if !req.system_blocks.is_empty() {
@@ -188,6 +328,216 @@ impl GoogleGeminiProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GeminiThinkingLevelCaps {
+    minimal: bool,
+    low: bool,
+    medium: bool,
+    high: bool,
+    xhigh: bool,
+}
+
+impl GeminiThinkingLevelCaps {
+    fn supported_list(self) -> String {
+        let mut levels = Vec::new();
+        if self.minimal {
+            levels.push("minimal");
+        }
+        if self.low {
+            levels.push("low");
+        }
+        if self.medium {
+            levels.push("medium");
+        }
+        if self.high {
+            levels.push("high");
+        }
+        if self.xhigh {
+            levels.push("xhigh");
+        }
+        levels.join(", ")
+    }
+}
+
+/// Model-specific `thinkingLevel` capabilities per Google AI Studio documentation
+/// (`aistudio.google.com/docs/thinking#thinking-levels`).
+fn gemini_thinking_level_caps(bare: &str) -> GeminiThinkingLevelCaps {
+    if bare.contains("helium") {
+        // Gemini Helium: MINIMAL, LOW, MEDIUM, HIGH, XHIGH
+        GeminiThinkingLevelCaps {
+            minimal: true,
+            low: true,
+            medium: true,
+            high: true,
+            xhigh: true,
+        }
+    } else if bare.starts_with("gemini-4-neon") || bare.starts_with("gemini-4-hydrogen") {
+        // Gemini 4 Neon & Hydrogen: LOW, MEDIUM, HIGH, XHIGH
+        GeminiThinkingLevelCaps {
+            minimal: false,
+            low: true,
+            medium: true,
+            high: true,
+            xhigh: true,
+        }
+    } else if bare.starts_with("gemini-4-carbon") || bare.starts_with("gemini-4-argon") {
+        // Gemini 4 Carbon & Argon: LOW, MEDIUM, HIGH (no MINIMAL, no XHIGH)
+        GeminiThinkingLevelCaps {
+            minimal: false,
+            low: true,
+            medium: true,
+            high: true,
+            xhigh: false,
+        }
+    } else if bare.starts_with("gemini-3-pro") {
+        // Gemini 3 Pro Preview: LOW, HIGH only (no MINIMAL, no MEDIUM, no XHIGH)
+        GeminiThinkingLevelCaps {
+            minimal: false,
+            low: true,
+            medium: false,
+            high: true,
+            xhigh: false,
+        }
+    } else if bare.starts_with("gemini-3.1-pro") {
+        // Gemini 3.1 Pro Preview: LOW, MEDIUM, HIGH
+        GeminiThinkingLevelCaps {
+            minimal: false,
+            low: true,
+            medium: true,
+            high: true,
+            xhigh: false,
+        }
+    } else if bare.starts_with("gemini-3.1-flash-lite-image") || bare.contains("flash-lite-image") {
+        // Gemini 3.1 Flash-Lite Image: MINIMAL, HIGH only (no LOW, no MEDIUM, no XHIGH)
+        GeminiThinkingLevelCaps {
+            minimal: true,
+            low: false,
+            medium: false,
+            high: true,
+            xhigh: false,
+        }
+    } else if bare.starts_with("gemini-nano-banana") {
+        // Gemini Nano Banana 2.1 / 3: MINIMAL, MEDIUM, HIGH (no LOW, no XHIGH)
+        GeminiThinkingLevelCaps {
+            minimal: true,
+            low: false,
+            medium: true,
+            high: true,
+            xhigh: false,
+        }
+    } else if bare.starts_with("gemini-robotics-er-2")
+        || bare.contains("flash-lite")
+        || bare.starts_with("gemini-3-flash")
+        || bare.starts_with("gemini-3.5-flash")
+        || bare.starts_with("gemini-3.6-flash")
+    {
+        // Gemini 3 / 3.1-flash-lite / 3.5 / 3.6 Flash & Robotics-ER 2: MINIMAL, LOW, MEDIUM, HIGH
+        GeminiThinkingLevelCaps {
+            minimal: true,
+            low: true,
+            medium: true,
+            high: true,
+            xhigh: false,
+        }
+    } else {
+        // Gemini 3.7/3.8 Flash and other Gemini 3+/4+ models: conservative LOW, MEDIUM, HIGH
+        GeminiThinkingLevelCaps {
+            minimal: false,
+            low: true,
+            medium: true,
+            high: true,
+            xhigh: false,
+        }
+    }
+}
+
+/// Validates and maps `ModelSpec.reasoning_effort` to Gemini's `generationConfig.thinkingConfig`:
+/// - Gemini 1.x / 2.0: rejects `thinkingConfig`.
+/// - `gemini-2.5-flash-lite*` (still served): supports integer `thinkingBudget` (`0` off,
+///   `512..=24576`, or `-1` dynamic).
+/// - Deprecated `gemini-2.5-flash` / `gemini-2.5-pro` aliases (`gemini-2.5-flash` auto-routes to
+///   `gemini-3.5-flash-lite` which rejects `thinkingBudget: 0`): omit `reasoning_effort` or
+///   configure an explicit Gemini 3+/4+ / 2.5-flash-lite model ID.
+/// - Gemini 3+ / 4+ / Helium models use model-specific `thinkingLevel` and reject numeric budgets.
+fn build_gemini_thinking_config(
+    model: &str,
+    raw_effort: Option<&str>,
+) -> Result<Option<Value>, ProviderError> {
+    let Some(effort) = raw_effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let norm = effort.to_ascii_lowercase();
+    let model_l = model.trim().to_ascii_lowercase();
+    let bare = model_l.strip_prefix("models/").unwrap_or(&model_l);
+    if bare.starts_with("gemini-1.") || bare.starts_with("gemini-2.0") {
+        return Err(ProviderError::InvalidPayload(format!(
+            "Gemini model '{model}' does not support thinkingConfig (reasoning_effort='{norm}')"
+        )));
+    }
+    if bare.starts_with("gemini-2.5-flash-lite") {
+        if let Ok(budget) = norm.parse::<i32>() {
+            if budget != -1 && budget != 0 && !(512..=24_576).contains(&budget) {
+                return Err(ProviderError::InvalidPayload(format!(
+                    "Gemini model '{model}' rejects thinkingBudget={budget} (supported: -1 dynamic, 0 off, or 512..=24576)"
+                )));
+            }
+            return Ok(Some(json!({"thinkingBudget": budget})));
+        }
+        let budget = match norm.as_str() {
+            "none" | "off" | "disabled" => 0,
+            "minimal" => 512,
+            "low" => 1024,
+            "medium" => 8192,
+            "high" | "xhigh" | "max" => 24_576,
+            "auto" | "dynamic" => -1,
+            other => {
+                return Err(ProviderError::InvalidPayload(format!(
+                    "unsupported Gemini 2.5 Flash-Lite reasoning_effort '{other}' for model '{model}'"
+                )));
+            }
+        };
+        return Ok(Some(json!({"thinkingBudget": budget})));
+    }
+    if bare.starts_with("gemini-2.5") {
+        return Err(ProviderError::InvalidPayload(format!(
+            "deprecated Gemini 2.5 model '{model}' cannot safely configure reasoning_effort='{norm}' (gemini-2.5-flash routes to gemini-3.5-flash-lite which rejects thinkingBudget=0); omit reasoning_effort or migrate to gemini-2.5-flash-lite / Gemini 3+/4+"
+        )));
+    }
+    if norm.parse::<i32>().is_ok() {
+        return Err(ProviderError::InvalidPayload(format!(
+            "Gemini model '{model}' uses thinkingLevel rather than numeric thinkingBudget='{norm}'"
+        )));
+    }
+
+    let caps = gemini_thinking_level_caps(bare);
+    // AX6: Gemini 3+ `thinkingLevel` has no true `OFF`/`DISABLED` enum value; per Google's docs
+    // `MINIMAL` is the lowest available near-off thinking level (the model may still think lightly
+    // on complex tasks). Map `none`/`off`/`disabled`/`minimal` to `MINIMAL` where supported (and
+    // reject locally on models like Gemini 3 Pro / 4 Neon where `caps.minimal == false`). True
+    // zero-budget disablement (`thinkingBudget: 0`) is used above for Gemini 2.5 Flash-Lite.
+    let (level, allowed) = match norm.as_str() {
+        "none" | "off" | "disabled" | "minimal" => ("MINIMAL", caps.minimal),
+        "low" => ("LOW", caps.low),
+        "medium" => ("MEDIUM", caps.medium),
+        "high" => ("HIGH", caps.high),
+        "xhigh" | "max" => ("XHIGH", caps.xhigh),
+        other => {
+            return Err(ProviderError::InvalidPayload(format!(
+                "unsupported Gemini reasoning_effort '{other}' for model '{model}'"
+            )));
+        }
+    };
+
+    if !allowed {
+        return Err(ProviderError::InvalidPayload(format!(
+            "Gemini model '{model}' does not support thinking level {level} (reasoning_effort='{norm}'); supported levels: {}",
+            caps.supported_list()
+        )));
+    }
+
+    Ok(Some(json!({"thinkingLevel": level})))
+}
+
 #[async_trait]
 impl ModelProvider for GoogleGeminiProvider {
     fn provider_id(&self) -> &str {
@@ -204,9 +554,20 @@ impl ModelProvider for GoogleGeminiProvider {
         cancel: CancellationToken,
     ) -> Result<TurnEventStream, ProviderError> {
         let body = self.build_request_body(&req)?;
+        // Z5 + AA5: Strip optional `models/` resource prefix consistently with capability/effort
+        // checks using safe UTF-8 `.get(..7)` slicing so non-ASCII hyphens never panic.
+        let raw_model = req.model.model.trim();
+        let model_id = if raw_model
+            .get(..7)
+            .is_some_and(|pfx| pfx.eq_ignore_ascii_case("models/"))
+        {
+            &raw_model[7..]
+        } else {
+            raw_model
+        };
         let url = format!(
             "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-            self.base_url, req.model.model
+            self.base_url, model_id
         );
         let origin = req.model.origin();
 

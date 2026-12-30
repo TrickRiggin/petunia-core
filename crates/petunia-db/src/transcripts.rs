@@ -227,6 +227,221 @@ impl PetuniaDb {
         scope: &UserScope,
         conversation_id: Uuid,
     ) -> Result<ActiveWindow, DbError> {
+        self.load_active_primary_window_bounded(scope, conversation_id, None)
+            .await
+    }
+
+    /// Loads ONLY the single latest active primary transcript row (returning `[]` for `content`
+    /// unless `role = 'tool_call'`) so crash recovery checks never materialize historical image blobs.
+    pub async fn load_latest_active_primary_row(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+    ) -> Result<Option<TranscriptRow>, DbError> {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM conversations WHERE conversation_id = $1 AND user_email = $2
+            )",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+        if !owned {
+            return Err(DbError::NotFound(format!("conversation {conversation_id}")));
+        }
+
+        let row = sqlx::query(
+            "SELECT seq, conversation_id, run_id, run_kind, turn_index, role,
+                    CASE WHEN role = 'tool_call' THEN content ELSE '[]'::jsonb END AS content,
+                    provider_metadata, token_estimate, created_at
+             FROM transcripts
+             WHERE conversation_id = $1
+               AND run_kind = 'primary'
+               AND seq >= COALESCE(
+                   (SELECT first_kept_seq FROM compaction_checkpoints
+                    WHERE conversation_id = $1
+                    ORDER BY created_at DESC, transcript_seq DESC
+                    LIMIT 1),
+                   0
+               )
+               AND role <> 'compaction_checkpoint'
+             ORDER BY seq DESC
+             LIMIT 1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(parse_transcript_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Same as `load_active_primary_window`, optionally bounding total fetched inline-image base64
+    /// bytes inside Postgres BEFORE materializing historical rows into Rust memory.
+    pub async fn load_active_primary_window_bounded(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+        max_image_bytes: Option<usize>,
+    ) -> Result<ActiveWindow, DbError> {
+        let (window, _) = self
+            .load_active_primary_window_for_replay(
+                scope,
+                conversation_id,
+                max_image_bytes,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok(window)
+    }
+
+    /// Restores durable `replay_dropped_image_slots` persisted on the active open tool turn's
+    /// `tool_call` metadata (if the conversation currently ends in a `tool_result`), fetching ZERO
+    /// image bytes so a worker restart or `WaitingConfirmation` resume preserves the exact signed
+    /// prefix expected by Claude Opus 5.6.
+    /// Restores the latest open-tool-turn replay pins (`replay_dropped_image_slots` AND
+    /// `replay_retained_reasoning_seqs` — R4-2 + G1 + J3 + AH7) so crash/restart recovery or
+    /// `WaitingConfirmation` resume replays the EXACT same omitted image slots and historical
+    /// reasoning blocks preceding an active signed thinking turn.
+    pub async fn load_open_tool_turn_replay_pins(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+    ) -> Result<Option<(Vec<String>, Option<Vec<i64>>)>, DbError> {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM conversations WHERE conversation_id = $1 AND user_email = $2
+            )",
+        )
+        .bind(conversation_id)
+        .bind(scope.email())
+        .fetch_one(&self.pool)
+        .await?;
+        if !owned {
+            return Err(DbError::NotFound(format!("conversation {conversation_id}")));
+        }
+
+        let min_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((
+                SELECT first_kept_seq
+                FROM compaction_checkpoints
+                WHERE conversation_id = $1
+                ORDER BY created_at DESC, transcript_seq DESC
+                LIMIT 1
+            ), 0)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        // J3: Ignore trailing `steer` rows (which can arrive right after a freshly committed
+        // `tool_result` before the next inference!) when checking if the conversation is in an
+        // active open tool turn.
+        let last_non_steer: Option<(String, i64)> = sqlx::query_as(
+            "SELECT role, seq
+             FROM transcripts
+             WHERE conversation_id = $1
+               AND run_kind = 'primary'
+               AND seq >= $2
+               AND role NOT IN ('compaction_checkpoint', 'steer')
+             ORDER BY seq DESC
+             LIMIT 1",
+        )
+        .bind(conversation_id)
+        .bind(min_seq)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((last_role, last_tool_result_seq)) = last_non_steer else {
+            return Ok(None);
+        };
+        if last_role != "tool_result" {
+            return Ok(None);
+        }
+
+        let open_turn_boundary_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0)
+             FROM transcripts
+             WHERE conversation_id = $1
+               AND run_kind = 'primary'
+               AND seq >= $2
+               AND seq < $3
+               AND role IN ('user', 'system_note', 'assistant')",
+        )
+        .bind(conversation_id)
+        .bind(min_seq)
+        .bind(last_tool_result_seq)
+        .fetch_one(&self.pool)
+        .await?;
+
+        // G1 + J3: Restore the LATEST tool_call row's replay pins (`ORDER BY seq DESC`)
+        // within the active open tool turn so crash/restart recovery preserves later evictions
+        // and reasoning selection even when a trailing `steer` arrived before the next inference!
+        let meta_opt: Option<Option<Value>> = sqlx::query_scalar(
+            "SELECT provider_metadata
+             FROM transcripts
+             WHERE conversation_id = $1
+               AND run_kind = 'primary'
+               AND seq >= $2
+               AND seq > $3
+               AND seq < $4
+               AND role = 'tool_call'
+             ORDER BY seq DESC
+             LIMIT 1",
+        )
+        .bind(conversation_id)
+        .bind(min_seq)
+        .bind(open_turn_boundary_seq)
+        .bind(last_tool_result_seq)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(Some(meta)) = meta_opt else {
+            return Ok(None);
+        };
+        let Some(arr) = meta
+            .get("replay_dropped_image_slots")
+            .and_then(Value::as_array)
+        else {
+            return Ok(None);
+        };
+        let slots: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        let retained_reasoning_seqs: Option<Vec<i64>> = meta
+            .get("replay_retained_reasoning_seqs")
+            .and_then(Value::as_array)
+            .map(|r_arr| r_arr.iter().filter_map(Value::as_i64).collect());
+        Ok(Some((slots, retained_reasoning_seqs)))
+    }
+
+    /// Replay-aware bounded window loader returning `(ActiveWindow, dropped_slot_keys)`:
+    /// - When `pinned_dropped_slots = Some(slots)` (during an active open tool turn), strips ONLY
+    ///   those exact previously dropped historical image slots so the prefix before an active
+    ///   signed thinking block stays 100% byte-identical across tool loop turns.
+    /// - Otherwise, when `max_image_bytes = Some(budget)`, inspects individual image slots
+    ///   `(seq, block_ord, img_ord, b64_bytes)` in Postgres, always protects trailing unseen
+    ///   user upload rows belonging strictly to `protect_current_run_id`
+    ///   (`run_id == current_run_id && seq > last_assistant_or_tool_seq`) so prior failed runs'
+    ///   oversized uploads remain evictable, selects newest historical images fitting the
+    ///   remaining budget, and strips ONLY dropped historical slots inside Postgres.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_active_primary_window_for_replay(
+        &self,
+        scope: &UserScope,
+        conversation_id: Uuid,
+        max_image_bytes: Option<usize>,
+        pinned_dropped_slots: Option<&[String]>,
+        protect_current_run_id: Option<Uuid>,
+        target_model: Option<&petunia_types::ModelSpec>,
+        max_inline_image_raw_bytes: Option<usize>,
+    ) -> Result<(ActiveWindow, Vec<String>), DbError> {
         let owned: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM conversations WHERE conversation_id = $1 AND user_email = $2
@@ -274,30 +489,500 @@ impl PetuniaDb {
             .map(|c| c.first_kept_seq)
             .unwrap_or(0);
 
-        let rows = sqlx::query(
-            "SELECT seq, conversation_id, run_id, run_kind, turn_index, role,
-                    content, provider_metadata, token_estimate, created_at
-             FROM transcripts
-             WHERE conversation_id = $1
-               AND run_kind = 'primary'
-               AND seq >= $2
-               AND role <> 'compaction_checkpoint'
-             ORDER BY seq ASC",
-        )
-        .bind(conversation_id)
-        .bind(min_seq)
-        .fetch_all(&self.pool)
-        .await?;
+        let dropped_plan: Option<(Vec<String>, Vec<i64>)> = if let Some(pinned) = pinned_dropped_slots
+        {
+            if pinned.is_empty() {
+                None
+            } else {
+                let mut affected_seqs: Vec<i64> = Vec::new();
+                for key in pinned {
+                    if let Some(seq_str) = key.split(':').next()
+                        && let Ok(seq) = seq_str.parse::<i64>()
+                        && !affected_seqs.contains(&seq)
+                    {
+                        affected_seqs.push(seq);
+                    }
+                }
+                if affected_seqs.is_empty() {
+                    None
+                } else {
+                    Some((pinned.to_vec(), affected_seqs))
+                }
+            }
+        } else if let Some(budget) = max_image_bytes {
+            // Protect BOTH:
+            // 1. Trailing unseen `user`/`steer` upload rows of `protect_current_run_id`
+            //    (`seq > last_non_user_seq`), AND
+            // 2. Trailing unseen `tool_result` rows of `protect_current_run_id`
+            //    (`seq > last_non_tool_result_seq`, G2: prevents routine post-compaction reload
+            //    from stripping a freshly committed `view_image` result before the model sees it!).
+            let (protected_user_after_seq, protected_tool_after_seq): (Option<i64>, Option<i64>) =
+                if protect_current_run_id.is_some() {
+                    let last_non_user_seq: Option<i64> = sqlx::query_scalar(
+                        "SELECT MAX(seq)
+                         FROM transcripts
+                         WHERE conversation_id = $1
+                           AND run_kind = 'primary'
+                           AND seq >= $2
+                           AND role IN ('assistant', 'tool_call', 'tool_result')",
+                    )
+                    .bind(conversation_id)
+                    .bind(min_seq)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    // G2: Exclude `'steer'` here so a follow-up steer arriving before the next
+                    // inference does NOT make freshly committed unseen `tool_result` images
+                    // evictable! Protection clears once the next assistant/tool_call/user arrives.
+                    let last_non_tool_result_seq: Option<i64> = sqlx::query_scalar(
+                        "SELECT MAX(seq)
+                         FROM transcripts
+                         WHERE conversation_id = $1
+                           AND run_kind = 'primary'
+                           AND seq >= $2
+                           AND role IN ('assistant', 'tool_call', 'user')",
+                    )
+                    .bind(conversation_id)
+                    .bind(min_seq)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    (
+                        Some(last_non_user_seq.unwrap_or(0)),
+                        Some(last_non_tool_result_seq.unwrap_or(0)),
+                    )
+                } else {
+                    (None, None)
+                };
+
+            let slot_rows = sqlx::query(
+                "SELECT t.seq,
+                        t.run_id,
+                        t.role,
+                        blk.ord::BIGINT AS block_ord,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN -1::BIGINT
+                            ELSE img.img_ord::BIGINT
+                        END AS img_ord,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN length(blk.elem->>'data_base64')::BIGINT
+                            ELSE length(img.val->>'data_base64')::BIGINT
+                        END AS b64_bytes,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN (
+                                (length(blk.elem->>'data_base64') / 4) * 3
+                                - CASE
+                                    WHEN blk.elem->>'data_base64' LIKE '%==' THEN 2
+                                    WHEN blk.elem->>'data_base64' LIKE '%=' THEN 1
+                                    ELSE 0
+                                  END
+                            )::BIGINT
+                            ELSE (
+                                (length(img.val->>'data_base64') / 4) * 3
+                                - CASE
+                                    WHEN img.val->>'data_base64' LIKE '%==' THEN 2
+                                    WHEN img.val->>'data_base64' LIKE '%=' THEN 1
+                                    ELSE 0
+                                  END
+                            )::BIGINT
+                        END AS raw_bytes,
+                        (blk.elem->>'type' = 'tool_result') AS is_tool_result,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN COALESCE(blk.elem->>'media_type', '')
+                            ELSE COALESCE(img.val->>'media_type', '')
+                        END AS media_type,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN
+                                CASE WHEN jsonb_typeof(blk.elem->'width') = 'number' THEN (blk.elem->>'width')::INT ELSE NULL END
+                            ELSE
+                                CASE WHEN jsonb_typeof(img.val->'width') = 'number' THEN (img.val->>'width')::INT ELSE NULL END
+                        END AS width,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN
+                                CASE WHEN jsonb_typeof(blk.elem->'height') = 'number' THEN (blk.elem->>'height')::INT ELSE NULL END
+                            ELSE
+                                CASE WHEN jsonb_typeof(img.val->'height') = 'number' THEN (img.val->>'height')::INT ELSE NULL END
+                        END AS height,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN blk.elem->>'detail'
+                            ELSE img.val->>'detail'
+                        END AS detail,
+                        CASE
+                            WHEN blk.elem->>'type' = 'image' THEN
+                                CASE WHEN jsonb_typeof(blk.elem->'is_animated') = 'boolean' THEN (blk.elem->>'is_animated')::BOOLEAN ELSE NULL END
+                            ELSE
+                                CASE WHEN jsonb_typeof(img.val->'is_animated') = 'boolean' THEN (img.val->>'is_animated')::BOOLEAN ELSE NULL END
+                        END AS is_animated
+                 FROM transcripts t
+                 CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(t.content) = 'array' THEN t.content ELSE '[]'::jsonb END
+                 ) WITH ORDINALITY AS blk(elem, ord)
+                 LEFT JOIN LATERAL jsonb_array_elements(
+                     CASE
+                         WHEN blk.elem->>'type' = 'tool_result' AND jsonb_typeof(blk.elem->'images') = 'array'
+                         THEN blk.elem->'images'
+                         ELSE '[]'::jsonb
+                     END
+                 ) WITH ORDINALITY AS img(val, img_ord) ON TRUE
+                 WHERE t.conversation_id = $1
+                   AND t.run_kind = 'primary'
+                   AND t.seq >= $2
+                   AND t.role <> 'compaction_checkpoint'
+                   AND (
+                       (blk.elem->>'type' = 'image' AND jsonb_typeof(blk.elem->'data_base64') = 'string')
+                       OR (blk.elem->>'type' = 'tool_result' AND img.val IS NOT NULL AND jsonb_typeof(img.val->'data_base64') = 'string')
+                   )
+                 ORDER BY t.seq ASC, blk.ord ASC, img.img_ord ASC NULLS FIRST",
+            )
+            .bind(conversation_id)
+            .bind(min_seq)
+            .fetch_all(&self.pool)
+            .await?;
+
+            struct SlotInfo {
+                seq: i64,
+                block_ord: i64,
+                img_ord: i64,
+                bytes: usize,
+                is_protected: bool,
+                incompatible: bool,
+                width: Option<u32>,
+                height: Option<u32>,
+                detail: Option<String>,
+                gt_anthropic_many_dim: bool,
+            }
+
+            // O4 + P4: First count protected current-run images so historical compatibility checks
+            // evaluate dimensions against at least `protected_count + 1` total images (e.g. with
+            // 20 protected Claude uploads, a 4,000-px historical PNG is ALREADY incompatible at
+            // count 21 and MUST be skipped BEFORE spending the remaining replay byte budget!).
+            struct ParsedSlotRow {
+                seq: i64,
+                block_ord: i64,
+                img_ord: i64,
+                bytes: usize,
+                raw_bytes: usize,
+                is_protected: bool,
+                is_tool_res: bool,
+                media_type: String,
+                width: Option<u32>,
+                height: Option<u32>,
+                detail: Option<String>,
+                is_animated: bool,
+            }
+            let many_thresh = petunia_types::ModelSpec::ANTHROPIC_MANY_IMAGE_THRESHOLD;
+            let many_dim = petunia_types::ModelSpec::ANTHROPIC_MANY_IMAGE_MAX_DIM;
+            let is_anthropic = target_model.is_some_and(|m| {
+                m.api_protocol == petunia_types::ApiProtocol::AnthropicMessages
+            });
+            let mut protected_count: usize = 0;
+            let mut protected_bytes: usize = 0;
+            let mut protected_has_gt_many = false;
+            let mut parsed_rows: Vec<ParsedSlotRow> = Vec::with_capacity(slot_rows.len());
+            for r in &slot_rows {
+                let b = usize::try_from(r.get::<i64, _>("b64_bytes").max(0)).unwrap_or(0);
+                if b > 0 {
+                    let seq: i64 = r.get("seq");
+                    let row_run_id: Uuid = r.get("run_id");
+                    let role: String = r.get("role");
+                    let is_protected = protect_current_run_id == Some(row_run_id)
+                        && ((protected_user_after_seq.is_some_and(|after| {
+                            seq > after && matches!(role.as_str(), "user" | "steer")
+                        })) || (protected_tool_after_seq.is_some_and(|after| {
+                            seq > after && role == "tool_result"
+                        })));
+                    let width = r
+                        .get::<Option<i32>, _>("width")
+                        .and_then(|v| u32::try_from(v).ok());
+                    let height = r
+                        .get::<Option<i32>, _>("height")
+                        .and_then(|v| u32::try_from(v).ok());
+                    if is_protected {
+                        protected_count += 1;
+                        protected_bytes = protected_bytes.saturating_add(b);
+                        if width.zip(height).is_some_and(|(w, h)| w > many_dim || h > many_dim) {
+                            protected_has_gt_many = true;
+                        }
+                    }
+                    let raw_bytes =
+                        usize::try_from(r.get::<i64, _>("raw_bytes").max(0)).unwrap_or(0);
+                    parsed_rows.push(ParsedSlotRow {
+                        seq,
+                        block_ord: r.get("block_ord"),
+                        img_ord: r.get("img_ord"),
+                        bytes: b,
+                        raw_bytes,
+                        is_protected,
+                        is_tool_res: r.get("is_tool_result"),
+                        media_type: r.get("media_type"),
+                        width,
+                        height,
+                        detail: r.get("detail"),
+                        is_animated: r.get::<Option<bool>, _>("is_animated").unwrap_or(false),
+                    });
+                }
+            }
+
+            let min_total_with_history = protected_count.saturating_add(1);
+            let mut max_request_images = target_model.and_then(|m| m.max_images_per_request());
+            if is_anthropic && protected_has_gt_many && protected_count <= many_thresh {
+                // Keep total count <= 20 so a protected >3,000px current upload stays valid!
+                max_request_images = Some(
+                    max_request_images
+                        .map(|c| c.min(many_thresh))
+                        .unwrap_or(many_thresh),
+                );
+            }
+            let mut total_compatible_bytes: usize = 0;
+            let mut any_incompatible = false;
+            let mut slots: Vec<SlotInfo> = Vec::with_capacity(parsed_rows.len());
+            for row in parsed_rows {
+                let ParsedSlotRow {
+                    seq,
+                    block_ord,
+                    img_ord,
+                    bytes: b,
+                    raw_bytes,
+                    is_protected,
+                    is_tool_res,
+                    media_type,
+                    width,
+                    height,
+                    detail,
+                    is_animated,
+                } = row;
+                let gt_anthropic_many_dim =
+                    width.zip(height).is_some_and(|(w, h)| w > many_dim || h > many_dim);
+                let exceeds_configured_raw_cap =
+                    max_inline_image_raw_bytes.is_some_and(|cap| raw_bytes > cap);
+                let incompatible = !is_protected
+                    && (exceeds_configured_raw_cap
+                        || target_model.is_some_and(|model| {
+                            b > model.max_inline_image_b64_bytes()
+                                || max_request_images
+                                    .is_some_and(|cap| min_total_with_history > cap)
+                                || (!media_type.is_empty()
+                                    && model
+                                        .validate_image_support(
+                                            &media_type,
+                                            is_animated,
+                                            is_tool_res,
+                                        )
+                                        .is_err())
+                                || width.zip(height).is_some_and(|(w, h)| {
+                                    model
+                                        .validate_image_dimensions_with_detail(
+                                            w,
+                                            h,
+                                            detail.as_deref(),
+                                            min_total_with_history,
+                                        )
+                                        .is_err()
+                                })
+                        }));
+                if incompatible {
+                    any_incompatible = true;
+                } else {
+                    total_compatible_bytes = total_compatible_bytes.saturating_add(b);
+                }
+                slots.push(SlotInfo {
+                    seq,
+                    block_ord,
+                    img_ord,
+                    bytes: b,
+                    is_protected,
+                    incompatible,
+                    width,
+                    height,
+                    detail,
+                    gt_anthropic_many_dim,
+                });
+            }
+            let total_compatible_count = slots.iter().filter(|s| !s.incompatible).count();
+            let exceeds_count_cap =
+                max_request_images.is_some_and(|cap| total_compatible_count > cap);
+            let anthropic_many_conflict = is_anthropic
+                && total_compatible_count > many_thresh
+                && slots
+                    .iter()
+                    .any(|s| !s.is_protected && !s.incompatible && s.gt_anthropic_many_dim);
+            if !any_incompatible
+                && !exceeds_count_cap
+                && !anthropic_many_conflict
+                && total_compatible_bytes <= budget
+            {
+                None
+            } else {
+                // Keep all protected current-turn uploads + newest compatible historical slots
+                // fitting both the remaining byte budget and provider image count/dimension caps!
+                // P4: When adding a newer/older `<=3,000px` historical image crosses Anthropic's
+                // 20-image threshold while a previously retained historical `>3,000px` image is
+                // in `kept_hist`, reconcile by evicting the oldest retained `>3,000px` historical
+                // image (reclaiming its bytes so subsequent small photos can still fit, matching
+                // `compaction.rs`!).
+                let mut kept_bytes: usize = protected_bytes;
+                let mut kept_count: usize = protected_count;
+                let mut kept_hist: Vec<usize> = Vec::new();
+                for (idx, slot) in slots.iter().enumerate().rev() {
+                    if slot.is_protected || slot.incompatible {
+                        continue;
+                    }
+                    let next_count = kept_count.saturating_add(1);
+                    // Q4: Enforce the effective count cap BEFORE threshold reconciliation so when
+                    // a protected >3,000px upload already fixes the cap at 20, excess older photos
+                    // are skipped instead of evicting the newest compatible historical photo!
+                    if max_request_images.is_some_and(|cap| next_count > cap) {
+                        continue;
+                    }
+                    if is_anthropic && next_count > many_thresh {
+                        if slot.gt_anthropic_many_dim {
+                            continue;
+                        }
+                        // Crossing >20 with a `<=3,000px` photo: if any previously retained
+                        // historical `>3,000px` photo exists, check whether evicting the oldest
+                        // retained `>3,000px` photo (mirroring `compaction.rs` Pass 3) lets this
+                        // photo fit and reclaims its bytes!
+                        if let Some(evict_pos) = kept_hist
+                            .iter()
+                            .rposition(|&k| slots[k].gt_anthropic_many_dim)
+                        {
+                            let evict_idx = kept_hist[evict_pos];
+                            let reclaimed = slots[evict_idx].bytes;
+                            let new_bytes =
+                                kept_bytes.saturating_sub(reclaimed).saturating_add(slot.bytes);
+                            if new_bytes <= budget {
+                                kept_hist.remove(evict_pos);
+                                kept_bytes = new_bytes;
+                                // `kept_count` stays equal (-1 evicted, +1 admitted).
+                                kept_hist.push(idx);
+                            }
+                            continue;
+                        }
+                    }
+                    let dims_ok = target_model.is_none_or(|model| {
+                        slot.width.zip(slot.height).is_none_or(|(w, h)| {
+                            model
+                                .validate_image_dimensions_with_detail(
+                                    w,
+                                    h,
+                                    slot.detail.as_deref(),
+                                    next_count,
+                                )
+                                .is_ok()
+                        })
+                    });
+                    if dims_ok && kept_bytes.saturating_add(slot.bytes) <= budget {
+                        kept_bytes = kept_bytes.saturating_add(slot.bytes);
+                        kept_count = next_count;
+                        kept_hist.push(idx);
+                    }
+                }
+                let kept_set: std::collections::HashSet<usize> = kept_hist.into_iter().collect();
+                let mut dropped_keys: Vec<String> = Vec::new();
+                let mut affected_seqs: Vec<i64> = Vec::new();
+                for (idx, slot) in slots.iter().enumerate() {
+                    if !slot.is_protected && !kept_set.contains(&idx) {
+                        dropped_keys.push(format!("{}:{}:{}", slot.seq, slot.block_ord, slot.img_ord));
+                        if !affected_seqs.contains(&slot.seq) {
+                            affected_seqs.push(slot.seq);
+                        }
+                    }
+                }
+                if dropped_keys.is_empty() {
+                    None
+                } else {
+                    Some((dropped_keys, affected_seqs))
+                }
+            }
+        } else {
+            None
+        };
+
+        let dropped_slot_keys = dropped_plan
+            .as_ref()
+            .map(|(keys, _)| keys.clone())
+            .unwrap_or_default();
+
+        let rows = match dropped_plan {
+            None => {
+                sqlx::query(
+                    "SELECT seq, conversation_id, run_id, run_kind, turn_index, role,
+                            content, provider_metadata, token_estimate, created_at
+                     FROM transcripts
+                     WHERE conversation_id = $1
+                       AND run_kind = 'primary'
+                       AND seq >= $2
+                       AND role <> 'compaction_checkpoint'
+                     ORDER BY seq ASC",
+                )
+                .bind(conversation_id)
+                .bind(min_seq)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some((ref drop_keys, ref affected_seqs)) => {
+                sqlx::query(
+                    "SELECT seq, conversation_id, run_id, run_kind, turn_index, role,
+                            CASE
+                                WHEN NOT (seq = ANY($4::BIGINT[])) OR jsonb_typeof(content) <> 'array' THEN content
+                                ELSE (
+                                    SELECT COALESCE(jsonb_agg(
+                                        CASE
+                                            WHEN elem->>'type' = 'image'
+                                                 AND jsonb_typeof(elem->'data_base64') = 'string'
+                                                 AND (transcripts.seq::text || ':' || ord::text || ':-1') = ANY($3::TEXT[]) THEN
+                                                (elem - 'data_base64') || '{\"data_base64\":\"\"}'::jsonb
+                                            WHEN elem->>'type' = 'tool_result' AND jsonb_typeof(elem->'images') = 'array' THEN
+                                                jsonb_set(
+                                                    elem,
+                                                    '{images}',
+                                                    COALESCE((
+                                                        SELECT jsonb_agg(
+                                                            CASE
+                                                                WHEN jsonb_typeof(img->'data_base64') = 'string'
+                                                                     AND (transcripts.seq::text || ':' || ord::text || ':' || img_ord::text) = ANY($3::TEXT[]) THEN
+                                                                    (img - 'data_base64') || '{\"data_base64\":\"\"}'::jsonb
+                                                                ELSE img
+                                                            END
+                                                            ORDER BY img_ord
+                                                        )
+                                                        FROM jsonb_array_elements(elem->'images') WITH ORDINALITY AS img_t(img, img_ord)
+                                                    ), '[]'::jsonb)
+                                                )
+                                            ELSE elem
+                                        END
+                                        ORDER BY ord
+                                    ), '[]'::jsonb)
+                                    FROM jsonb_array_elements(content) WITH ORDINALITY AS t(elem, ord)
+                                )
+                            END AS content,
+                            provider_metadata, token_estimate, created_at
+                     FROM transcripts
+                     WHERE conversation_id = $1
+                       AND run_kind = 'primary'
+                       AND seq >= $2
+                       AND role <> 'compaction_checkpoint'
+                     ORDER BY seq ASC",
+                )
+                .bind(conversation_id)
+                .bind(min_seq)
+                .bind(drop_keys)
+                .bind(affected_seqs)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
 
         let mut parsed = Vec::with_capacity(rows.len());
         for r in rows {
             parsed.push(parse_transcript_row(&r)?);
         }
 
-        Ok(ActiveWindow {
-            latest_checkpoint,
-            rows: parsed,
-        })
+        Ok((
+            ActiveWindow {
+                latest_checkpoint,
+                rows: parsed,
+            },
+            dropped_slot_keys,
+        ))
     }
 
     /// Loads complete append-only audit history (including pre-compaction turns) strictly scoped to `UserScope`.
@@ -378,14 +1063,17 @@ impl PetuniaDb {
         let mut tx = self.pool.begin().await?;
         Self::lock_fenced_run(&mut tx, lease).await?;
 
+        // AW9: Unconditionally preserve `frozen_memory_snapshot` and `frozen_skills_index` across
+        // mid-run compaction (regardless of whether `prefix_refresh_pending` was set before or
+        // after compaction!) so newly activated preferences wait strictly for the between-run
+        // refresh boundary (`complete_run_fenced` / next run claim) instead of entering an active
+        // run mid-flight.
         let new_epoch: i64 = sqlx::query_scalar(
             "UPDATE conversations
              SET prompt_epoch = prompt_epoch + 1,
                  frozen_system_hash = NULL,
                  frozen_request_shape = NULL,
                  frozen_tool_contract_hash = NULL,
-                 frozen_memory_snapshot = NULL,
-                 frozen_skills_index = NULL,
                  last_prompt_tokens = NULL,
                  last_usage_epoch = NULL,
                  updated_at = now()

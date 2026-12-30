@@ -291,13 +291,15 @@ impl PetuniaDb {
             return Ok(None);
         };
 
-        let transcript_rows = sqlx::query(
-            "SELECT seq, run_id, run_kind, turn_index, role, content, created_at
+        let transcript_rows = sqlx::query(concat!(
+            "SELECT seq, run_id, run_kind, turn_index, role, ",
+            sql_strip_canonical_inline_images!(),
+            " AS content, created_at
              FROM transcripts
              WHERE run_id = $1
              ORDER BY seq ASC
-             LIMIT 400",
-        )
+             LIMIT 400"
+        ))
         .bind(run_id)
         .fetch_all(&self.pool)
         .await?;

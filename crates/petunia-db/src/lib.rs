@@ -1,5 +1,64 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+/// Compile-time SQL fragment stripping canonical inline image `data_base64` blobs inside Postgres
+/// (leaving MCP `tool_call.arguments` and `tool_result.content` fields untouched) so session,
+/// governance, and review queries stay `&'static str` and never pull multi-megabyte image payloads
+/// over the database wire.
+macro_rules! sql_strip_canonical_inline_images {
+    () => {
+        sql_strip_canonical_inline_images!("content")
+    };
+    ($col:literal) => {
+        concat!(
+            "CASE
+            WHEN jsonb_typeof(",
+            $col,
+            ") <> 'array' THEN ",
+            $col,
+            "
+            ELSE (
+                SELECT COALESCE(jsonb_agg(
+                    CASE
+                        WHEN elem->>'type' = 'image'
+                             AND jsonb_typeof(elem->'media_type') = 'string'
+                             AND jsonb_typeof(elem->'data_base64') = 'string' THEN
+                            (elem - 'data_base64') || jsonb_build_object(
+                                'data_base64_omitted', true,
+                                'approx_bytes', ((length(elem->>'data_base64') / 4) * 3)
+                            )
+                        WHEN elem->>'type' = 'tool_result' AND jsonb_typeof(elem->'images') = 'array' THEN
+                            jsonb_set(
+                                elem,
+                                '{images}',
+                                COALESCE((
+                                    SELECT jsonb_agg(
+                                        CASE
+                                            WHEN jsonb_typeof(img->'media_type') = 'string'
+                                                 AND jsonb_typeof(img->'data_base64') = 'string' THEN
+                                                (img - 'data_base64') || jsonb_build_object(
+                                                    'data_base64_omitted', true,
+                                                    'approx_bytes', ((length(img->>'data_base64') / 4) * 3)
+                                                )
+                                            ELSE img
+                                        END
+                                        ORDER BY img_ord
+                                    )
+                                    FROM jsonb_array_elements(elem->'images') WITH ORDINALITY AS img_t(img, img_ord)
+                                ), '[]'::jsonb)
+                            )
+                        ELSE elem
+                    END
+                    ORDER BY ord
+                ), '[]'::jsonb)
+                FROM jsonb_array_elements(",
+            $col,
+            ") WITH ORDINALITY AS blk_t(elem, ord)
+            )
+        END"
+        )
+    };
+}
+
 pub mod channels;
 pub mod claims;
 pub mod compat_hermes;
@@ -174,6 +233,7 @@ impl PetuniaDb {
                 | "file_read"
                 | "file_list"
                 | "file_write"
+                | "view_image"
                 | "read_skill"
                 | "delegate_read"
         ) {

@@ -331,6 +331,8 @@ fn base_test_config(context_window: u64, keep_recent_tokens: u64) -> PetuniaConf
             keep_recent_tokens,
             max_tool_result_bytes_shell: 1024,
             max_tool_result_bytes_mcp: 2048,
+            max_inline_image_bytes: None,
+            max_request_body_bytes: None,
         },
         sandbox: Default::default(),
         subagents: Default::default(),
@@ -456,6 +458,7 @@ impl ToolExecutor for BarrierToolExecutor {
             safe_error: None,
             effect_claim_id: None,
             duration_ms: 5,
+            images: Vec::new(),
             park_run_status: if eff.is_mutating() {
                 self.park_on_write
             } else {
@@ -2670,6 +2673,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
                     safe_error: None,
                     effect_claim_id: None,
                     duration_ms: 1,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -2686,6 +2690,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
                     safe_error: None,
                     effect_claim_id: None,
                     duration_ms: 1,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -2702,6 +2707,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
                     safe_error: None,
                     effect_claim_id: None,
                     duration_ms: 1,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -2718,6 +2724,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
                         safe_error: Some(json!({"code": "post_send_timeout"})),
                         effect_claim_id: ctx.reserved_effect_claim_id.clone(),
                         duration_ms: 10,
+                        images: Vec::new(),
                         park_run_status: Some(RunStatus::ReconciliationRequired),
                     }
                 } else {
@@ -2731,6 +2738,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
                         safe_error: None,
                         effect_claim_id: ctx.reserved_effect_claim_id.clone(),
                         duration_ms: 5,
+                        images: Vec::new(),
                         park_run_status: None,
                     }
                 }
@@ -2745,6 +2753,7 @@ impl ToolExecutor for Round3RegressionToolExecutor {
                 safe_error: None,
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             },
         }
@@ -2997,6 +3006,7 @@ async fn test_10_round3_regressions_live_cancel_mid_batch_demotion_final_reply_a
                 safe_error: None,
                 effect_claim_id: ctx.reserved_effect_claim_id.clone(),
                 duration_ms: 1,
+                images: Vec::new(),
                 park_run_status: None,
             }
         }

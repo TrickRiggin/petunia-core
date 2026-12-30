@@ -667,6 +667,14 @@ pub fn strip_locked_arguments_from_value(
     }
 }
 
+/// Returns `true` when `text` contains one of Petunia's redaction markers (`[REDACTED]` or
+/// `[REDACTED_PRIVATE_KEY]`), indicating secret-bearing input was already scrubbed before
+/// reaching downstream components such as the async memory reviewer (X3).
+pub fn contains_redaction_marker(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("[REDACTED]") || upper.contains("[REDACTED_PRIVATE_KEY]")
+}
+
 /// Validates and sanitizes an external receipt identifier before persistence or promotion into
 /// authoritative compaction checkpoints (`SPEC.md` §10.3). Rejects secret-bearing values,
 /// whitespace/control characters, tag characters, or overlong strings.

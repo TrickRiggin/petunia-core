@@ -8,10 +8,11 @@ use petunia_db::transcripts::ToolCallAuditRecord;
 use petunia_db::{PetuniaDb, RecordUsageInput, RunLease};
 use petunia_providers::{collect_turn_stream_bounded, ProviderRegistry, TurnRequest};
 use petunia_types::{
-    canonical_json_sha256, collect_locked_secret_values, redact_sensitive_text_with_secrets,
-    sanitize_safe_output_with_secrets, scrub_exact_secrets_in_json, sha256_hex, Authority,
-    CallKind, CallOutcomeStatus, CanonicalMessage, CanonicalRole, ContentBlock, EffectClass,
-    NormalizedUsage, PetuniaConfig, RunKind, RunStatus, ToolDefinition, TranscriptRole,
+    canonical_json_sha256, collect_locked_secret_values, estimate_content_blocks_tokens,
+    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets,
+    scrub_exact_secrets_in_json, sha256_hex, Authority, CallKind, CallOutcomeStatus,
+    CanonicalMessage, CanonicalRole, ContentBlock, EffectClass, ImageContent, NormalizedUsage,
+    PetuniaConfig, RunKind, RunStatus, ToolDefinition, TranscriptRole,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -30,10 +31,11 @@ pub const BUILTIN_SHELL_EXEC: &str = "shell_exec";
 pub const BUILTIN_FILE_READ: &str = "file_read";
 pub const BUILTIN_FILE_LIST: &str = "file_list";
 pub const BUILTIN_FILE_WRITE: &str = "file_write";
+pub const BUILTIN_VIEW_IMAGE: &str = "view_image";
 pub const BUILTIN_READ_SKILL: &str = "read_skill";
 
 /// Hard read-only capability wall (`SPEC.md` §6.4), enforced at BOTH tool advertisement AND dispatch:
-/// allows ONLY read-only MCP tools + `file_read` + `file_list` + `read_skill`.
+/// allows ONLY read-only MCP tools + `file_read` + `file_list` + `view_image` + `read_skill`.
 /// Explicitly excludes `shell_exec`, `file_write`, `delegate_read`, and all mutating/final-reply tools.
 pub fn is_tool_allowed_in_subagent(external_name: &str, effect_class: EffectClass) -> bool {
     if matches!(
@@ -44,7 +46,7 @@ pub fn is_tool_allowed_in_subagent(external_name: &str, effect_class: EffectClas
     }
     if matches!(
         external_name,
-        BUILTIN_FILE_READ | BUILTIN_FILE_LIST | BUILTIN_READ_SKILL
+        BUILTIN_FILE_READ | BUILTIN_FILE_LIST | BUILTIN_VIEW_IMAGE | BUILTIN_READ_SKILL
     ) {
         return true;
     }
@@ -56,7 +58,7 @@ pub fn delegate_read_tool_definition(max_children: usize, max_turns: u32) -> Too
         name: DELEGATE_READ_TOOL_NAME.to_string(),
         description: format!(
             "Fan out up to {max_children} isolated read-only subagent research tasks concurrently. \
-             Subagents have read-only access (read MCP tools, file_read, file_list, read_skill) \
+             Subagents have read-only access (read MCP tools, file_read, file_list, view_image, read_skill) \
              and cannot run shell commands, write files, mutate systems, or nest further subagents."
         ),
         input_schema: json!({
@@ -368,11 +370,16 @@ impl SubagentRunner {
             },
         ]);
 
+        let serialized_tools_json =
+            serde_json::to_string(&*read_only_tools).unwrap_or_default();
+        // E2: Compute serialized read-only tool-definition tokens ONCE per shared child prefix so
+        // every child budget reservation includes advertised read-only MCP tool schemas!
+        let shared_tools_tokens = (serialized_tools_json.len() as u64).div_ceil(4);
         let prefix_hash = sha256_hex(
             format!(
                 "{}\n{}",
                 shared_system_blocks.join("\n---\n"),
-                serde_json::to_string(&*read_only_tools).unwrap_or_default()
+                serialized_tools_json
             )
             .as_bytes(),
         );
@@ -437,6 +444,7 @@ impl SubagentRunner {
                     ro_tools,
                     allowed,
                     sys_blocks,
+                    shared_tools_tokens,
                     cache_key,
                     budget,
                     task,
@@ -504,6 +512,7 @@ async fn run_single_subagent(
     read_only_tools: Arc<Vec<ToolDefinition>>,
     allowed_names: Arc<HashSet<String>>,
     system_blocks: Arc<Vec<String>>,
+    shared_tools_tokens: u64,
     prompt_cache_key: Arc<String>,
     shared_budget: Arc<SharedSubagentBudget>,
     task: DelegateReadTaskInput,
@@ -778,9 +787,210 @@ async fn run_single_subagent(
             .await;
         }
 
-        // Reserve FULL worst-case turn token & cost budget (`est_input + model.max_output_tokens`)
-        // atomically BEFORE concurrent provider call!
-        let est_input_toks = estimate_turn_input_tokens(&system_blocks, &messages);
+        // D3 + D6 + F1: Build the actual bounded `replay_messages` window FIRST (using exact
+        // provider prefix serialization + provider compatibility omissions + byte budget + exact
+        // serialized convergence for sequential `view_image` calls!), THEN reserve worst-case
+        // turn tokens & cost against THAT actual replay window!
+        let mut replay_messages =
+            petunia_providers::adapt_messages_for_origin(&messages, &model_spec.origin())
+                .unwrap_or_else(|_| messages.clone());
+        let sub_req_cap =
+            model_spec.effective_max_request_body_bytes(config.compaction.max_request_body_bytes);
+        let sub_img_raw_cap = model_spec.effective_max_inline_image_bytes(
+            config.compaction.max_inline_image_bytes,
+            config.compaction.max_request_body_bytes,
+        );
+        let sub_prefix_bytes = petunia_providers::measure_provider_prefix_bytes(
+            &model_spec,
+            &prompt_cache_key,
+            &system_blocks,
+            &read_only_tools,
+        );
+        let _ = crate::compaction::enforce_provider_replay_image_compatibility(
+            &mut replay_messages,
+            &model_spec,
+            None,
+            Some(sub_img_raw_cap),
+        );
+        if let Err(err_msg) = crate::compaction::sanitize_retained_inline_images(
+            &mut replay_messages,
+            &model_spec,
+            None,
+            Some(sub_img_raw_cap),
+        ) {
+            return finalize_child_result(
+                &db,
+                &child_lease,
+                RunStatus::Failed,
+                turn_index,
+                None,
+                Some(&json!({
+                    "code": "attachment_incompatible_with_model",
+                    "message": err_msg,
+                })),
+                &secret_refs,
+                config.subagents.max_output_bytes,
+                SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "failed".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(err_msg),
+                    truncated: false,
+                },
+            )
+            .await;
+        }
+        crate::compaction::enforce_replay_image_byte_budget_for_run_protocol(
+            &mut replay_messages,
+            sub_prefix_bytes,
+            sub_req_cap,
+            None,
+            model_spec.api_protocol,
+        );
+        let mut req = TurnRequest {
+            model: model_spec.clone(),
+            prompt_cache_key: (*prompt_cache_key).clone(),
+            system_blocks: (*system_blocks).clone(),
+            tools: (*read_only_tools).clone(),
+            messages: replay_messages,
+            allow_parallel_tool_calls: true,
+        };
+        // T2 + AO8: Enforce the exact configured serialized-body budget unconditionally AND
+        // propagate request serializer / model-effort validation errors cleanly BEFORE reserving
+        // shared child budget!
+        loop {
+            let exact_sub_bytes = match petunia_providers::measure_provider_request_bytes(&req) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    return finalize_child_result(
+                        &db,
+                        &child_lease,
+                        RunStatus::Failed,
+                        turn_index,
+                        None,
+                        Some(&json!({
+                            "code": "request_serialization_failed",
+                            "message": err_msg,
+                        })),
+                        &secret_refs,
+                        config.subagents.max_output_bytes,
+                        SubagentTaskResult {
+                            child_run_id: child_run_id_str,
+                            label,
+                            status: "failed".into(),
+                            summary: String::new(),
+                            findings: Vec::new(),
+                            usage: SubagentUsageRollup {
+                                call_count,
+                                total_tokens: local_tokens,
+                                cost_usd: has_cost.then_some(local_cost),
+                            },
+                            error: Some(err_msg),
+                            truncated: false,
+                        },
+                    )
+                    .await;
+                }
+            };
+            if exact_sub_bytes <= sub_req_cap {
+                break;
+            }
+            if crate::compaction::count_evictable_historical_images_for_run(&req.messages, None)
+                > 0
+                && crate::compaction::elide_oldest_inline_images_for_run(
+                    &mut req.messages,
+                    1,
+                    None,
+                ) > 0
+            {
+                continue;
+            }
+            if crate::compaction::elide_oldest_unsealed_open_tool_image(&mut req.messages, None)
+                .is_some()
+            {
+                continue;
+            }
+            let rem_imgs = crate::compaction::count_inline_images(&req.messages);
+            let (code, err_msg) = if rem_imgs > 0 {
+                (
+                    "request_image_budget_exceeded",
+                    format!(
+                        "subagent request ({exact_sub_bytes} bytes with retained inline image(s)) exceeds {}'s request limit ({sub_req_cap} bytes) and no legal eviction remains",
+                        model_spec.model
+                    ),
+                )
+            } else {
+                (
+                    "request_payload_too_large",
+                    format!(
+                        "subagent serialized request ({exact_sub_bytes} bytes) exceeds {}'s configured request limit ({sub_req_cap} bytes) even with zero inline images remaining",
+                        model_spec.model
+                    ),
+                )
+            };
+            return finalize_child_result(
+                &db,
+                &child_lease,
+                RunStatus::Failed,
+                turn_index,
+                None,
+                Some(&json!({
+                    "code": code,
+                    "projected_request_bytes": exact_sub_bytes,
+                    "max_request_bytes": sub_req_cap,
+                })),
+                &secret_refs,
+                config.subagents.max_output_bytes,
+                SubagentTaskResult {
+                    child_run_id: child_run_id_str,
+                    label,
+                    status: "failed".into(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    usage: SubagentUsageRollup {
+                        call_count,
+                        total_tokens: local_tokens,
+                        cost_usd: has_cost.then_some(local_cost),
+                    },
+                    error: Some(err_msg),
+                    truncated: false,
+                },
+            )
+            .await;
+        }
+        // G1: Carry the filtered child history forward across subsequent tool turns so earlier
+        // evictions are never lost when later turns append signed thinking blocks!
+        messages = req.messages.clone();
+        let sub_sent_all_images =
+            crate::compaction::summarize_existing_images_for_anthropic(&req.messages);
+        let sub_sent_unsealed_open_images =
+            crate::compaction::summarize_retained_images_for_next_tool_turn(&req.messages, false);
+        let sub_sent_all_msg_bytes =
+            crate::compaction::estimate_canonical_messages_wire_bytes_for_protocol(
+                &req.messages,
+                model_spec.api_protocol,
+            );
+        let sub_sent_unsealed_msg_bytes =
+            crate::compaction::estimate_retained_messages_wire_bytes_for_next_tool_turn(
+                &req.messages,
+                model_spec.api_protocol,
+                false,
+            );
+
+        let est_input_toks = estimate_turn_input_tokens_for_model(
+            &model_spec,
+            &system_blocks,
+            shared_tools_tokens,
+            &req.messages,
+        );
         let full_max_out = u64::from(model_spec.max_output_tokens);
         let est_turn_toks = est_input_toks.saturating_add(full_max_out);
         let est_usage = NormalizedUsage {
@@ -843,15 +1053,6 @@ async fn run_single_subagent(
                 )
                 .await;
             }
-        };
-
-        let req = TurnRequest {
-            model: model_spec.clone(),
-            prompt_cache_key: (*prompt_cache_key).clone(),
-            system_blocks: (*system_blocks).clone(),
-            tools: (*read_only_tools).clone(),
-            messages: messages.clone(),
-            allow_parallel_tool_calls: true,
         };
 
         let started = Instant::now();
@@ -1188,6 +1389,25 @@ async fn run_single_subagent(
                     text: redact_sensitive_text_with_secrets(text, &secret_refs),
                     thought_signature: scrub_sig(thought_signature),
                 },
+                ContentBlock::Image {
+                    media_type,
+                    data_base64,
+                    detail,
+                    source_path,
+                    width,
+                    height,
+                    is_animated,
+                } => ContentBlock::Image {
+                    media_type: media_type.clone(),
+                    data_base64: data_base64.clone(),
+                    detail: detail.clone(),
+                    source_path: source_path
+                        .as_deref()
+                        .map(|sp| redact_sensitive_text_with_secrets(sp, &secret_refs)),
+                    width: *width,
+                    height: *height,
+                    is_animated: *is_animated,
+                },
                 ContentBlock::ToolCall {
                     call_id,
                     provider_call_id,
@@ -1209,6 +1429,7 @@ async fn run_single_subagent(
                     tool_name,
                     is_error,
                     content,
+                    images,
                 } => ContentBlock::ToolResult {
                     call_id: crate::tools::scrub_call_id(call_id, &secret_refs),
                     provider_call_id: provider_call_id
@@ -1217,6 +1438,21 @@ async fn run_single_subagent(
                     tool_name: tool_name.clone(),
                     is_error: *is_error,
                     content: sanitize_safe_output_with_secrets(content, &secret_refs),
+                    images: images
+                        .iter()
+                        .map(|img| ImageContent {
+                            media_type: img.media_type.clone(),
+                            data_base64: img.data_base64.clone(),
+                            detail: img.detail.clone(),
+                            source_path: img
+                                .source_path
+                                .as_deref()
+                                .map(|sp| redact_sensitive_text_with_secrets(sp, &secret_refs)),
+                            width: img.width,
+                            height: img.height,
+                            is_animated: img.is_animated,
+                        })
+                        .collect(),
                 },
                 ContentBlock::OpaqueReasoning { origin, raw } => ContentBlock::OpaqueReasoning {
                     origin: origin.clone(),
@@ -1306,14 +1542,44 @@ async fn run_single_subagent(
             .await;
         }
 
+        let sub_assistant_has_opaque = sanitized_blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::OpaqueReasoning { .. }));
+        let sub_retained_images = if sub_assistant_has_opaque {
+            sub_sent_all_images
+        } else {
+            sub_sent_unsealed_open_images
+        };
+        let sub_retained_msg_bytes = if sub_assistant_has_opaque {
+            sub_sent_all_msg_bytes
+        } else {
+            sub_sent_unsealed_msg_bytes
+        };
+        let last_assistant_wire_bytes = crate::compaction::estimate_content_blocks_wire_bytes(
+            &sanitized_blocks,
+            model_spec.api_protocol,
+        );
+        let sub_base_bytes = sub_prefix_bytes
+            .saturating_add(sub_retained_msg_bytes)
+            .saturating_add(last_assistant_wire_bytes)
+            .saturating_add(64);
+        let mut sub_inc_gate = crate::compaction::IncrementalToolBatchImageGate::new(
+            sub_retained_images,
+            sub_base_bytes,
+            sub_req_cap,
+            &model_spec,
+        );
+
         messages.push(CanonicalMessage {
             role: CanonicalRole::Assistant,
             blocks: sanitized_blocks,
             origin: Some(model_spec.origin()),
         });
 
-        let mut result_blocks = Vec::with_capacity(tool_calls.len());
-        let mut audits = Vec::with_capacity(tool_calls.len());
+        let mut prepared_calls = Vec::with_capacity(tool_calls.len());
+        let mut batch_names: Vec<String> = Vec::with_capacity(tool_calls.len());
+        let mut batch_outcomes: Vec<ToolCallOutcome> = Vec::with_capacity(tool_calls.len());
+        let mut batch_outputs: Vec<Value> = Vec::with_capacity(tool_calls.len());
         let mut abort_disabled = false;
         let mut abort_timed_out = false;
 
@@ -1355,7 +1621,7 @@ async fn run_single_subagent(
                 reserved_effect_claim_id: None,
             };
 
-            let outcome = if let Err(reason) = live_check {
+            let mut outcome = if let Err(reason) = live_check {
                 ToolCallOutcome {
                     mcp_server: None,
                     canonical_tool_id: canon,
@@ -1367,6 +1633,7 @@ async fn run_single_subagent(
                         "code": "user_disabled",
                         "reason": reason,
                     }),
+                    images: Vec::new(),
                     safe_error: Some(json!({"code": "user_disabled"})),
                     effect_claim_id: None,
                     duration_ms: 0,
@@ -1384,6 +1651,7 @@ async fn run_single_subagent(
                         "code": "subagent_read_only_violation",
                         "reason": format!("tool '{name}' is forbidden inside read-only subagent"),
                     }),
+                    images: Vec::new(),
                     safe_error: Some(json!({"code": "subagent_read_only_violation"})),
                     effect_claim_id: None,
                     duration_ms: 0,
@@ -1401,6 +1669,7 @@ async fn run_single_subagent(
                         status: "failed".to_string(),
                         is_error: true,
                         output: json!({"error": "subagent wall timeout exceeded before tool dispatch"}),
+                        images: Vec::new(),
                         safe_error: Some(json!({"code": "subagent_timeout"})),
                         effect_claim_id: None,
                         duration_ms: 0,
@@ -1433,6 +1702,7 @@ async fn run_single_subagent(
                                 status: "failed".to_string(),
                                 is_error: true,
                                 output: json!({"error": "subagent tool execution exceeded wall timeout"}),
+                                images: Vec::new(),
                                 safe_error: Some(json!({"code": "subagent_timeout"})),
                                 effect_claim_id: None,
                                 duration_ms: rem.as_millis() as i32,
@@ -1454,10 +1724,6 @@ async fn run_single_subagent(
             )
             .await;
 
-            if !outcome.is_error {
-                recorded_tool_ids.push(unique_tc_id.clone());
-            }
-
             let locked_keys = tools
                 .tool_guard_info(&name)
                 .await
@@ -1465,6 +1731,58 @@ async fn run_single_subagent(
                 .unwrap_or_else(|| db.locked_argument_keys_for_tool(&name));
             let effective_args =
                 petunia_types::strip_locked_arguments_from_value(&args, &locked_keys);
+
+            let mut safe_output = projected.safe_output;
+            // H2: Enforce aggregate image budget + count limits incrementally in source order so
+            // excess image base64 buffers are released immediately instead of accumulating!
+            if let Some(err_out) =
+                sub_inc_gate.admit_in_source_order(&mut outcome, &name, Some(&safe_output))
+            {
+                safe_output = err_out;
+            }
+
+            prepared_calls.push((
+                call_id,
+                prov_id,
+                name.clone(),
+                unique_tc_id,
+                effective_args,
+                projected.harness_offloaded_path,
+            ));
+            batch_names.push(name);
+            batch_outcomes.push(outcome);
+            batch_outputs.push(safe_output);
+        }
+
+        // R3-6 + C1 + G4: Final two-pass check reconciling any later mixed-batch text results!
+        crate::compaction::enforce_provider_tool_batch_image_limits(
+            sub_retained_images,
+            &mut batch_outputs,
+            &mut batch_outcomes,
+            &batch_names,
+            &model_spec,
+        );
+        crate::compaction::enforce_tool_batch_image_budget(
+            &mut batch_outputs,
+            &mut batch_outcomes,
+            &batch_names,
+            sub_base_bytes,
+            sub_req_cap,
+            &model_spec.model,
+        );
+
+        let mut result_blocks = Vec::with_capacity(prepared_calls.len());
+        let mut audits = Vec::with_capacity(prepared_calls.len());
+        for (
+            (call_id, prov_id, name, unique_tc_id, effective_args, offloaded_path),
+            (outcome, safe_output),
+        ) in prepared_calls
+            .into_iter()
+            .zip(batch_outcomes.into_iter().zip(batch_outputs))
+        {
+            if !outcome.is_error {
+                recorded_tool_ids.push(unique_tc_id.clone());
+            }
 
             audits.push(ToolCallAuditRecord {
                 tool_call_id: unique_tc_id,
@@ -1476,26 +1794,45 @@ async fn run_single_subagent(
                 arguments_sha256: canonical_json_sha256(&effective_args),
                 effect_class: outcome.effect_class,
                 status: outcome.status,
-                safe_output: Some(projected.safe_output.clone()),
+                safe_output: Some(safe_output.clone()),
                 safe_error: outcome
                     .safe_error
                     .as_ref()
                     .map(|v| sanitize_safe_output_with_secrets(v, &secret_refs)),
-                harness_offloaded_path: projected.harness_offloaded_path,
+                harness_offloaded_path: offloaded_path,
                 effect_claim_id: None,
                 duration_ms: Some(outcome.duration_ms),
             });
+
+            let safe_images: Vec<ImageContent> = outcome
+                .images
+                .into_iter()
+                .map(|img| ImageContent {
+                    media_type: img.media_type,
+                    data_base64: img.data_base64,
+                    detail: img.detail,
+                    source_path: img
+                        .source_path
+                        .as_deref()
+                        .map(|sp| redact_sensitive_text_with_secrets(sp, &secret_refs)),
+                    width: img.width,
+                    height: img.height,
+                    is_animated: img.is_animated,
+                })
+                .collect();
 
             result_blocks.push(ContentBlock::ToolResult {
                 call_id,
                 provider_call_id: prov_id,
                 tool_name: name,
                 is_error: outcome.is_error,
-                content: projected.safe_output,
+                content: safe_output,
+                images: safe_images,
             });
         }
 
         let res_json = serde_json::to_value(&result_blocks).unwrap_or(json!([]));
+        let res_est = estimate_content_blocks_tokens(&result_blocks).min(i32::MAX as u64) as i32;
         if let Err(e) = db
             .commit_tool_batch_fenced(
                 &child_lease,
@@ -1505,7 +1842,7 @@ async fn run_single_subagent(
                 &audits,
                 &res_json,
                 None,
-                Some((res_json.to_string().len() / 4).max(1) as i32),
+                Some(res_est),
                 None,
             )
             .await
@@ -1594,9 +1931,43 @@ async fn run_single_subagent(
             .await;
         }
 
+        // C5: Wrap child tool-result content in `<untrusted-content source="tool_output" trust="external">`
+        // on the child's in-memory replay copy (matching primary runs' `build_canonical_messages`),
+        // preserving image blocks and leaving stored Postgres transcript/audit rows unwrapped.
+        let replay_result_blocks: Vec<ContentBlock> = result_blocks
+            .into_iter()
+            .map(|blk| match blk {
+                ContentBlock::ToolResult {
+                    call_id,
+                    provider_call_id,
+                    tool_name,
+                    is_error,
+                    content,
+                    images,
+                } => {
+                    let raw_str = match &content {
+                        Value::String(s) => s.clone(),
+                        other => serde_json::to_string(other).unwrap_or_default(),
+                    };
+                    ContentBlock::ToolResult {
+                        call_id,
+                        provider_call_id,
+                        tool_name,
+                        is_error,
+                        content: Value::String(petunia_types::wrap_untrusted_content(
+                            "tool_output",
+                            "external",
+                            &raw_str,
+                        )),
+                        images,
+                    }
+                }
+                other => other,
+            })
+            .collect();
         messages.push(CanonicalMessage {
             role: CanonicalRole::Tool,
-            blocks: result_blocks,
+            blocks: replay_result_blocks,
             origin: None,
         });
 
@@ -1720,13 +2091,21 @@ fn cap_summary_and_findings(
     (summary, findings, true)
 }
 
-fn estimate_turn_input_tokens(system_blocks: &[String], messages: &[CanonicalMessage]) -> u64 {
-    let sys_bytes: usize = system_blocks.iter().map(|s| s.len()).sum();
-    let msg_bytes: usize = messages
+fn estimate_turn_input_tokens_for_model(
+    model: &petunia_types::ModelSpec,
+    system_blocks: &[String],
+    tools_tokens: u64,
+    messages: &[CanonicalMessage],
+) -> u64 {
+    let sys_tokens: u64 = system_blocks.iter().map(|s| (s.len() / 4) as u64).sum();
+    let msg_tokens: u64 = messages
         .iter()
-        .map(|m| serde_json::to_string(&m.blocks).map(|s| s.len()).unwrap_or(64))
+        .map(|m| petunia_types::estimate_content_blocks_tokens_for_model(&m.blocks, Some(model)))
         .sum();
-    ((sys_bytes + msg_bytes) / 4).max(64) as u64
+    sys_tokens
+        .saturating_add(tools_tokens)
+        .saturating_add(msg_tokens)
+        .max(64)
 }
 
 /// Strictly enforces `serialized_len(summary + findings) <= max_bytes` (measuring the ACTUAL

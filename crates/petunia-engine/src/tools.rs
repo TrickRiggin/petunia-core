@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use petunia_db::RunLease;
 use petunia_types::{
     collect_locked_secret_values, redact_sensitive_text_with_secrets,
-    sanitize_safe_output_with_secrets, sha256_hex, Authority, EffectClass, OwnershipMode,
-    ToolDefinition,
+    sanitize_safe_output_with_secrets, sha256_hex, Authority, EffectClass, ImageContent,
+    OwnershipMode, ToolDefinition,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +48,10 @@ pub struct ToolCallOutcome {
     pub status: String,
     pub is_error: bool,
     pub output: Value,
+    /// Optional validated multimodal images returned by tools like `view_image`.
+    /// Stored on `ContentBlock::ToolResult.images` (NOT in `tool_calls.safe_output`) so
+    /// text output caps and redaction never truncate or corrupt image bytes.
+    pub images: Vec<ImageContent>,
     pub safe_error: Option<Value>,
     pub effect_claim_id: Option<String>,
     pub duration_ms: i32,
@@ -176,6 +180,7 @@ impl ToolExecutor for NoopToolExecutor {
             status: "denied".to_string(),
             is_error: true,
             output: json!({"error": "no tool executor registered for tool", "tool": call.external_name}),
+            images: Vec::new(),
             safe_error: Some(json!({"code": "unknown_tool"})),
             effect_claim_id: None,
             duration_ms: 0,

@@ -120,7 +120,33 @@ impl PetuniaDb {
         input: EnqueueRequestInput,
     ) -> Result<EnqueueRequestResult, DbError> {
         let mut tx = self.pool.begin().await?;
-        let res = self.enqueue_request_idempotent_tx(&mut tx, input).await?;
+        let res = self
+            .enqueue_request_idempotent_with_blocks_tx(&mut tx, input, None)
+            .await?;
+        tx.commit().await?;
+        Ok(res)
+    }
+
+    /// Same as `enqueue_request_idempotent`, atomically validating, redacting, and persisting
+    /// immutable multimodal `initial_user_blocks` (strictly `Text` / `Image` blocks) at admission.
+    pub async fn enqueue_request_with_blocks(
+        &self,
+        input: EnqueueRequestInput,
+        initial_user_blocks: Option<&[petunia_types::ContentBlock]>,
+    ) -> Result<EnqueueRequestResult, DbError> {
+        // Q5: Validate untrusted multimodal blocks BEFORE opening the Postgres transaction so
+        // strict image decoding never holds transaction locks.
+        let validated = match initial_user_blocks {
+            Some(blocks) => Some(
+                petunia_types::ValidatedUserBlocks::try_new(blocks)
+                    .map_err(DbError::InvalidData)?,
+            ),
+            None => None,
+        };
+        let mut tx = self.pool.begin().await?;
+        let res = self
+            .enqueue_request_idempotent_with_blocks_tx(&mut tx, input, validated.as_ref())
+            .await?;
         tx.commit().await?;
         Ok(res)
     }
@@ -131,6 +157,16 @@ impl PetuniaDb {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         input: EnqueueRequestInput,
+    ) -> Result<EnqueueRequestResult, DbError> {
+        self.enqueue_request_idempotent_with_blocks_tx(tx, input, None)
+            .await
+    }
+
+    async fn enqueue_request_idempotent_with_blocks_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        input: EnqueueRequestInput,
+        initial_user_blocks: Option<&petunia_types::ValidatedUserBlocks>,
     ) -> Result<EnqueueRequestResult, DbError> {
         let email = normalize_email(&input.user_email);
         let user_row = sqlx::query(
@@ -175,6 +211,16 @@ impl PetuniaDb {
             .subject
             .as_deref()
             .map(|s| petunia_types::redact_sensitive_text_with_secrets(s, &secret_refs));
+        let safe_initial_blocks: Option<Value> = match initial_user_blocks {
+            Some(validated) => {
+                let redacted = validated.redact_for_storage(&secret_refs);
+                Some(
+                    serde_json::to_value(&redacted)
+                        .map_err(|e| DbError::InvalidData(e.to_string()))?,
+                )
+            }
+            None => None,
+        };
         let safe_source_capture =
             petunia_types::sanitize_safe_output_with_secrets(&input.source_capture, &secret_refs);
         let capture_sha = canonical_json_sha256(&safe_source_capture);
@@ -182,9 +228,9 @@ impl PetuniaDb {
         let inserted_req: Option<String> = sqlx::query_scalar(
             "INSERT INTO requests (
                 request_id, conversation_id, channel, source_message_id, user_email,
-                authority_snapshot, subject, initial_user_message, source_capture,
-                source_capture_sha256, ingested_untrusted_external, status
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued')
+                authority_snapshot, subject, initial_user_message, initial_user_blocks,
+                source_capture, source_capture_sha256, ingested_untrusted_external, status
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'queued')
              ON CONFLICT (source_message_id) DO NOTHING
              RETURNING request_id",
         )
@@ -196,6 +242,7 @@ impl PetuniaDb {
         .bind(authority.as_str())
         .bind(safe_subject.as_deref())
         .bind(&safe_initial_msg)
+        .bind(&safe_initial_blocks)
         .bind(&safe_source_capture)
         .bind(&capture_sha)
         .bind(input.ingested_untrusted_external)
@@ -318,23 +365,27 @@ impl PetuniaDb {
             let authority = Authority::from_rank(rank)
                 .map_err(|e| DbError::InvalidData(e.to_string()))?;
 
-            // Apply any deferred skill/memory prefix refresh strictly BETWEEN runs (never mid-turn!).
-            sqlx::query(
-                "UPDATE conversations
-                 SET prompt_epoch = prompt_epoch + 1,
-                     frozen_system_hash = NULL,
-                     frozen_request_shape = NULL,
-                     frozen_tool_contract_hash = NULL,
-                     frozen_memory_snapshot = NULL,
-                     frozen_skills_index = NULL,
-                     metadata = COALESCE(metadata, '{}'::jsonb) - 'prefix_refresh_pending',
-                     updated_at = clock_timestamp()
-                 WHERE conversation_id = $1
-                   AND COALESCE((metadata->>'prefix_refresh_pending')::boolean, false) = true",
-            )
-            .bind(conversation_id)
-            .execute(&mut *tx)
-            .await?;
+            // Apply any deferred skill/memory prefix refresh strictly on a FRESH run claim (never
+            // when reclaiming an already-materialized mid-run lease after a worker crash, which
+            // would mutate the system prefix mid-tool-loop; `complete_run_fenced` consumes it on exit).
+            if !already_materialized {
+                sqlx::query(
+                    "UPDATE conversations
+                     SET prompt_epoch = prompt_epoch + 1,
+                         frozen_system_hash = NULL,
+                         frozen_request_shape = NULL,
+                         frozen_tool_contract_hash = NULL,
+                         frozen_memory_snapshot = NULL,
+                         frozen_skills_index = NULL,
+                         metadata = COALESCE(metadata, '{}'::jsonb) - 'prefix_refresh_pending',
+                         updated_at = clock_timestamp()
+                     WHERE conversation_id = $1
+                       AND COALESCE((metadata->>'prefix_refresh_pending')::boolean, false) = true",
+                )
+                .bind(conversation_id)
+                .execute(&mut *tx)
+                .await?;
+            }
 
             let claimed_at_monotonic = Instant::now();
             let update_res = sqlx::query(
@@ -451,6 +502,7 @@ impl PetuniaDb {
                                         tool_name: name,
                                         is_error: true,
                                         content: safe_out,
+                                        images: Vec::new(),
                                     });
                                 }
                             }
@@ -477,7 +529,7 @@ impl PetuniaDb {
                         }
 
                         let req_row = sqlx::query(
-                            "SELECT initial_user_message, ingested_untrusted_external, channel
+                            "SELECT initial_user_message, initial_user_blocks, ingested_untrusted_external, channel
                              FROM requests WHERE request_id = $1",
                         )
                         .bind(&request_id)
@@ -491,14 +543,64 @@ impl PetuniaDb {
                             &req_row.get::<String, _>("initial_user_message"),
                             &secret_refs,
                         );
+                        let initial_blocks_raw: Option<Value> = req_row.get("initial_user_blocks");
                         let untrusted: bool = req_row.get("ingested_untrusted_external");
                         let channel: String = req_row.get("channel");
-                        let user_blocks = json!([{"type": "text", "text": initial_msg}]);
+                        let (user_blocks, est) = if let Some(raw_blocks) = initial_blocks_raw
+                            && let Ok(parsed) = serde_json::from_value::<Vec<ContentBlock>>(raw_blocks)
+                            && !parsed.is_empty()
+                        {
+                            let sanitized: Vec<ContentBlock> = parsed
+                                .into_iter()
+                                .map(|blk| match blk {
+                                    ContentBlock::Text {
+                                        text,
+                                        thought_signature,
+                                    } => ContentBlock::Text {
+                                        text: petunia_types::redact_sensitive_text_with_secrets(
+                                            &text,
+                                            &secret_refs,
+                                        ),
+                                        thought_signature,
+                                    },
+                                    ContentBlock::Image {
+                                        media_type,
+                                        data_base64,
+                                        detail,
+                                        source_path,
+                                        width,
+                                        height,
+                                        is_animated,
+                                    } => ContentBlock::Image {
+                                        media_type,
+                                        data_base64,
+                                        detail,
+                                        source_path: source_path.map(|sp| {
+                                            petunia_types::redact_sensitive_text_with_secrets(
+                                                &sp,
+                                                &secret_refs,
+                                            )
+                                        }),
+                                        width,
+                                        height,
+                                        is_animated,
+                                    },
+                                    other => other,
+                                })
+                                .collect();
+                            let tokens = petunia_types::estimate_content_blocks_tokens(&sanitized)
+                                .min(i32::MAX as u64) as i32;
+                            let val = serde_json::to_value(&sanitized)
+                                .map_err(|e| DbError::InvalidData(e.to_string()))?;
+                            (val, tokens)
+                        } else {
+                            let est = (initial_msg.len() / 4).max(1) as i32;
+                            (json!([{"type": "text", "text": initial_msg}]), est)
+                        };
                         let meta = json!({
                             "ingested_untrusted_external": untrusted,
                             "source_channel": channel,
                         });
-                        let est = (initial_msg.len() / 4).max(1) as i32;
 
                         sqlx::query(
                             "INSERT INTO transcripts (

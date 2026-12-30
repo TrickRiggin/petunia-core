@@ -6,10 +6,87 @@ pub mod openai;
 pub mod replay;
 pub mod sse;
 
-pub use anthropic::AnthropicMessagesProvider;
+pub use anthropic::{anthropic_model_enables_thinking, AnthropicMessagesProvider};
 pub use gemini::GoogleGeminiProvider;
 pub use openai::OpenAiResponsesProvider;
-pub use replay::adapt_messages_for_origin;
+pub use replay::{adapt_messages_for_origin, adapt_messages_for_origin_with_kept_indices};
+
+/// Builds the exact provider JSON request payload for `req` using the protocol's real serializer
+/// (without network I/O), used for exact pre-dispatch sizing and budget verification (C3 + D3).
+pub fn build_provider_request_body(req: &TurnRequest) -> Result<serde_json::Value, ProviderError> {
+    match req.model.api_protocol {
+        ApiProtocol::OpenAiResponses | ApiProtocol::OpenRouterResponses => {
+            OpenAiResponsesProvider::build_request_body_for_protocol(req, req.model.api_protocol)
+        }
+        ApiProtocol::AnthropicMessages => AnthropicMessagesProvider::build_request_body_static(req),
+        ApiProtocol::GoogleGemini => GoogleGeminiProvider::build_request_body_static(req),
+    }
+}
+
+/// Measures the exact UTF-8 JSON byte length of `req` as serialized by the target provider (C3 + D3).
+pub fn measure_provider_request_bytes(req: &TurnRequest) -> Result<usize, ProviderError> {
+    let body = build_provider_request_body(req)?;
+    serde_json::to_string(&body)
+        .map(|s| s.len())
+        .map_err(|e| ProviderError::Stream {
+            message: format!("failed to serialize provider request for sizing: {e}"),
+            provider_request_id: None,
+            partial_usage: None,
+        })
+}
+
+/// Validates that `model` (including its `api_protocol`, model ID, and `reasoning_effort`) is
+/// accepted by the target provider's request serializer before committing costly work such as
+/// routine compaction on text-only windows (AO8).
+pub fn validate_model_request_config(model: &ModelSpec) -> Result<(), ProviderError> {
+    let probe = TurnRequest {
+        model: model.clone(),
+        prompt_cache_key: "petunia:validate".to_string(),
+        system_blocks: Vec::new(),
+        tools: Vec::new(),
+        messages: vec![petunia_types::CanonicalMessage {
+            role: petunia_types::CanonicalRole::User,
+            blocks: vec![petunia_types::ContentBlock::text(".")],
+            origin: None,
+        }],
+        allow_parallel_tool_calls: true,
+    };
+    build_provider_request_body(&probe).map(|_| ())
+}
+
+/// Measures the exact serialized JSON byte length of the provider prefix (model, system blocks,
+/// sorted tool definitions, cache keys, thinking/reasoning config, and top-level envelope) using
+/// the target protocol's real serializer (D3: accounts for provider-specific tool expansion!).
+pub fn measure_provider_prefix_bytes(
+    model: &ModelSpec,
+    prompt_cache_key: &str,
+    system_blocks: &[String],
+    tools: &[ToolDefinition],
+) -> usize {
+    let empty_req = TurnRequest {
+        model: model.clone(),
+        prompt_cache_key: prompt_cache_key.to_string(),
+        system_blocks: system_blocks.to_vec(),
+        tools: tools.to_vec(),
+        messages: Vec::new(),
+        allow_parallel_tool_calls: true,
+    };
+    if let Ok(exact) = measure_provider_request_bytes(&empty_req) {
+        return exact;
+    }
+    // Fallback if model/effort validation rejects an unsupported setting before dispatch.
+    system_blocks
+        .iter()
+        .map(|s| serde_json::to_string(s).map_or(s.len() + 2, |j| j.len()) + 64)
+        .sum::<usize>()
+        .saturating_add(
+            tools
+                .iter()
+                .map(|t| serde_json::to_string(t).map_or(0, |s| s.len()) + 64)
+                .sum::<usize>(),
+        )
+        .saturating_add(512)
+}
 
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
 
@@ -166,8 +243,32 @@ impl ProviderError {
         }
     }
 
-    /// Detects context-window overflow across both pre-stream HTTP errors and in-stream SSE errors.
+    /// Detects HTTP 413 / request-body byte-size rejections distinct from pure token-window
+    /// overflow so the executor can shrink inline image replay payloads directly before falling
+    /// back to text compaction.
+    pub fn is_payload_too_large(&self) -> bool {
+        if matches!(self, Self::ApiStatus { status: 413, .. }) {
+            return true;
+        }
+        let text = match self {
+            Self::ApiStatus { body, .. } => body.as_str(),
+            Self::Stream { message, .. } => message.as_str(),
+            _ => return false,
+        };
+        let lower = text.to_ascii_lowercase();
+        lower.contains("request_too_large")
+            || lower.contains("payload too large")
+            || lower.contains("request entity too large")
+            || lower.contains("request size exceeds")
+            || lower.contains("body too large")
+    }
+
+    /// Detects context-window or payload-size overflow across both pre-stream HTTP errors
+    /// (including HTTP 413 Request Entity Too Large) and in-stream SSE errors.
     pub fn is_context_overflow(&self) -> bool {
+        if self.is_payload_too_large() {
+            return true;
+        }
         let text = match self {
             Self::ApiStatus { body, .. } => body.as_str(),
             Self::Stream { message, .. } => message.as_str(),

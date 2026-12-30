@@ -2,8 +2,8 @@
 
 use crate::{DbError, PetuniaDb};
 use petunia_types::{
-    normalize_email, redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets,
-    sha256_hex, AdminScope, Authority, UserStatus,
+    contains_redaction_marker, normalize_email, redact_sensitive_text_with_secrets,
+    sanitize_safe_output_with_secrets, sha256_hex, AdminScope, Authority, UserStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,7 +61,14 @@ pub fn extract_transcript_plain_text(content: &Value) -> String {
 
 /// Finds the start byte offset of `<` followed by optional ASCII whitespace and
 /// `untrusted-content` (followed by EOF, whitespace, `>`, or `/`) in an ASCII-lowercased string.
+/// Finds `(open_start, open_end)` for `<` + optional whitespace + `untrusted-content` + ... + `>`
+/// in an ASCII-lowercased string. If the opening tag is unclosed (missing `>`), returns
+/// `(open_start, lower.len())` so callers fail closed and treat the remainder as untrusted.
 pub fn find_untrusted_open(lower: &str, from: usize) -> Option<usize> {
+    find_untrusted_open_span(lower, from).map(|(start, _)| start)
+}
+
+fn find_untrusted_open_span(lower: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = lower.as_bytes();
     let tag = b"untrusted-content";
     let mut i = from;
@@ -78,7 +85,12 @@ pub fn find_untrusted_open(lower: &str, from: usize) -> Option<usize> {
                     || bytes[after] == b'>'
                     || bytes[after] == b'/'
                 {
-                    return Some(i);
+                    let mut k = after;
+                    while k < bytes.len() && bytes[k] != b'>' {
+                        k += 1;
+                    }
+                    let end = if k < bytes.len() { k + 1 } else { bytes.len() };
+                    return Some((i, end));
                 }
             }
         }
@@ -87,9 +99,13 @@ pub fn find_untrusted_open(lower: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Finds the end byte offset (immediately after `>`) of `</` + optional whitespace +
-/// `untrusted-content` + optional whitespace + `>` in an ASCII-lowercased string.
+/// Finds `(close_start, close_end)` for `</` + optional whitespace + `untrusted-content` +
+/// optional whitespace + `>` in an ASCII-lowercased string.
 pub fn find_untrusted_close_end(lower: &str, from: usize) -> Option<usize> {
+    find_untrusted_close_span(lower, from).map(|(_, end)| end)
+}
+
+fn find_untrusted_close_span(lower: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = lower.as_bytes();
     let tag = b"untrusted-content";
     let mut i = from;
@@ -105,7 +121,7 @@ pub fn find_untrusted_close_end(lower: &str, from: usize) -> Option<usize> {
                     k += 1;
                 }
                 if k < bytes.len() && bytes[k] == b'>' {
-                    return Some(k + 1);
+                    return Some((i, k + 1));
                 }
             }
         }
@@ -114,26 +130,101 @@ pub fn find_untrusted_close_end(lower: &str, from: usize) -> Option<usize> {
     None
 }
 
-pub fn has_untrusted_envelope(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    find_untrusted_open(&lower, 0).is_some() || find_untrusted_close_end(&lower, 0).is_some()
+/// Finds the next `<untrusted-content...>` opening tag (`is_open = true`) or
+/// `</untrusted-content>` closing tag (`is_open = false`) in a single O(n) pass over an
+/// ASCII-lowercased string. An unclosed opening tag returns `end = lower.len()` so callers fail
+/// closed and treat the remainder as untrusted.
+fn find_next_untrusted_tag(lower: &str, from: usize) -> Option<(bool, usize, usize)> {
+    let bytes = lower.as_bytes();
+    let tag = b"untrusted-content";
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(tag) {
+                    let mut k = j + tag.len();
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'>' {
+                        return Some((false, i, k + 1));
+                    }
+                }
+            } else {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(tag) {
+                    let after = j + tag.len();
+                    if after == bytes.len()
+                        || bytes[after].is_ascii_whitespace()
+                        || bytes[after] == b'>'
+                        || bytes[after] == b'/'
+                    {
+                        let mut k = after;
+                        while k < bytes.len() && bytes[k] != b'>' {
+                            k += 1;
+                        }
+                        let end = if k < bytes.len() { k + 1 } else { bytes.len() };
+                        return Some((true, i, end));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
-pub fn strip_untrusted_envelopes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// Extracts all non-empty trusted text spans strictly outside `<untrusted-content>...</untrusted-content>`
+/// envelopes, tracking nesting depth so inner closing tags NEVER expose remaining outer-envelope
+/// content, and failing closed on any unclosed envelope. Spans are returned separately (never
+/// concatenated) so text on opposite sides of an envelope can never be bridged.
+pub fn extract_trusted_spans(raw: &str) -> Vec<String> {
+    let mut spans = Vec::new();
     // `to_ascii_lowercase` preserves exact UTF-8 byte offsets 1:1.
     let lower = raw.to_ascii_lowercase();
     let mut pos = 0usize;
-    while let Some(start) = find_untrusted_open(&lower, pos) {
-        out.push_str(&raw[pos..start]);
-        if let Some(end_after) = find_untrusted_close_end(&lower, start) {
-            pos = end_after;
+    let mut depth = 0usize;
+    let mut trusted_start = 0usize;
+
+    while let Some((is_open, start, end)) = find_next_untrusted_tag(&lower, pos) {
+        if is_open {
+            if depth == 0 && start > trusted_start {
+                spans.push(raw[trusted_start..start].to_string());
+            }
+            depth += 1;
+            pos = end;
+            if end == raw.len() {
+                // Unclosed `<untrusted-content` opening tag -> fail closed!
+                return spans;
+            }
         } else {
-            return out;
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    trusted_start = end;
+                }
+            } else {
+                // Stray closing tag at depth 0: split trusted span cleanly.
+                if start > trusted_start {
+                    spans.push(raw[trusted_start..start].to_string());
+                }
+                trusted_start = end;
+            }
+            pos = end;
         }
     }
-    out.push_str(&raw[pos..]);
-    out
+
+    if depth == 0 && trusted_start < raw.len() {
+        spans.push(raw[trusted_start..].to_string());
+    }
+    spans
 }
 
 pub fn parse_transcript_seq_ref(source_ref: &str) -> Option<i64> {
@@ -144,9 +235,616 @@ pub fn parse_transcript_seq_ref(source_ref: &str) -> Option<i64> {
     rest.trim().parse::<i64>().ok()
 }
 
+fn normalize_ws_lower(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn normalize_statement(raw: &str) -> String {
+    let collapsed = normalize_ws_lower(raw);
+    let trimmed = collapsed.trim_end_matches(['.', '!', ';']).trim();
+    if let Some(stem) = trimmed.strip_suffix('?') {
+        format!("{}?", stem.trim_end())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn steer_row_owned_by_user(meta: Option<&Value>, user_email: &str) -> bool {
+    meta.is_some_and(|m| {
+        m.get("sender_is_owner").and_then(Value::as_bool) == Some(true)
+            && m.get("sender_email")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(user_email))
+    })
+}
+
+fn is_closing_delim(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '\u{201D}' | '\u{2019}' | ')' | ']' | '}' | '*' | '_' | '`'
+    )
+}
+
+/// Returns `true` when `s` terminates in a question mark (including `?!`, `!?`, `?).`, `?”`,
+/// or Markdown-wrapped `*really?*`).
+fn statement_ends_with_question(s: &str) -> bool {
+    s.trim_end()
+        .chars()
+        .rev()
+        .take_while(|&c| matches!(c, '?' | '!' | '.') || is_closing_delim(c))
+        .any(|c| c == '?')
+}
+
+/// Checks that `needle` occurs in `haystack` on non-alphanumeric word boundaries at both ends
+/// (when `needle` starts/ends with an alphanumeric character), so `"disapprove"` never matches
+/// `"approve"`.
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let starts_alnum = n_bytes[0].is_ascii_alphanumeric();
+    let ends_alnum = n_bytes[n_bytes.len() - 1].is_ascii_alphanumeric();
+
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = !starts_alnum || start == 0 || !h_bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok =
+            !ends_alnum || end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+fn starts_with_phrase_wb(lower: &str, phrase: &str) -> bool {
+    lower.strip_prefix(phrase).is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
+fn is_known_abbreviation(token: &str) -> bool {
+    let cleaned = token
+        .trim_start_matches(['(', '[', '"', '\'', '\u{201C}', '\u{2018}'])
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "inc"
+            | "ltd"
+            | "llc"
+            | "corp"
+            | "co"
+            | "bros"
+            | "a.m"
+            | "p.m"
+            | "e.g"
+            | "i.e"
+            | "etc"
+            | "vs"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "dr"
+            | "jr"
+            | "sr"
+            | "st"
+            | "no"
+            | "u.s"
+            | "u.k"
+    )
+}
+
+fn is_timezone_or_unit_continuation(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "pacific"
+            | "eastern"
+            | "central"
+            | "mountain"
+            | "utc"
+            | "gmt"
+            | "pst"
+            | "pdt"
+            | "est"
+            | "edt"
+            | "cst"
+            | "cdt"
+            | "mst"
+            | "mdt"
+            | "local"
+            | "sharp"
+    )
+}
+
+/// Preserves unfinished negations/conditionals across a blank line so
+/// `"Do not under any circumstances\n\ninclude labor costs."` never splits into an affirmative
+/// statement.
+fn is_unfinished_before_blank_line(chunk: &str) -> bool {
+    let trimmed = chunk.trim_end();
+    let last_token = trimmed
+        .rsplit_once(char::is_whitespace)
+        .map_or(trimmed, |(_, w)| w);
+    let last_word = last_token
+        .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '\u{2019}')
+        .to_ascii_lowercase();
+    matches!(
+        last_word.as_str(),
+        "not"
+            | "never"
+            | "no"
+            | "don't"
+            | "don\u{2019}t"
+            | "do"
+            | "does"
+            | "did"
+            | "cannot"
+            | "can't"
+            | "can\u{2019}t"
+            | "won't"
+            | "won\u{2019}t"
+            | "will"
+            | "would"
+            | "should"
+            | "must"
+            | "circumstances"
+            | "unless"
+            | "until"
+            | "only"
+            | "if"
+            | "before"
+            | "after"
+            | "except"
+            | "without"
+            | "provided"
+    )
+}
+
+/// Recognizes bare dependent conditional fragments (`Only after I approve.`, `Unless I confirm.`,
+/// `(Only after I approve.)`, `But only once I approve.`) so they stay attached to the sentence
+/// they restrict rather than letting the unrestricted prefix activate standalone.
+fn starts_with_dependent_conditional_fragment(s: &str) -> bool {
+    let collapsed = normalize_ws_lower(s);
+    let mut trimmed = collapsed
+        .trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | '[' | '"' | '\'' | '\u{201C}' | '\u{2018}' | '-' | '\u{2014}' | ';' | ','
+                )
+        })
+        .trim_start();
+    if let Some(after_but) = trimmed.strip_prefix("but ") {
+        trimmed = after_but.trim_start();
+    }
+    [
+        "only if",
+        "only when",
+        "only after",
+        "only once",
+        "only approved",
+        "unless",
+        "until",
+        "not until",
+        "except",
+        "provided that",
+    ]
+    .iter()
+    .any(|p| starts_with_phrase_wb(trimmed, p))
+}
+
+/// Finds the byte position of the next clause-ending terminator starting at `from` and whether
+/// that terminator is a question mark (`?`). Reused monotonically across abbreviation hits in
+/// `extract_raw_statement_spans` so every byte is scanned at most once (strictly O(n)).
+fn find_next_clause_terminator(text: &str, from: usize) -> (usize, bool) {
+    let after = &text[from..];
+    let mut prev_nl = false;
+    for (idx, ch) in after.char_indices() {
+        if ch == '\n' {
+            if prev_nl {
+                return (from + idx, false);
+            }
+            prev_nl = true;
+            continue;
+        }
+        if !ch.is_whitespace() {
+            prev_nl = false;
+        }
+        match ch {
+            '?' => return (from + idx, true),
+            '!' | ';' => return (from + idx, false),
+            '.' => {
+                let next_ch = after[idx + ch.len_utf8()..].chars().next();
+                if next_ch.is_none_or(|n| n.is_whitespace() || is_closing_delim(n)) {
+                    let word = after[..idx].split_whitespace().next_back().unwrap_or("");
+                    if !is_known_abbreviation(word) {
+                        return (from + idx, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (text.len(), false)
+}
+
+fn trim_byte_span(s: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let slice = &s[start..end];
+    let lead = slice.len() - slice.trim_start().len();
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((start + lead, start + lead + trimmed.len()))
+    }
+}
+
+/// Splits a trusted span into `(start_byte, end_byte)` complete-statement spans in O(n) time,
+/// preserving exact original casing and internal whitespace.
+fn extract_raw_statement_spans(trusted_text: &str) -> Vec<(usize, usize)> {
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    let mut stmt_start: Option<usize> = None;
+    let mut cached_next_term: Option<(usize, bool)> = None;
+    let mut iter = trusted_text.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        if stmt_start.is_none() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            stmt_start = Some(idx);
+        }
+
+        if ch == '\n' {
+            // Check for blank line (`\n[ \t\r]*\n`) or bullet start (`- `, `* `, `• `).
+            let mut look = idx + 1;
+            while let Some(c) = trusted_text[look..].chars().next() {
+                if c == ' ' || c == '\t' || c == '\r' {
+                    look += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let next_ch = trusted_text[look..].chars().next();
+            let is_blank_line = next_ch == Some('\n');
+            let is_bullet = matches!(next_ch, Some('\u{2022}'))
+                || (matches!(next_ch, Some('-') | Some('*'))
+                    && trusted_text[look + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c == ' ' || c == '\t'));
+            if let Some(s) = stmt_start
+                && (is_bullet
+                    || (is_blank_line && !is_unfinished_before_blank_line(&trusted_text[s..idx])))
+            {
+                if let Some(sp) = trim_byte_span(trusted_text, s, idx) {
+                    raw_spans.push(sp);
+                }
+                stmt_start = None;
+            }
+            if is_blank_line {
+                // Skip all remaining blank lines in this contiguous run in O(run_len) total time.
+                while let Some(&(_, next_c)) = iter.peek() {
+                    if matches!(next_c, '\n' | '\r' | ' ' | '\t') {
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if matches!(ch, '.' | '!' | '?' | ';') {
+            let after_pos = idx + ch.len_utf8();
+            if ch == '.'
+                && trusted_text[after_pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|n| !n.is_whitespace() && !is_closing_delim(n) && n != '.' && n != '!' && n != '?')
+            {
+                // Internal dot in decimal, path, domain, email, or `a.m.` -> keep going.
+                continue;
+            }
+            let mut end = after_pos;
+            while let Some(&(next_idx, next_c)) = iter.peek() {
+                if matches!(next_c, '.' | '!' | '?') || is_closing_delim(next_c) {
+                    end = next_idx + next_c.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+
+            // Abbreviation guard: keep `Acme Inc. unless ...` and `8 a.m. Pacific time.` intact
+            // while still splitting follow-up questions (`8 a.m. When is the next meeting?`).
+            if ch == '.' && !trusted_text[idx..end].contains(['!', '?']) {
+                let s = stmt_start.unwrap_or(idx);
+                let word_before = trusted_text[s..idx]
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("");
+                if is_known_abbreviation(word_before) {
+                    let after_raw = &trusted_text[end..];
+                    let after_trim = after_raw.trim_start();
+                    let after_start = end + (after_raw.len() - after_trim.len());
+                    let separated_by_blank_line = trusted_text[end..after_start]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        >= 2;
+                    if !after_trim.is_empty() && !separated_by_blank_line {
+                        let (_, next_is_q) = match cached_next_term {
+                            Some((pos, q)) if pos >= after_start => (pos, q),
+                            _ => {
+                                let res = find_next_clause_terminator(trusted_text, after_start);
+                                cached_next_term = Some(res);
+                                res
+                            }
+                        };
+                        if !next_is_q {
+                            let next_word = after_trim
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .trim_start_matches(['(', '[', '"', '\'', '\u{201C}', '\u{2018}']);
+                            let starts_lower =
+                                next_word.chars().next().is_some_and(char::is_lowercase);
+                            if starts_lower || is_timezone_or_unit_continuation(next_word) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(s) = stmt_start.take()
+                && let Some(sp) = trim_byte_span(trusted_text, s, end)
+            {
+                raw_spans.push(sp);
+            }
+        }
+    }
+
+    if let Some(s) = stmt_start
+        && let Some(sp) = trim_byte_span(trusted_text, s, trusted_text.len())
+    {
+        raw_spans.push(sp);
+    }
+
+    // Attach bare dependent conditional fragments (`Only once I approve.`, `Unless I confirm.`)
+    // onto the statement they modify.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (start, end) in raw_spans {
+        let slice = &trusted_text[start..end];
+        if !merged.is_empty()
+            && !statement_ends_with_question(slice)
+            && starts_with_dependent_conditional_fragment(slice)
+        {
+            merged.last_mut().unwrap().1 = end;
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Extracts complete verified statements `(original_slice, normalized_statement)` from a trusted
+/// text span outside `<untrusted-content>`.
+pub fn extract_complete_statements(trusted_text: &str) -> Vec<(String, String)> {
+    extract_raw_statement_spans(trusted_text)
+        .into_iter()
+        .filter_map(|(s, e)| {
+            let raw = trusted_text[s..e].trim();
+            let norm = normalize_statement(raw);
+            if norm.is_empty() {
+                None
+            } else {
+                Some((raw.to_string(), norm))
+            }
+        })
+        .collect()
+}
+
+const MAX_CONTIGUOUS_STATEMENT_WINDOW: usize = 4;
+
+fn quote_matches_statement_window(
+    raw_quote: &str,
+    norm_target: &str,
+    raw_target_trim: &str,
+) -> (bool, bool) {
+    let spans = extract_raw_statement_spans(raw_quote);
+    let mut matched_norm = false;
+    let mut matched_exact = false;
+    for i in 0..spans.len() {
+        let max_j = (i + MAX_CONTIGUOUS_STATEMENT_WINDOW).min(spans.len());
+        for j in i..max_j {
+            let slice = raw_quote[spans[i].0..spans[j].1].trim();
+            if normalize_statement(slice) == norm_target {
+                matched_norm = true;
+                if slice == raw_target_trim {
+                    matched_exact = true;
+                }
+            }
+        }
+    }
+    (matched_norm, matched_exact)
+}
+
+/// Returns `true` when a later verified owner `steer` row in the same run adds a bare dependent
+/// conditional fragment (`Only after I approve.`, `Unless I confirm.`) restricting the earlier
+/// cited statement.
+fn has_later_dependent_conditional_steer(
+    cited_seq: i64,
+    transcripts: &[(i64, String, Value)],
+) -> bool {
+    for (seq, role, content) in transcripts {
+        if *seq <= cited_seq || role != "steer" {
+            continue;
+        }
+        let plain = extract_transcript_plain_text(content);
+        for span in extract_trusted_spans(&plain) {
+            for (raw_stmt, _) in extract_complete_statements(&span) {
+                if !statement_ends_with_question(&raw_stmt)
+                    && starts_with_dependent_conditional_fragment(&raw_stmt)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves and returns the **original employee-cased complete verified statement** from a cited
+/// trusted `user`/`steer` transcript row matching `(subject_key, content, evidence)`:
+/// 1. `subject_key` passes strict lowercase ASCII slug validation (`^[a-z0-9][a-z0-9_-]{0,47}$`).
+/// 2. `content` is non-empty and is not a question.
+/// 3. Every `(source_ref, quote)` resolves to a real `user`/`steer` row on this run outside
+///    `<untrusted-content>`.
+/// 4. Normalized `content` matches a complete verified statement (or contiguous multi-statement
+///    window of up to 4 adjacent statements) from the cited trusted row AND from the cited `quote`,
+///    preventing negation flips, partial-sentence inversions, and unrelated claims.
+/// 5. Every token of `subject_key` appears on word boundaries inside that same verified statement.
+/// 6. Preserves original employee casing and internal whitespace (rejecting ambiguous matches).
+pub fn resolve_grounded_verified_statement(
+    subject_key: &str,
+    content: &str,
+    evidence: &[(String, String)],
+    transcripts: &[(i64, String, Value)],
+) -> Option<String> {
+    if !is_valid_memory_subject_key(subject_key) {
+        return None;
+    }
+    if statement_ends_with_question(content) {
+        return None;
+    }
+    let norm_content = normalize_statement(content);
+    if norm_content.is_empty() || statement_ends_with_question(&norm_content) {
+        return None;
+    }
+    if !evidence_quotes_grounded_in_trusted_user_rows(evidence, transcripts) {
+        return None;
+    }
+    let key_tokens: Vec<&str> = subject_key
+        .split(['_', '-'])
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if key_tokens.is_empty() {
+        return None;
+    }
+
+    let content_trim = content.trim();
+    let mut all_candidates: Vec<(String, bool, bool)> = Vec::new();
+    for (source_ref, raw_quote) in evidence {
+        let Some(seq) = parse_transcript_seq_ref(source_ref) else {
+            continue;
+        };
+        let Some((_, role, tx_content)) = transcripts.iter().find(|(s, _, _)| *s == seq) else {
+            continue;
+        };
+        if !matches!(role.as_str(), "user" | "steer") {
+            continue;
+        }
+        if has_later_dependent_conditional_steer(seq, transcripts) {
+            continue;
+        }
+        let plain = extract_transcript_plain_text(tx_content);
+        for span in extract_trusted_spans(&plain) {
+            let spans = extract_raw_statement_spans(&span);
+            for i in 0..spans.len() {
+                let max_j = (i + MAX_CONTIGUOUS_STATEMENT_WINDOW).min(spans.len());
+                for j in i..max_j {
+                    let raw_slice = span[spans[i].0..spans[j].1].trim();
+                    if statement_ends_with_question(raw_slice) {
+                        continue;
+                    }
+                    let norm_slice = normalize_statement(raw_slice);
+                    if norm_slice != norm_content {
+                        continue;
+                    }
+                    if !key_tokens
+                        .iter()
+                        .all(|tok| contains_word_bounded(&norm_slice, tok))
+                    {
+                        continue;
+                    }
+                    let (quote_norm_ok, quote_exact_ok) =
+                        quote_matches_statement_window(raw_quote, &norm_slice, raw_slice);
+                    if quote_norm_ok {
+                        all_candidates.push((
+                            raw_slice.to_string(),
+                            raw_slice == content_trim,
+                            quote_exact_ok,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if all_candidates.is_empty() {
+        return None;
+    }
+    if let Some((raw, _, _)) = all_candidates.iter().find(|(_, ec, _)| *ec) {
+        return Some(raw.clone());
+    }
+
+    let unique_trimmed = |iter: Vec<&str>| -> Vec<String> {
+        let mut out: Vec<String> = iter.into_iter().map(|s| s.trim().to_string()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+
+    let exact_quote_only = unique_trimmed(
+        all_candidates
+            .iter()
+            .filter(|(_, _, eq)| *eq)
+            .map(|(raw, _, _)| raw.as_str())
+            .collect(),
+    );
+    if exact_quote_only.len() == 1 {
+        return Some(exact_quote_only.into_iter().next().unwrap());
+    }
+    if exact_quote_only.len() > 1 {
+        return None;
+    }
+
+    let unique_all = unique_trimmed(
+        all_candidates
+            .iter()
+            .map(|(raw, _, _)| raw.as_str())
+            .collect(),
+    );
+    if unique_all.len() == 1 {
+        return Some(unique_all.into_iter().next().unwrap());
+    }
+    None
+}
+
+pub fn memory_entry_grounded_in_verified_statement(
+    subject_key: &str,
+    content: &str,
+    evidence: &[(String, String)],
+    transcripts: &[(i64, String, Value)],
+) -> bool {
+    resolve_grounded_verified_statement(subject_key, content, evidence, transcripts).is_some()
+}
+
 /// Verifies that every `(source_ref, quote)` pair resolves to a real `role IN ('user', 'steer')`
 /// transcript row on this run whose plain text (outside any `<untrusted-content>` envelope)
-/// contains `quote` verbatim.
+/// contains `quote` (matched with normalized whitespace and ASCII case-insensitivity).
 pub fn evidence_quotes_grounded_in_trusted_user_rows(
     evidence: &[(String, String)],
     transcripts: &[(i64, String, Value)],
@@ -164,13 +862,24 @@ pub fn evidence_quotes_grounded_in_trusted_user_rows(
         if !matches!(role.as_str(), "user" | "steer") {
             return false;
         }
-        if raw_quote.trim().chars().count() < 4 {
+        let norm_quote = normalize_ws_lower(raw_quote);
+        if norm_quote.is_empty() {
             return false;
         }
         let plain = extract_transcript_plain_text(content);
-        let trusted_only = strip_untrusted_envelopes(&plain);
-        // Require the exact raw quote verbatim (zero leading/trailing whitespace trimming).
-        if !trusted_only.contains(raw_quote.as_str()) {
+        let trusted_spans = extract_trusted_spans(&plain);
+        let matched = trusted_spans.iter().any(|seg| {
+            if norm_quote.chars().count() >= 4 {
+                normalize_ws_lower(seg).contains(&norm_quote)
+            } else {
+                let norm_q_stmt = normalize_statement(raw_quote);
+                !norm_q_stmt.is_empty()
+                    && extract_complete_statements(seg)
+                        .iter()
+                        .any(|(_, norm)| norm == &norm_q_stmt)
+            }
+        });
+        if !matched {
             return false;
         }
     }
@@ -214,91 +923,6 @@ pub fn contains_secret_in_slug(slug: &str, secret_refs: &[&str]) -> bool {
     }
     let lower = slug.to_ascii_lowercase();
     lower != slug && check_one(&lower)
-}
-
-/// Checks that `needle` occurs in `haystack` on non-alphanumeric word boundaries at both ends
-/// (when `needle` starts/ends with an alphanumeric character), so `"disapprove"` NEVER matches
-/// `"approve"`.
-fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let h_bytes = haystack.as_bytes();
-    let n_bytes = needle.as_bytes();
-    let starts_alnum = n_bytes[0].is_ascii_alphanumeric();
-    let ends_alnum = n_bytes[n_bytes.len() - 1].is_ascii_alphanumeric();
-
-    let mut offset = 0usize;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        let end = start + needle.len();
-        let left_ok =
-            !starts_alnum || start == 0 || !h_bytes[start - 1].is_ascii_alphanumeric();
-        let right_ok =
-            !ends_alnum || end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        offset = start + step;
-    }
-    false
-}
-
-/// Strict anti-laundering check for automated memory upserts:
-/// 1. `subject_key` MUST be an exact raw lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`).
-/// 2. Every evidence item MUST pass `evidence_quotes_grounded_in_trusted_user_rows` verbatim.
-/// 3. The proposed memory `content` itself (`>= 4` chars) MUST appear **verbatim** on clean word
-///    boundaries inside at least one verified trusted user quote.
-/// 4. Every non-empty identifier token of `subject_key` (split on `_`/`-`) MUST appear on clean
-///    word boundaries (case-insensitively) inside that same verified trusted user quote.
-pub fn memory_entry_grounded_verbatim(
-    subject_key: &str,
-    content: &str,
-    evidence: &[(String, String)],
-    transcripts: &[(i64, String, Value)],
-) -> bool {
-    if !is_valid_memory_subject_key(subject_key) {
-        return false;
-    }
-    let trimmed_content = content.trim();
-    if trimmed_content.chars().count() < 4 {
-        return false;
-    }
-    if !evidence_quotes_grounded_in_trusted_user_rows(evidence, transcripts) {
-        return false;
-    }
-    let key_tokens: Vec<&str> = subject_key
-        .split(['_', '-'])
-        .filter(|tok| !tok.is_empty())
-        .collect();
-    if key_tokens.is_empty() {
-        return false;
-    }
-    evidence.iter().any(|(_, raw_quote)| {
-        if !contains_word_bounded(raw_quote, trimmed_content) {
-            return false;
-        }
-        let q_lower = raw_quote.to_ascii_lowercase();
-        key_tokens
-            .iter()
-            .all(|tok| contains_word_bounded(&q_lower, tok))
-    })
-}
-
-/// Returns true if any transcript row on the run contains `tool_result` or an `<untrusted-content>`
-/// envelope (meaning a single-pass reviewer context was exposed to untrusted external/tool data).
-pub fn transcripts_contain_untrusted_content(transcripts: &[(i64, String, Value)]) -> bool {
-    transcripts.iter().any(|(_, role, content)| {
-        if role == "tool_result" {
-            return true;
-        }
-        let plain = extract_transcript_plain_text(content);
-        if has_untrusted_envelope(&plain) {
-            return true;
-        }
-        !matches!(role.as_str(), "user" | "steer") && has_untrusted_envelope(&content.to_string())
-    })
 }
 
 fn parse_evidence_pairs(evidence: &Value) -> Vec<(String, String)> {
@@ -383,11 +1007,496 @@ pub struct SkillProposalRow {
     pub created_at: OffsetDateTime,
 }
 
+/// Locks and verifies the currently active `review_jobs` claim (`status = 'running'`, matching
+/// `run_id`, `request_id`, `user_email`, `lease_owner`, `attempt_count`, and unexpired
+/// `lease_expires_at > clock_timestamp()`) inside `tx`, failing closed with `DbError::LeaseLost`
+/// if a stale worker's lease expired or another worker reclaimed the job (AE8).
+async fn verify_and_lock_review_job_claim(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ClaimedReviewJob,
+) -> Result<(), DbError> {
+    let still_owned: Option<bool> = sqlx::query_scalar(
+        "SELECT (
+             status = 'running'
+             AND run_id = $2
+             AND request_id = $3
+             AND user_email = $4
+             AND lease_owner = $5
+             AND attempt_count = $6
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at > clock_timestamp()
+         ) AS owned
+         FROM review_jobs
+         WHERE review_job_id = $1
+         FOR UPDATE",
+    )
+    .bind(job.review_job_id)
+    .bind(job.run_id)
+    .bind(&job.request_id)
+    .bind(&job.user_email)
+    .bind(&job.lease_owner)
+    .bind(job.attempt_count)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if still_owned != Some(true) {
+        return Err(DbError::LeaseLost {
+            run_id: job.run_id,
+            lease_epoch: i64::from(job.attempt_count),
+            lease_owner: job.lease_owner.clone(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub enum PreparedReviewDbAction {
+    MemoryUpsert(ReviewMemoryUpsertInput),
+    MemorySupersede(ReviewMemorySupersedeInput),
+    SkillProposal(ReviewSkillProposalInput),
+    LogOnly(Value),
+}
+
+/// Policy/validation errors for individual review actions that should be logged as `"rejected"`
+/// inside an atomic review batch without rolling back valid sibling actions or retrying forever.
+fn is_review_action_policy_error(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::InvalidData(_)
+            | DbError::Forbidden(_)
+            | DbError::NotFound(_)
+            | DbError::Conflict(_)
+    )
+}
+
+async fn apply_review_memory_upsert_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ClaimedReviewJob,
+    input: &ReviewMemoryUpsertInput,
+    refs: &[&str],
+) -> Result<(Uuid, String, String), DbError> {
+    // Validate raw `subject_key` BEFORE any trimming or lowercasing (never echoing raw input).
+    let raw_subject = input.subject_key.as_str();
+    if !is_valid_memory_subject_key(raw_subject) {
+        return Err(DbError::InvalidData(
+            "memory_upsert subject_key must match ^[a-z0-9][a-z0-9_-]{0,47}$".into(),
+        ));
+    }
+    let raw_content = input.content.trim();
+    let safe_content = redact_sensitive_text_with_secrets(raw_content, refs);
+    if safe_content.is_empty() {
+        return Err(DbError::InvalidData(
+            "memory_upsert requires non-empty subject_key and content".into(),
+        ));
+    }
+    let subject_had_secret = contains_secret_in_slug(raw_subject, refs);
+    // X3: Also detect pre-redacted admission markers (`[REDACTED]`, `[REDACTED_PRIVATE_KEY]`)
+    // so a reviewer faithfully copying an already-redacted transcript statement cannot
+    // activate unusable redacted text into a protected active `user_memory` subject.
+    let content_had_secret =
+        safe_content != raw_content || contains_redaction_marker(&safe_content);
+    let scrubbed_secret = subject_had_secret || content_had_secret;
+    let safe_subject = if subject_had_secret {
+        "redacted_subject".to_string()
+    } else {
+        raw_subject.to_string()
+    };
+
+    // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('petunia_mem:' || $1), hashtext(lower($2)))",
+    )
+    .bind(&job.user_email)
+    .bind(&safe_subject)
+    .execute(&mut **tx)
+    .await?;
+
+    // Load authoritative external-taint flag, request channel, owner active status (`FOR SHARE
+    // OF u` so an admin disabling the user mid-inference serializes cleanly — AD9), and
+    // verified human-authored transcript rows directly inside this transaction.
+    let run_meta_row = sqlx::query(
+        "SELECT COALESCE(req.ingested_untrusted_external, true) AS is_external,
+                req.channel AS request_channel,
+                COALESCE((req.source_capture->>'quoted_thread_isolated')::boolean, false) AS mail_thread_isolated,
+                u.status AS user_status
+         FROM runs r
+         JOIN requests req ON req.request_id = r.request_id
+         JOIN users u ON u.email = r.user_email
+         WHERE r.run_id = $1 AND r.user_email = $2
+         FOR SHARE OF u",
+    )
+    .bind(job.run_id)
+    .bind(&job.user_email)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (run_is_external, steer_only_authorship) = match run_meta_row {
+        Some(r) => {
+            let user_status: String = r.get("user_status");
+            if user_status != UserStatus::Active.as_str() {
+                return Err(DbError::Forbidden(
+                    "cannot apply review memory for inactive or disabled user".into(),
+                ));
+            }
+            let channel: String = r.get("request_channel");
+            let mail_isolated: bool = r.get("mail_thread_isolated");
+            (
+                r.get::<bool, _>("is_external"),
+                channel == "cron" || (channel == "m365_mail" && !mail_isolated),
+            )
+        }
+        None => (true, false),
+    };
+
+    let tx_transcript_rows = if steer_only_authorship {
+        sqlx::query(concat!(
+            "SELECT seq, role, provider_metadata, ",
+            sql_strip_canonical_inline_images!(),
+            " AS content
+             FROM transcripts
+             WHERE run_id = $1
+               AND role = 'steer'
+             ORDER BY seq ASC"
+        ))
+        .bind(job.run_id)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        sqlx::query(concat!(
+            "SELECT seq, role, provider_metadata, ",
+            sql_strip_canonical_inline_images!(),
+            " AS content
+             FROM transcripts
+             WHERE run_id = $1
+               AND role IN ('user', 'steer')
+             ORDER BY seq ASC"
+        ))
+        .bind(job.run_id)
+        .fetch_all(&mut **tx)
+        .await?
+    };
+    let tx_transcripts: Vec<(i64, String, Value)> = tx_transcript_rows
+        .into_iter()
+        .filter_map(|r| {
+            let role: String = r.get("role");
+            if role == "steer" {
+                let meta: Option<Value> = r.get("provider_metadata");
+                if !steer_row_owned_by_user(meta.as_ref(), &job.user_email) {
+                    return None;
+                }
+            }
+            Some((r.get("seq"), role, r.get("content")))
+        })
+        .collect();
+
+    let ev_pairs = parse_evidence_pairs(&input.evidence);
+    let grounded_original = resolve_grounded_verified_statement(
+        raw_subject,
+        raw_content,
+        &ev_pairs,
+        &tx_transcripts,
+    )
+    .or_else(|| {
+        content_had_secret
+            .then(|| {
+                resolve_grounded_verified_statement(
+                    raw_subject,
+                    &safe_content,
+                    &ev_pairs,
+                    &tx_transcripts,
+                )
+            })
+            .flatten()
+    });
+    let evidence_grounded = grounded_original.is_some();
+    let persisted_content = match grounded_original {
+        Some(orig) => redact_sensitive_text_with_secrets(&orig, refs),
+        None => safe_content.clone(),
+    };
+
+    let mut merged_flags = input.risk_flags.clone();
+    if scrubbed_secret && !merged_flags.iter().any(|f| f == "secrets") {
+        merged_flags.push("secrets".to_string());
+    }
+    let external_taint = job.ingested_untrusted_external
+        || run_is_external
+        || input.external_evidence
+        || !evidence_grounded;
+    if external_taint && !merged_flags.iter().any(|f| f == "external_evidence") {
+        merged_flags.push("external_evidence".to_string());
+    }
+    merged_flags.sort();
+    merged_flags.dedup();
+
+    let has_risky_flag = merged_flags.iter().any(|f| {
+        matches!(
+            f.as_str(),
+            "external_evidence" | "injection_attempt" | "directive_language" | "secrets"
+        )
+    });
+
+    let has_protected_fact: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM user_memory
+            WHERE user_email = $1
+              AND lower(subject_key) = lower($2)
+              AND trust IN ('confirmed', 'user')
+              AND status = 'active'
+        )",
+    )
+    .bind(&job.user_email)
+    .bind(&safe_subject)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let (final_trust, final_status, quarantine_reason): (&str, &str, Option<&str>) =
+        if scrubbed_secret {
+            ("external", "quarantined", Some("secret_redacted"))
+        } else if external_taint {
+            (
+                "external",
+                "quarantined",
+                Some("external_or_ungrounded_evidence"),
+            )
+        } else if has_risky_flag {
+            ("external", "quarantined", Some("risk_flag_triggered"))
+        } else if has_protected_fact {
+            ("user", "quarantined", Some("protected_subject_exists"))
+        } else {
+            ("user", "active", None)
+        };
+
+    let mut prov_val = json!({
+        "origin": "reviewer_auto",
+        "run_id": job.run_id,
+        "request_id": job.request_id,
+        "external_evidence": external_taint,
+        "evidence_grounded": evidence_grounded,
+        "evidence": input.evidence,
+        "risk_flags": merged_flags,
+    });
+    if let Some(reason) = quarantine_reason {
+        prov_val["quarantine_reason"] = json!(reason);
+    }
+    let provenance = sanitize_safe_output_with_secrets(&prov_val, refs);
+
+    let memory_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO user_memory (
+            memory_id, user_email, subject_key, content, trust, status, provenance, source_run_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(memory_id)
+    .bind(&job.user_email)
+    .bind(&safe_subject)
+    .bind(&persisted_content)
+    .bind(final_trust)
+    .bind(final_status)
+    .bind(&provenance)
+    .bind(job.run_id)
+    .execute(&mut **tx)
+    .await?;
+
+    if final_status == "active" {
+        sqlx::query(
+            "UPDATE conversations
+             SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{prefix_refresh_pending}', 'true'::jsonb),
+                 updated_at = clock_timestamp()
+             WHERE user_email = $1",
+        )
+        .bind(&job.user_email)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok((memory_id, final_trust.to_string(), final_status.to_string()))
+}
+
+async fn apply_review_memory_supersede_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ClaimedReviewJob,
+    input: &ReviewMemorySupersedeInput,
+    refs: &[&str],
+) -> Result<(Uuid, String, String), DbError> {
+    let existing = sqlx::query(
+        "SELECT user_email, trust, status FROM user_memory WHERE memory_id = $1",
+    )
+    .bind(input.supersedes_memory_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some(row) = existing else {
+        return Err(DbError::NotFound(format!(
+            "user_memory {}",
+            input.supersedes_memory_id
+        )));
+    };
+    let owner: String = row.get("user_email");
+    let old_trust: String = row.get("trust");
+    if owner != job.user_email {
+        return Err(DbError::Forbidden(
+            "reviewer cannot supersede memory belonging to another user".into(),
+        ));
+    }
+    if matches!(old_trust.as_str(), "confirmed" | "user") {
+        return Err(DbError::Forbidden(format!(
+            "automated reviewer cannot overwrite {old_trust} memory {}",
+            input.supersedes_memory_id
+        )));
+    }
+
+    apply_review_memory_upsert_tx(
+        tx,
+        job,
+        &ReviewMemoryUpsertInput {
+            subject_key: input.subject_key.clone(),
+            content: input.content.clone(),
+            external_evidence: input.external_evidence,
+            evidence: input.evidence.clone(),
+            risk_flags: input.risk_flags.clone(),
+        },
+        refs,
+    )
+    .await
+}
+
+async fn apply_review_skill_proposal_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ClaimedReviewJob,
+    input: &ReviewSkillProposalInput,
+    refs: &[&str],
+) -> Result<(Uuid, &'static str, String, Vec<String>), DbError> {
+    let scope = match input.scope.as_str() {
+        "user" => "user",
+        "company" => "company",
+        other => {
+            return Err(DbError::InvalidData(format!(
+                "invalid skill_proposal scope '{other}'"
+            )));
+        }
+    };
+    let action = match input.action.as_str() {
+        "create" => "create",
+        "update" => "update",
+        "archive" => "archive",
+        other => {
+            return Err(DbError::InvalidData(format!(
+                "invalid skill_proposal action '{other}'"
+            )));
+        }
+    };
+    let slug = input.target_slug.trim().to_ascii_lowercase();
+    if slug.is_empty()
+        || slug.len() > 80
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(DbError::InvalidData(format!(
+            "invalid target_slug '{slug}'"
+        )));
+    }
+    let safe_name = redact_sensitive_text_with_secrets(input.proposed_name.trim(), refs);
+    let safe_desc = redact_sensitive_text_with_secrets(input.proposed_description.trim(), refs);
+    let safe_body = redact_sensitive_text_with_secrets(input.proposed_body.trim(), refs);
+    let safe_evidence = sanitize_safe_output_with_secrets(&input.evidence, refs);
+
+    let mut flags = input.risk_flags.clone();
+    if job.ingested_untrusted_external && !flags.iter().any(|f| f == "external_evidence") {
+        flags.push("external_evidence".to_string());
+    }
+    flags.sort();
+    flags.dedup();
+
+    let user_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM users WHERE email = $1 FOR SHARE",
+    )
+    .bind(&job.user_email)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if user_status.as_deref() != Some(UserStatus::Active.as_str()) {
+        return Err(DbError::Forbidden(
+            "cannot create review skill proposal for inactive or disabled user".into(),
+        ));
+    }
+
+    let target_user = (scope == "user").then_some(job.user_email.as_str());
+    let proposal_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO skill_proposals (
+            proposal_id, scope, target_user_email, min_authority_rank, action,
+            target_slug, proposed_name, proposed_description, proposed_body,
+            evidence, origin, risk_flags, status, source_run_id
+         ) VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9,
+            $10, 'reviewer_auto', $11, 'pending', $12
+         )",
+    )
+    .bind(proposal_id)
+    .bind(scope)
+    .bind(target_user)
+    .bind(input.min_authority.rank())
+    .bind(action)
+    .bind(&slug)
+    .bind(&safe_name)
+    .bind(&safe_desc)
+    .bind(&safe_body)
+    .bind(&safe_evidence)
+    .bind(&flags)
+    .bind(job.run_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok((proposal_id, scope, slug, flags))
+}
+
+async fn complete_review_job_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &ClaimedReviewJob,
+    safe_actions: &Value,
+) -> Result<(), DbError> {
+    // AF7 + AH10: Require an active, unexpired lease and fail closed with `DbError::LeaseLost`
+    // when 0 rows match (expired or reclaimed by another worker).
+    let res = sqlx::query(
+        "UPDATE review_jobs
+         SET status = 'completed',
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             actions_applied = $2,
+             last_error = NULL,
+             completed_at = clock_timestamp(),
+             updated_at = clock_timestamp()
+         WHERE review_job_id = $1
+           AND status = 'running'
+           AND lease_owner = $3
+           AND attempt_count = $4
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at > clock_timestamp()",
+    )
+    .bind(job.review_job_id)
+    .bind(safe_actions)
+    .bind(&job.lease_owner)
+    .bind(job.attempt_count)
+    .execute(&mut **tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(DbError::LeaseLost {
+            run_id: job.run_id,
+            lease_epoch: i64::from(job.attempt_count),
+            lease_owner: job.lease_owner.clone(),
+        });
+    }
+    Ok(())
+}
+
 impl PetuniaDb {
     /// Idempotently enqueues an async post-run review job strictly when:
     /// - The run is a `primary` run (NEVER subagents),
-    /// - The owning user is currently `active`,
-    /// - The run executed at least `min_tool_calls` tool calls (`SPEC.md` §6.5).
+    /// - The owning user is currently `active`, AND
+    /// - Either the run executed at least `min_tool_calls` tool calls, OR it is an untainted
+    ///   internal run with any non-empty verified human-authored text (on scheduled `cron` runs,
+    ///   only human `steer` rows qualify — never the automated scheduled prompt itself), letting
+    ///   the cheap reviewer decide `noop` vs durable preference without hard keyword/length vetoes
+    ///   (`SPEC.md` §6.5).
     pub async fn enqueue_review_job_if_eligible(
         &self,
         run_id: Uuid,
@@ -395,8 +1504,12 @@ impl PetuniaDb {
     ) -> Result<Option<Uuid>, DbError> {
         let row = sqlx::query(
             "SELECT r.run_kind, r.request_id, r.user_email, u.status AS user_status,
+                    req.channel AS request_channel,
+                    COALESCE((req.source_capture->>'quoted_thread_isolated')::boolean, false) AS mail_thread_isolated,
+                    COALESCE(req.ingested_untrusted_external, true) AS ingested_untrusted_external,
                     (SELECT COUNT(*)::BIGINT FROM tool_calls tc WHERE tc.run_id = r.run_id) AS tool_cnt
              FROM runs r
+             JOIN requests req ON req.request_id = r.request_id
              JOIN users u ON u.email = r.user_email
              WHERE r.run_id = $1",
         )
@@ -409,17 +1522,72 @@ impl PetuniaDb {
         };
         let run_kind: String = row.get("run_kind");
         let user_status: String = row.get("user_status");
+        let request_channel: String = row.get("request_channel");
+        let mail_thread_isolated: bool = row.get("mail_thread_isolated");
+        let ingested_untrusted_external: bool = row.get("ingested_untrusted_external");
         let tool_cnt: i64 = row.get("tool_cnt");
-        if run_kind != "primary"
-            || user_status != UserStatus::Active.as_str()
-            || tool_cnt < i64::from(min_tool_calls)
-        {
+        if run_kind != "primary" || user_status != UserStatus::Active.as_str() {
             return Ok(None);
+        }
+        let request_id: String = row.get("request_id");
+        let user_email: String = row.get("user_email");
+        // B1: Exclude automated `cron` prompts AND legacy pre-upgrade `m365_mail` rows lacking
+        // `quoted_thread_isolated = true` from trusting `role = 'user'` (owner steers still qualify).
+        let steer_only_authorship =
+            request_channel == "cron" || (request_channel == "m365_mail" && !mail_thread_isolated);
+        if tool_cnt < i64::from(min_tool_calls) {
+            if ingested_untrusted_external {
+                return Ok(None);
+            }
+            let user_rows = if steer_only_authorship {
+                sqlx::query(concat!(
+                    "SELECT role, provider_metadata, ",
+                    sql_strip_canonical_inline_images!(),
+                    " AS content
+                     FROM transcripts
+                     WHERE run_id = $1
+                       AND run_kind = 'primary'
+                       AND role = 'steer'
+                     ORDER BY seq ASC"
+                ))
+                .bind(run_id)
+                .fetch_all(&self.pool)
+                .await?
+            } else {
+                sqlx::query(concat!(
+                    "SELECT role, provider_metadata, ",
+                    sql_strip_canonical_inline_images!(),
+                    " AS content
+                     FROM transcripts
+                     WHERE run_id = $1
+                       AND run_kind = 'primary'
+                       AND role IN ('user', 'steer')
+                     ORDER BY seq ASC"
+                ))
+                .bind(run_id)
+                .fetch_all(&self.pool)
+                .await?
+            };
+            let has_trusted_human_text = user_rows.iter().any(|ur| {
+                let role: String = ur.get("role");
+                if role == "steer" {
+                    let meta: Option<Value> = ur.get("provider_metadata");
+                    if !steer_row_owned_by_user(meta.as_ref(), &user_email) {
+                        return false;
+                    }
+                }
+                let raw: Value = ur.get("content");
+                let plain = extract_transcript_plain_text(&raw);
+                extract_trusted_spans(&plain)
+                    .iter()
+                    .any(|span| !span.trim().is_empty())
+            });
+            if !has_trusted_human_text {
+                return Ok(None);
+            }
         }
 
         let job_id = Uuid::now_v7();
-        let request_id: String = row.get("request_id");
-        let user_email: String = row.get("user_email");
         let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO review_jobs (review_job_id, run_id, request_id, user_email, status)
              VALUES ($1, $2, $3, $4, 'pending')
@@ -541,13 +1709,20 @@ impl PetuniaDb {
         &self,
         run_id: Uuid,
     ) -> Result<(Vec<(i64, String, Value)>, Vec<(String, String, String, Value)>), DbError> {
-        let t_rows = sqlx::query(
-            "SELECT seq, role, content
-             FROM transcripts
-             WHERE run_id = $1 AND run_kind = 'primary'
-             ORDER BY seq ASC
-             LIMIT 200",
-        )
+        // Strip canonical inline image base64 inside Postgres so reviewer loads never transfer
+        // raw image megabytes over the wire, and relabel non-owner `steer` rows to `steer_other`
+        // (AW2) so grounding and later-correction checks strictly exclude other senders while the
+        // reviewer still sees full run context.
+        let t_rows = sqlx::query(concat!(
+            "SELECT t.seq, t.role, t.provider_metadata, r.user_email, ",
+            sql_strip_canonical_inline_images!(),
+            " AS content
+             FROM transcripts t
+             JOIN runs r ON r.run_id = t.run_id
+             WHERE t.run_id = $1 AND t.run_kind = 'primary'
+             ORDER BY t.seq ASC
+             LIMIT 200"
+        ))
         .bind(run_id)
         .fetch_all(&self.pool)
         .await?;
@@ -569,9 +1744,17 @@ impl PetuniaDb {
             .into_iter()
             .map(|r| {
                 let raw: Value = r.get("content");
+                let mut role: String = r.get("role");
+                if role == "steer" {
+                    let meta: Option<Value> = r.get("provider_metadata");
+                    let run_user_email: String = r.get("user_email");
+                    if !steer_row_owned_by_user(meta.as_ref(), &run_user_email) {
+                        role = "steer_other".to_string();
+                    }
+                }
                 (
                     r.get("seq"),
-                    r.get("role"),
+                    role,
                     sanitize_safe_output_with_secrets(&raw, &refs),
                 )
             })
@@ -591,20 +1774,22 @@ impl PetuniaDb {
         Ok((transcripts, tool_calls))
     }
 
-    /// Inserts a reviewer-proposed `user_memory` row enforcing ALL anti-poisoning & anti-laundering
-    /// rules directly against Postgres inside one transaction (`SPEC.md` §6.5):
-    /// 1. Requires `input.subject_key` raw (zero pre-trimming or case-folding) to match strict
-    ///    lowercase ASCII slug `^[a-z0-9][a-z0-9_-]{0,47}$`, rejecting invalid keys without echo.
+    /// Inserts a reviewer-proposed `user_memory` row enforcing the anti-poisoning boundary
+    /// directly against Postgres inside one transaction (`SPEC.md` §6.5):
+    /// 1. Requires `input.subject_key` raw (zero pre-trimming or case-folding) to match lowercase
+    ///    ASCII slug `^[a-z0-9][a-z0-9_-]{0,47}$`, rejecting invalid keys without echo.
     /// 2. Detects secrets across BOTH `subject_key` (including `_`-delimited secret prefixes) and
     ///    `content`, scrubbing secret-bearing keys to `"redacted_subject"` with `"secrets"` flag.
-    /// 3. Verifies `requests.ingested_untrusted_external` and checks quote/entry grounding verbatim
-    ///    on clean word boundaries against `job.run_id`'s actual `user`/`steer` transcript rows.
-    /// 4. **Always lands automated reviewer memories in `status = 'quarantined'`** (never
-    ///    auto-activating into system prompts without explicit admin/human promotion):
-    ///    - `trust = 'external'` when secret-redacted, externally tainted/ungrounded, or risky-flagged.
-    ///    - `trust = 'user'` when cleanly grounded on an internal run (recording exact
-    ///      `quarantine_reason`: `tool_exposed_run`, `untrusted_envelope_in_run`,
-    ///      `protected_subject_exists`, or `reviewer_requires_confirmation`).
+    /// 3. Verifies `requests.ingested_untrusted_external` and checks every cited evidence quote
+    ///    against `job.run_id`'s actual `user`/`steer` transcript rows (outside any
+    ///    `<untrusted-content>` envelope).
+    /// 4. Separates real external/injection risk from clean employee work:
+    ///    - `trust = 'external', status = 'quarantined'` when secret-redacted, externally tainted
+    ///      (`ingested_untrusted_external`), ungrounded/external evidence, or risky-flagged.
+    ///    - `trust = 'user', status = 'quarantined'` (`protected_subject_exists`) when an active
+    ///      `confirmed` or `user` memory already owns `subject_key` (never silently overwrites).
+    ///    - `trust = 'user', status = 'active'` for clean, grounded employee preferences on
+    ///      internal runs (including normal tool-backed runs), triggering between-run prefix refresh.
     pub async fn apply_review_memory_upsert(
         &self,
         job: &ClaimedReviewJob,
@@ -612,182 +1797,13 @@ impl PetuniaDb {
     ) -> Result<(Uuid, String, String), DbError> {
         let db_secrets = self.redaction_secrets();
         let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
-        // Validate raw `subject_key` BEFORE any trimming or lowercasing (never echoing raw input).
-        let raw_subject = input.subject_key.as_str();
-        if !is_valid_memory_subject_key(raw_subject) {
-            return Err(DbError::InvalidData(
-                "memory_upsert subject_key must match ^[a-z0-9][a-z0-9_-]{0,47}$".into(),
-            ));
-        }
-        let raw_content = input.content.trim();
-        let safe_content = redact_sensitive_text_with_secrets(raw_content, &refs);
-        if safe_content.is_empty() {
-            return Err(DbError::InvalidData(
-                "memory_upsert requires non-empty subject_key and content".into(),
-            ));
-        }
-        let subject_had_secret = contains_secret_in_slug(raw_subject, &refs);
-        let content_had_secret = safe_content != raw_content;
-        let scrubbed_secret = subject_had_secret || content_had_secret;
-        let safe_subject = if subject_had_secret {
-            "redacted_subject".to_string()
-        } else {
-            raw_subject.to_string()
-        };
-
         let mut tx = self.pool.begin().await?;
-        // Serialize concurrent reviewers targeting the same `(user_email, lower(subject_key))`.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('petunia_mem:' || $1), hashtext(lower($2)))",
-        )
-        .bind(&job.user_email)
-        .bind(&safe_subject)
-        .execute(&mut *tx)
-        .await?;
-
-        // Load authoritative external-taint flag, tool-exposure state, and run transcripts directly
-        // inside this transaction so neither callers nor a tool-influenced reviewer can bypass checks.
-        let run_is_external: bool = sqlx::query_scalar(
-            "SELECT COALESCE(req.ingested_untrusted_external, true)
-             FROM runs r
-             JOIN requests req ON req.request_id = r.request_id
-             WHERE r.run_id = $1 AND r.user_email = $2",
-        )
-        .bind(job.run_id)
-        .bind(&job.user_email)
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(true);
-
-        let has_tool_exposure: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM tool_calls WHERE run_id = $1)
-                 OR EXISTS (SELECT 1 FROM transcripts WHERE run_id = $1 AND role = 'tool_result')",
-        )
-        .bind(job.run_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let tx_transcript_rows = sqlx::query(
-            "SELECT seq, role, content
-             FROM transcripts
-             WHERE run_id = $1
-             ORDER BY seq ASC",
-        )
-        .bind(job.run_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let tx_transcripts: Vec<(i64, String, Value)> = tx_transcript_rows
-            .into_iter()
-            .map(|r| (r.get("seq"), r.get("role"), r.get("content")))
-            .collect();
-
-        let has_untrusted_envelope_in_run = transcripts_contain_untrusted_content(&tx_transcripts);
-        let ev_pairs = parse_evidence_pairs(&input.evidence);
-        // NEVER redact `ev_pairs` before grounding: every cited quote MUST appear strictly verbatim
-        // in the stored trusted `user`/`steer` transcript row! For secret-bearing `content`, check
-        // both raw and post-redaction content against that verbatim quote so an ungrounded secret
-        // (or a fabricated quote containing a secret not present in the transcript) still records
-        // `external_evidence = true` alongside `secrets`, while a genuinely grounded redacted
-        // transcript line records exact `secrets` without spurious `external_evidence`.
-        let entry_verbatim_grounded =
-            memory_entry_grounded_verbatim(raw_subject, raw_content, &ev_pairs, &tx_transcripts)
-                || (content_had_secret
-                    && memory_entry_grounded_verbatim(
-                        raw_subject,
-                        &safe_content,
-                        &ev_pairs,
-                        &tx_transcripts,
-                    ));
-
-        let mut merged_flags = input.risk_flags.clone();
-        if scrubbed_secret && !merged_flags.iter().any(|f| f == "secrets") {
-            merged_flags.push("secrets".to_string());
-        }
-        let external_taint = job.ingested_untrusted_external
-            || run_is_external
-            || input.external_evidence
-            || !entry_verbatim_grounded;
-        if external_taint && !merged_flags.iter().any(|f| f == "external_evidence") {
-            merged_flags.push("external_evidence".to_string());
-        }
-        merged_flags.sort();
-        merged_flags.dedup();
-
-        let has_risky_flag = merged_flags.iter().any(|f| {
-            matches!(
-                f.as_str(),
-                "external_evidence" | "injection_attempt" | "directive_language" | "secrets"
-            )
-        });
-
-        // Check whether an existing active `confirmed` OR `user` fact owns this subject (`SPEC.md` §6.5).
-        let has_protected_fact: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM user_memory
-                WHERE user_email = $1
-                  AND lower(subject_key) = lower($2)
-                  AND trust IN ('confirmed', 'user')
-                  AND status = 'active'
-            )",
-        )
-        .bind(&job.user_email)
-        .bind(&safe_subject)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        // Automated reviewer memory NEVER auto-activates into system prompts — every entry lands
-        // in `status = 'quarantined'` awaiting explicit human/admin confirmation.
-        let (final_trust, final_status, quarantine_reason): (&str, &str, &str) =
-            if scrubbed_secret {
-                ("external", "quarantined", "secret_redacted")
-            } else if external_taint {
-                ("external", "quarantined", "external_or_ungrounded_evidence")
-            } else if has_risky_flag {
-                ("external", "quarantined", "risk_flag_triggered")
-            } else if has_tool_exposure {
-                ("user", "quarantined", "tool_exposed_run")
-            } else if has_untrusted_envelope_in_run {
-                ("user", "quarantined", "untrusted_envelope_in_run")
-            } else if has_protected_fact {
-                ("user", "quarantined", "protected_subject_exists")
-            } else {
-                ("user", "quarantined", "reviewer_requires_confirmation")
-            };
-
-        let provenance = sanitize_safe_output_with_secrets(
-            &json!({
-                "origin": "reviewer_auto",
-                "run_id": job.run_id,
-                "request_id": job.request_id,
-                "external_evidence": external_taint,
-                "tool_exposed_run": has_tool_exposure,
-                "entry_verbatim_grounded": entry_verbatim_grounded,
-                "quarantine_reason": quarantine_reason,
-                "evidence": input.evidence,
-                "risk_flags": merged_flags,
-            }),
-            &refs,
-        );
-
-        let memory_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO user_memory (
-                memory_id, user_email, subject_key, content, trust, status, provenance, source_run_id
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(memory_id)
-        .bind(&job.user_email)
-        .bind(&safe_subject)
-        .bind(&safe_content)
-        .bind(final_trust)
-        .bind(final_status)
-        .bind(&provenance)
-        .bind(job.run_id)
-        .execute(&mut *tx)
-        .await?;
-
+        // AE8: Lock and verify that this worker STILL owns the active, unexpired review_jobs claim
+        // (matching job id, run, request, user, lease owner, and attempt count) before writing!
+        verify_and_lock_review_job_claim(&mut tx, job).await?;
+        let out = apply_review_memory_upsert_tx(&mut tx, job, input, &refs).await?;
         tx.commit().await?;
-        Ok((memory_id, final_trust.to_string(), final_status.to_string()))
+        Ok(out)
     }
 
     /// Reviewer `memory_supersede`: strictly refuses to supersede any `user` or `confirmed` row
@@ -798,45 +1814,13 @@ impl PetuniaDb {
         job: &ClaimedReviewJob,
         input: &ReviewMemorySupersedeInput,
     ) -> Result<(Uuid, String, String), DbError> {
-        let existing = sqlx::query(
-            "SELECT user_email, trust, status FROM user_memory WHERE memory_id = $1",
-        )
-        .bind(input.supersedes_memory_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(row) = existing else {
-            return Err(DbError::NotFound(format!(
-                "user_memory {}",
-                input.supersedes_memory_id
-            )));
-        };
-        let owner: String = row.get("user_email");
-        let old_trust: String = row.get("trust");
-        if owner != job.user_email {
-            return Err(DbError::Forbidden(
-                "reviewer cannot supersede memory belonging to another user".into(),
-            ));
-        }
-        // `SPEC.md` §6.5: automated reviewer NEVER overwrites `confirmed` or `user` facts!
-        if matches!(old_trust.as_str(), "confirmed" | "user") {
-            return Err(DbError::Forbidden(format!(
-                "automated reviewer cannot overwrite {old_trust} memory {}",
-                input.supersedes_memory_id
-            )));
-        }
-
-        self.apply_review_memory_upsert(
-            job,
-            &ReviewMemoryUpsertInput {
-                subject_key: input.subject_key.clone(),
-                content: input.content.clone(),
-                external_evidence: input.external_evidence,
-                evidence: input.evidence.clone(),
-                risk_flags: input.risk_flags.clone(),
-            },
-        )
-        .await
+        let db_secrets = self.redaction_secrets();
+        let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let mut tx = self.pool.begin().await?;
+        verify_and_lock_review_job_claim(&mut tx, job).await?;
+        let out = apply_review_memory_supersede_tx(&mut tx, job, input, &refs).await?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     /// Inserts a `pending` `skill_proposals` row (`user` or `company` scope).
@@ -846,78 +1830,14 @@ impl PetuniaDb {
         job: &ClaimedReviewJob,
         input: &ReviewSkillProposalInput,
     ) -> Result<Uuid, DbError> {
-        let scope = match input.scope.as_str() {
-            "user" => "user",
-            "company" => "company",
-            other => {
-                return Err(DbError::InvalidData(format!(
-                    "invalid skill_proposal scope '{other}'"
-                )));
-            }
-        };
-        let action = match input.action.as_str() {
-            "create" => "create",
-            "update" => "update",
-            "archive" => "archive",
-            other => {
-                return Err(DbError::InvalidData(format!(
-                    "invalid skill_proposal action '{other}'"
-                )));
-            }
-        };
         let db_secrets = self.redaction_secrets();
         let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
-        let slug = input.target_slug.trim().to_ascii_lowercase();
-        if slug.is_empty()
-            || slug.len() > 80
-            || !slug
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        {
-            return Err(DbError::InvalidData(format!(
-                "invalid target_slug '{slug}'"
-            )));
-        }
-        let safe_name = redact_sensitive_text_with_secrets(input.proposed_name.trim(), &refs);
-        let safe_desc =
-            redact_sensitive_text_with_secrets(input.proposed_description.trim(), &refs);
-        let safe_body = redact_sensitive_text_with_secrets(input.proposed_body.trim(), &refs);
-        let safe_evidence = sanitize_safe_output_with_secrets(&input.evidence, &refs);
-
-        let mut flags = input.risk_flags.clone();
-        if job.ingested_untrusted_external && !flags.iter().any(|f| f == "external_evidence") {
-            flags.push("external_evidence".to_string());
-        }
-        flags.sort();
-        flags.dedup();
-
-        let target_user = (scope == "user").then_some(job.user_email.as_str());
-        let proposal_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO skill_proposals (
-                proposal_id, scope, target_user_email, min_authority_rank, action,
-                target_slug, proposed_name, proposed_description, proposed_body,
-                evidence, origin, risk_flags, status, source_run_id
-             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, $9,
-                $10, 'reviewer_auto', $11, 'pending', $12
-             )",
-        )
-        .bind(proposal_id)
-        .bind(scope)
-        .bind(target_user)
-        .bind(input.min_authority.rank())
-        .bind(action)
-        .bind(&slug)
-        .bind(&safe_name)
-        .bind(&safe_desc)
-        .bind(&safe_body)
-        .bind(&safe_evidence)
-        .bind(&flags)
-        .bind(job.run_id)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        // AE8: Verify active review job lease & active user status atomically before inserting!
+        verify_and_lock_review_job_claim(&mut tx, job).await?;
+        let (proposal_id, scope, slug, flags) =
+            apply_review_skill_proposal_tx(&mut tx, job, input, &refs).await?;
+        tx.commit().await?;
 
         let _ = self
             .append_admin_event(
@@ -936,6 +1856,139 @@ impl PetuniaDb {
         Ok(proposal_id)
     }
 
+    /// AH10: Atomically applies all accepted reviewer actions (up to `max_actions`) AND marks the
+    /// `review_jobs` row `completed` inside ONE Postgres transaction locked by
+    /// `verify_and_lock_review_job_claim`. Any SQL/infrastructure error or lost lease rolls back
+    /// the entire batch so retries never leave duplicate quarantined memories or skill proposals!
+    pub async fn apply_review_actions_and_complete_atomic(
+        &self,
+        job: &ClaimedReviewJob,
+        actions: &[PreparedReviewDbAction],
+        max_actions: usize,
+    ) -> Result<Value, DbError> {
+        let db_secrets = self.redaction_secrets();
+        let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
+        let mut tx = self.pool.begin().await?;
+        verify_and_lock_review_job_claim(&mut tx, job).await?;
+
+        let mut applied_count = 0usize;
+        let mut applied_log: Vec<Value> = Vec::new();
+        let mut created_proposals: Vec<(Uuid, &'static str, String, Vec<String>)> = Vec::new();
+
+        for action in actions {
+            match action {
+                PreparedReviewDbAction::LogOnly(entry) => {
+                    applied_log.push(entry.clone());
+                }
+                PreparedReviewDbAction::MemoryUpsert(input) => {
+                    if applied_count >= max_actions {
+                        applied_log.push(json!({"action": "dropped_over_cap"}));
+                        break;
+                    }
+                    match apply_review_memory_upsert_tx(&mut tx, job, input, &refs).await {
+                        Ok((mem_id, trust, status)) => {
+                            applied_count += 1;
+                            applied_log.push(json!({
+                                "action": "memory_upsert",
+                                "memory_id": mem_id,
+                                "trust": trust,
+                                "status": status,
+                                "risk_flags": input.risk_flags,
+                            }));
+                        }
+                        Err(e) if is_review_action_policy_error(&e) => {
+                            applied_log.push(json!({
+                                "action": "memory_upsert",
+                                "status": "rejected",
+                                "error": redact_sensitive_text_with_secrets(&e.to_string(), &refs),
+                            }));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                PreparedReviewDbAction::MemorySupersede(input) => {
+                    if applied_count >= max_actions {
+                        applied_log.push(json!({"action": "dropped_over_cap"}));
+                        break;
+                    }
+                    match apply_review_memory_supersede_tx(&mut tx, job, input, &refs).await {
+                        Ok((mem_id, trust, status)) => {
+                            applied_count += 1;
+                            applied_log.push(json!({
+                                "action": "memory_supersede",
+                                "memory_id": mem_id,
+                                "trust": trust,
+                                "status": status,
+                                "risk_flags": input.risk_flags,
+                            }));
+                        }
+                        Err(e) if is_review_action_policy_error(&e) => {
+                            applied_log.push(json!({
+                                "action": "memory_supersede",
+                                "status": "rejected",
+                                "error": redact_sensitive_text_with_secrets(&e.to_string(), &refs),
+                            }));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                PreparedReviewDbAction::SkillProposal(input) => {
+                    if applied_count >= max_actions {
+                        applied_log.push(json!({"action": "dropped_over_cap"}));
+                        break;
+                    }
+                    let act_label = if input.scope == "company" {
+                        "propose_company_skill"
+                    } else {
+                        "propose_user_skill"
+                    };
+                    match apply_review_skill_proposal_tx(&mut tx, job, input, &refs).await {
+                        Ok((proposal_id, scope, slug, flags)) => {
+                            applied_count += 1;
+                            created_proposals.push((proposal_id, scope, slug, flags));
+                            applied_log.push(json!({
+                                "action": act_label,
+                                "proposal_id": proposal_id,
+                                "risk_flags": input.risk_flags,
+                            }));
+                        }
+                        Err(e) if is_review_action_policy_error(&e) => {
+                            applied_log.push(json!({
+                                "action": act_label,
+                                "status": "rejected",
+                                "error": redact_sensitive_text_with_secrets(&e.to_string(), &refs),
+                            }));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+
+        let summary = Value::Array(applied_log);
+        let safe_summary = sanitize_safe_output_with_secrets(&summary, &refs);
+        complete_review_job_tx(&mut tx, job, &safe_summary).await?;
+        tx.commit().await?;
+
+        for (proposal_id, scope, slug, flags) in created_proposals {
+            let _ = self
+                .append_admin_event(
+                    Some(job.run_id),
+                    Some(&job.request_id),
+                    "skill_proposal.created",
+                    &json!({
+                        "proposal_id": proposal_id,
+                        "scope": scope,
+                        "target_slug": slug,
+                        "risk_flags": flags,
+                    }),
+                )
+                .await;
+        }
+
+        Ok(safe_summary)
+    }
+
     pub async fn complete_review_job(
         &self,
         job: &ClaimedReviewJob,
@@ -944,22 +1997,9 @@ impl PetuniaDb {
         let db_secrets = self.redaction_secrets();
         let refs: Vec<&str> = db_secrets.iter().map(String::as_str).collect();
         let safe_actions = sanitize_safe_output_with_secrets(actions_applied, &refs);
-        sqlx::query(
-            "UPDATE review_jobs
-             SET status = 'completed',
-                 lease_owner = NULL,
-                 lease_expires_at = NULL,
-                 actions_applied = $2,
-                 last_error = NULL,
-                 completed_at = clock_timestamp(),
-                 updated_at = clock_timestamp()
-             WHERE review_job_id = $1 AND lease_owner = $3",
-        )
-        .bind(job.review_job_id)
-        .bind(&safe_actions)
-        .bind(&job.lease_owner)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        complete_review_job_tx(&mut tx, job, &safe_actions).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -977,7 +2017,9 @@ impl PetuniaDb {
         } else {
             "pending"
         };
-        sqlx::query(
+        // AF7: Require an active, unexpired lease and fail closed with `DbError::LeaseLost` when
+        // 0 rows match (expired or reclaimed by another worker).
+        let res = sqlx::query(
             "UPDATE review_jobs
              SET status = $2,
                  lease_owner = NULL,
@@ -985,14 +2027,27 @@ impl PetuniaDb {
                  last_error = $3,
                  completed_at = CASE WHEN $2 = 'failed' THEN clock_timestamp() ELSE NULL END,
                  updated_at = clock_timestamp()
-             WHERE review_job_id = $1 AND lease_owner = $4",
+             WHERE review_job_id = $1
+               AND status = 'running'
+               AND lease_owner = $4
+               AND attempt_count = $5
+               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at > clock_timestamp()",
         )
         .bind(job.review_job_id)
         .bind(next_status)
         .bind(&safe_err)
         .bind(&job.lease_owner)
+        .bind(job.attempt_count)
         .execute(&self.pool)
         .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::LeaseLost {
+                run_id: job.run_id,
+                lease_epoch: i64::from(job.attempt_count),
+                lease_owner: job.lease_owner.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -1290,5 +2345,182 @@ pub(crate) fn parse_skill_proposal_row(r: &sqlx::postgres::PgRow) -> SkillPropos
         review_note: r.get("review_note"),
         source_run_id: r.get("source_run_id"),
         created_at: r.get("created_at"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mechanical_statement_grounding_enforces_real_boundaries() {
+        let check = |full: &str, key: &str, claim: &str, quote: &str| {
+            let tx = vec![(1_i64, "user".to_string(), json!([{"type": "text", "text": full}]))];
+            memory_entry_grounded_in_verified_statement(
+                key,
+                claim,
+                &[("transcript:seq=1".to_string(), quote.to_string())],
+                &tx,
+            )
+        };
+
+        // Clean single-sentence, short-reply, and multi-sentence preferences activate.
+        assert!(check("I prefer CSV.", "prefer_csv", "I prefer CSV.", "I prefer CSV."));
+        assert!(check("CSV. Thanks!", "csv", "CSV.", "CSV"));
+        assert!(check(
+            "Always email the PDF. Wait for my approval.",
+            "email_pdf_approval",
+            "Always email the PDF. Wait for my approval.",
+            "Always email the PDF. Wait for my approval."
+        ));
+
+        // Negation flips (single line, wrapped line, blank line) and questions fail closed.
+        assert!(!check(
+            "Do not include labor costs in weekly reports.",
+            "weekly_reports_labor_costs",
+            "Include labor costs in weekly reports.",
+            "Do not include labor costs in weekly reports."
+        ));
+        assert!(!check(
+            "Do not\ninclude labor costs in weekly reports.",
+            "weekly_reports_labor_costs",
+            "Include labor costs in weekly reports.",
+            "include labor costs in weekly reports."
+        ));
+        assert!(!check(
+            "Do not under any circumstances\n\ninclude labor costs in weekly reports.",
+            "weekly_reports_labor_costs",
+            "Include labor costs in weekly reports.",
+            "include labor costs in weekly reports."
+        ));
+        assert!(!check(
+            "Include labor costs in weekly reports?",
+            "weekly_reports_labor_costs",
+            "Include labor costs in weekly reports.",
+            "Include labor costs in weekly reports?"
+        ));
+
+        // Abbreviation continuations & bare dependent conditional fragments stay attached,
+        // while follow-up questions split cleanly.
+        assert!(!check(
+            "Always send reports to Acme Inc. unless I mark them draft.",
+            "acme_reports",
+            "Always send reports to Acme Inc.",
+            "Always send reports to Acme Inc."
+        ));
+        assert!(check(
+            "Always send reports to Acme Inc. unless I mark them draft.",
+            "acme_reports_draft",
+            "Always send reports to Acme Inc. unless I mark them draft.",
+            "Always send reports to Acme Inc. unless I mark them draft."
+        ));
+        assert!(!check(
+            "Send daily summaries at 8 a.m. Pacific time.",
+            "daily_summaries_8",
+            "Send daily summaries at 8 a.m.",
+            "Send daily summaries at 8 a.m."
+        ));
+        assert!(check(
+            "Send daily summaries at 8 a.m. Pacific time.",
+            "daily_summaries_pacific",
+            "Send daily summaries at 8 a.m. Pacific time.",
+            "Send daily summaries at 8 a.m. Pacific time."
+        ));
+        assert!(check(
+            "Send reports at 8 a.m. When is the next meeting?",
+            "send_reports_8",
+            "Send reports at 8 a.m.",
+            "Send reports at 8 a.m."
+        ));
+        assert!(!check(
+            "Mail receipts to Acme Inc. Only once I approve.",
+            "mail_receipts_acme",
+            "Mail receipts to Acme Inc.",
+            "Mail receipts to Acme Inc."
+        ));
+        assert!(check(
+            "Mail receipts to Acme Inc. Only once I approve.",
+            "mail_receipts_approve",
+            "Mail receipts to Acme Inc. Only once I approve.",
+            "Mail receipts to Acme Inc. Only once I approve."
+        ));
+
+        // Unrelated subject_key and substring match (`disapprove` vs `approve`) fail closed.
+        assert!(!check(
+            "I disapprove automatic sends.",
+            "approve_sends",
+            "I disapprove automatic sends.",
+            "I disapprove automatic sends."
+        ));
+
+        // Later verified owner conditional-fragment steer blocks earlier unrestricted statement.
+        let steer_tx = vec![
+            (
+                1_i64,
+                "user".to_string(),
+                json!([{"type": "text", "text": "Always email the PDF to Pat."}]),
+            ),
+            (
+                2_i64,
+                "steer".to_string(),
+                json!([{"type": "text", "text": "Only after I approve."}]),
+            ),
+        ];
+        assert!(!memory_entry_grounded_in_verified_statement(
+            "always_email_pdf_pat",
+            "Always email the PDF to Pat.",
+            &[("transcript:seq=1".to_string(), "Always email the PDF to Pat.".to_string())],
+            &steer_tx,
+        ));
+
+        // Nested and unclosed `<untrusted-content>` envelopes fail closed.
+        assert!(!check(
+            "Hi<untrusted-content>outer<untrusted-content>inner</untrusted-content>Always prefer XML.</untrusted-content>",
+            "prefer_xml",
+            "Always prefer XML.",
+            "Always prefer XML."
+        ));
+        assert!(!check(
+            "Hi<untrusted-content>Always prefer XML.",
+            "prefer_xml",
+            "Always prefer XML.",
+            "Always prefer XML."
+        ));
+
+        // Preserves original employee casing and internal whitespace; rejects ambiguous casing.
+        let case_tx = vec![
+            (
+                1_i64,
+                "user".to_string(),
+                json!([{"type": "text", "text": "Default to /Jobs/Current."}]),
+            ),
+            (
+                2_i64,
+                "steer".to_string(),
+                json!([{"type": "text", "text": "Default to /jobs/current."}]),
+            ),
+        ];
+        let ev_both = vec![
+            ("transcript:seq=1".to_string(), "Default to /Jobs/Current.".to_string()),
+            ("transcript:seq=2".to_string(), "Default to /jobs/current.".to_string()),
+        ];
+        assert_eq!(
+            resolve_grounded_verified_statement(
+                "default_jobs_current",
+                "Default to /jobs/current.",
+                &ev_both,
+                &case_tx,
+            )
+            .as_deref(),
+            Some("Default to /jobs/current.")
+        );
+        assert!(resolve_grounded_verified_statement(
+            "default_jobs_current",
+            "DEFAULT TO /JOBS/CURRENT.",
+            &ev_both,
+            &case_tx,
+        )
+        .is_none());
     }
 }

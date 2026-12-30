@@ -3,7 +3,7 @@
 use crate::subagent::{
     delegate_read_tool_definition, DelegateReadInput, SubagentRunner, BUILTIN_FILE_LIST,
     BUILTIN_FILE_READ, BUILTIN_FILE_WRITE, BUILTIN_READ_SKILL, BUILTIN_SHELL_EXEC,
-    DELEGATE_READ_TOOL_NAME,
+    BUILTIN_VIEW_IMAGE, DELEGATE_READ_TOOL_NAME,
 };
 pub use crate::tools::BrokerEnvelopeVerdict;
 use crate::tools::{
@@ -23,8 +23,8 @@ use petunia_sandbox::{validate_relative_path, ExecRequest, SandboxBackend};
 use petunia_types::{
     canonical_json_sha256, collect_locked_secret_values, normalize_bearer_secret,
     redact_sensitive_text_with_secrets, sandbox_profile_for_email, sanitize_receipt_id,
-    sanitize_safe_output_with_secrets, wrap_untrusted_content, Authority, EffectClass,
-    OwnershipMode, PetuniaConfig, RunStatus, ToolDefinition, UserScope,
+    sanitize_safe_output_with_secrets, validate_image_detail, wrap_untrusted_content, Authority,
+    EffectClass, ImageContent, OwnershipMode, PetuniaConfig, RunStatus, ToolDefinition, UserScope,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -36,7 +36,8 @@ use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
 /// Validates user-accessible workspace relative paths, blocking traversal AND internal control
-/// directories (`.tokens`, `.tmp`, `.identities`, `.host`) across `file_read`, `file_list`, and `file_write`.
+/// directories (`.tokens`, `.tmp`, `.identities`, `.host`) across `file_read`, `file_list`,
+/// `file_write`, and `view_image`.
 fn validate_user_workspace_path(rel_path: &str) -> Result<(), String> {
     validate_relative_path(rel_path).map_err(|e| e.to_string())?;
     for seg in rel_path.split('/') {
@@ -91,7 +92,7 @@ impl AsyncWrite for BoundedPreviewWriter {
 }
 
 /// Unified production `ToolExecutor` wiring together:
-/// 1. Isolated sandbox built-ins (`shell_exec`, `file_read`, `file_list`, `file_write`) + large-output offloading.
+/// 1. Isolated sandbox built-ins (`shell_exec`, `file_read`, `file_list`, `file_write`, `view_image`) + large-output offloading.
 /// 2. Scoped progressive-disclosure skill loading (`read_skill`).
 /// 3. Bounded read-only subagent fan-out (`delegate_read`).
 /// 4. Multi-MCP Streamable HTTP packs (`McpRegistry`) routed through the full Hybrid
@@ -196,6 +197,7 @@ impl CompositeToolExecutor {
                 safe_error: Some(json!({"code": "invalid_arguments"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -240,6 +242,7 @@ impl CompositeToolExecutor {
                     safe_error: is_err.then(|| json!({"exit_code": res.exit_code})),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -257,6 +260,7 @@ impl CompositeToolExecutor {
                     safe_error: Some(json!({"code": "sandbox_error", "message": safe_msg})),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -283,6 +287,7 @@ impl CompositeToolExecutor {
                 safe_error: Some(json!({"code": "invalid_arguments"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -297,6 +302,7 @@ impl CompositeToolExecutor {
                 safe_error: Some(json!({"code": "invalid_path"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         }
@@ -341,6 +347,7 @@ impl CompositeToolExecutor {
                     safe_error: None,
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -358,6 +365,7 @@ impl CompositeToolExecutor {
                     safe_error: Some(json!({"code": "sandbox_read_error"})),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -393,6 +401,7 @@ impl CompositeToolExecutor {
                 safe_error: Some(json!({"code": "invalid_path"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         }
@@ -487,6 +496,7 @@ finally:
                         safe_error: Some(json!({"code": "sandbox_list_failed", "exit_code": res.exit_code})),
                         effect_claim_id: None,
                         duration_ms: started.elapsed().as_millis() as i32,
+                        images: Vec::new(),
                         park_run_status: None,
                     };
                 }
@@ -510,6 +520,7 @@ finally:
                     safe_error: None,
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -527,6 +538,7 @@ finally:
                     safe_error: Some(json!({"code": "sandbox_list_error"})),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -553,6 +565,7 @@ finally:
                 safe_error: Some(json!({"code": "invalid_arguments"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -567,6 +580,7 @@ finally:
                 safe_error: Some(json!({"code": "invalid_path"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         }
@@ -581,6 +595,7 @@ finally:
                 safe_error: Some(json!({"code": "invalid_arguments"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -601,6 +616,7 @@ finally:
                 safe_error: None,
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             Err(e) => {
@@ -615,6 +631,247 @@ finally:
                     is_error: true,
                     output: json!({"error": safe_msg}),
                     safe_error: Some(json!({"code": "sandbox_write_error"})),
+                    effect_claim_id: None,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
+                    park_run_status: None,
+                }
+            }
+        }
+    }
+
+    async fn execute_view_image(
+        &self,
+        ctx: &ToolExecutionContext,
+        call: &ToolCallRequest,
+    ) -> ToolCallOutcome {
+        let started = Instant::now();
+        let Some(sandbox) = &self.sandbox else {
+            return fail_closed_sandbox(BUILTIN_VIEW_IMAGE, EffectClass::Read);
+        };
+        let Some(rel_path) = call.arguments.get("path").and_then(Value::as_str) else {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                effect_class: EffectClass::Read,
+                status: "failed".into(),
+                is_error: true,
+                output: json!({"error": "missing string 'path' argument"}),
+                images: Vec::new(),
+                safe_error: Some(json!({"code": "invalid_arguments"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        };
+        if let Err(msg) = validate_user_workspace_path(rel_path) {
+            return ToolCallOutcome {
+                mcp_server: Some("sandbox".into()),
+                canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                effect_class: EffectClass::Read,
+                status: "denied".into(),
+                is_error: true,
+                output: json!({"denied": true, "error": msg}),
+                images: Vec::new(),
+                safe_error: Some(json!({"code": "invalid_path"})),
+                effect_claim_id: None,
+                duration_ms: 0,
+                park_run_status: None,
+            };
+        }
+        let detail = match call.arguments.get("detail") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match validate_image_detail(s) {
+                Ok(d) => Some(d),
+                Err(msg) => {
+                    return ToolCallOutcome {
+                        mcp_server: Some("sandbox".into()),
+                        canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                        effect_class: EffectClass::Read,
+                        status: "failed".into(),
+                        is_error: true,
+                        output: json!({"error": msg}),
+                        images: Vec::new(),
+                        safe_error: Some(json!({"code": "invalid_arguments"})),
+                        effect_claim_id: None,
+                        duration_ms: 0,
+                        park_run_status: None,
+                    };
+                }
+            },
+            Some(_) => {
+                return ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                    effect_class: EffectClass::Read,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": "'detail' must be one of 'auto', 'low', 'high', or 'original'"}),
+                    images: Vec::new(),
+                    safe_error: Some(json!({"code": "invalid_arguments"})),
+                    effect_claim_id: None,
+                    duration_ms: 0,
+                    park_run_status: None,
+                };
+            }
+        };
+
+        let active_model = match ctx.authority {
+            Authority::Executive | Authority::Admin => &self.config.roles.executive,
+            Authority::Employee => &self.config.roles.employee,
+        };
+        let max_image_bytes = active_model.effective_max_inline_image_bytes(
+            self.config.compaction.max_inline_image_bytes,
+            self.config.compaction.max_request_body_bytes,
+        );
+        let profile = sandbox_profile_for_email(&ctx.user_email);
+        // Bound RAM strictly to the active provider's per-image cap during streaming download.
+        let mut writer = BoundedPreviewWriter::new(max_image_bytes);
+        match sandbox
+            .get_to_writer(&profile, rel_path, Box::pin(&mut writer))
+            .await
+        {
+            Ok(meta) => {
+                if writer.total_bytes > max_image_bytes as u64 {
+                    return ToolCallOutcome {
+                        mcp_server: Some("sandbox".into()),
+                        canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                        effect_class: EffectClass::Read,
+                        status: "failed".into(),
+                        is_error: true,
+                        output: json!({
+                            "error": format!(
+                                "image '{}' is {} bytes, exceeding the {} byte inline limit for {}; resize or compress it in the sandbox and retry view_image",
+                                meta.relative_path, writer.total_bytes, max_image_bytes, active_model.model
+                            ),
+                            "relative_path": meta.relative_path,
+                            "size": writer.total_bytes,
+                            "max_bytes": max_image_bytes,
+                        }),
+                        images: Vec::new(),
+                        safe_error: Some(json!({"code": "image_too_large"})),
+                        effect_claim_id: None,
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: None,
+                    };
+                }
+                match ImageContent::from_raw_bytes(
+                    &writer.buf,
+                    max_image_bytes,
+                    detail.clone(),
+                    Some(meta.relative_path.clone()),
+                ) {
+                    Ok(image) => {
+                        let is_anim = image.is_animated.unwrap_or_else(|| {
+                            petunia_types::is_animated_gif_base64(
+                                &image.media_type,
+                                &image.data_base64,
+                            )
+                        });
+                        if let Err(msg) = active_model
+                            .validate_tool_result_image_support(&image.media_type, is_anim)
+                        {
+                            return ToolCallOutcome {
+                                mcp_server: Some("sandbox".into()),
+                                canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                                effect_class: EffectClass::Read,
+                                status: "failed".into(),
+                                is_error: true,
+                                output: json!({
+                                    "error": msg,
+                                    "relative_path": meta.relative_path,
+                                    "media_type": image.media_type,
+                                    "model": active_model.model,
+                                }),
+                                images: Vec::new(),
+                                safe_error: Some(json!({"code": "unsupported_model_image_format"})),
+                                effect_claim_id: None,
+                                duration_ms: started.elapsed().as_millis() as i32,
+                                park_run_status: None,
+                            };
+                        }
+                        if let (Some(w), Some(h)) = (image.width, image.height)
+                            && let Err(msg) = active_model.validate_image_dimensions_with_detail(
+                                w,
+                                h,
+                                image.detail.as_deref(),
+                                1,
+                            )
+                        {
+                            return ToolCallOutcome {
+                                mcp_server: Some("sandbox".into()),
+                                canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                                effect_class: EffectClass::Read,
+                                status: "failed".into(),
+                                is_error: true,
+                                output: json!({
+                                    "error": msg,
+                                    "relative_path": meta.relative_path,
+                                    "width": w,
+                                    "height": h,
+                                    "model": active_model.model,
+                                }),
+                                images: Vec::new(),
+                                safe_error: Some(json!({"code": "image_dimensions_exceeded"})),
+                                effect_claim_id: None,
+                                duration_ms: started.elapsed().as_millis() as i32,
+                                park_run_status: None,
+                            };
+                        }
+                        let media_type = image.media_type.clone();
+                        ToolCallOutcome {
+                            mcp_server: Some("sandbox".into()),
+                            canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                            effect_class: EffectClass::Read,
+                            status: "succeeded".into(),
+                            is_error: false,
+                            output: json!({
+                                "path": meta.path,
+                                "relative_path": meta.relative_path,
+                                "media_type": media_type,
+                                "size": meta.size,
+                                "sha256": meta.sha256,
+                                "detail": detail.as_deref().unwrap_or("auto"),
+                            }),
+                            images: vec![image],
+                            safe_error: None,
+                            effect_claim_id: None,
+                            duration_ms: started.elapsed().as_millis() as i32,
+                            park_run_status: None,
+                        }
+                    }
+                    Err(msg) => ToolCallOutcome {
+                        mcp_server: Some("sandbox".into()),
+                        canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                        effect_class: EffectClass::Read,
+                        status: "failed".into(),
+                        is_error: true,
+                        output: json!({
+                            "error": msg,
+                            "relative_path": meta.relative_path,
+                            "size": meta.size,
+                        }),
+                        images: Vec::new(),
+                        safe_error: Some(json!({"code": "unsupported_image_format"})),
+                        effect_claim_id: None,
+                        duration_ms: started.elapsed().as_millis() as i32,
+                        park_run_status: None,
+                    },
+                }
+            }
+            Err(e) => {
+                let locked_secrets = self.all_secret_values(ctx).await;
+                let secret_refs: Vec<&str> = locked_secrets.iter().map(String::as_str).collect();
+                let safe_msg = redact_sensitive_text_with_secrets(&e.to_string(), &secret_refs);
+                ToolCallOutcome {
+                    mcp_server: Some("sandbox".into()),
+                    canonical_tool_id: BUILTIN_VIEW_IMAGE.into(),
+                    effect_class: EffectClass::Read,
+                    status: "failed".into(),
+                    is_error: true,
+                    output: json!({"error": safe_msg}),
+                    images: Vec::new(),
+                    safe_error: Some(json!({"code": "sandbox_read_error"})),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
                     park_run_status: None,
@@ -640,6 +897,7 @@ finally:
                 safe_error: Some(json!({"code": "invalid_arguments"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -663,6 +921,7 @@ finally:
                 safe_error: None,
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             Ok(None) => ToolCallOutcome {
@@ -675,6 +934,7 @@ finally:
                 safe_error: Some(json!({"code": "skill_not_found"})),
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             Err(e) => ToolCallOutcome {
@@ -687,6 +947,7 @@ finally:
                 safe_error: Some(json!({"code": "db_error"})),
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
         }
@@ -710,6 +971,7 @@ finally:
                 safe_error: Some(json!({"code": "subagent_nesting_forbidden"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -724,6 +986,7 @@ finally:
                 safe_error: Some(json!({"code": "missing_parent_lease"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -740,6 +1003,7 @@ finally:
                     safe_error: Some(json!({"code": "invalid_arguments"})),
                     effect_claim_id: None,
                     duration_ms: 0,
+                    images: Vec::new(),
                     park_run_status: None,
                 };
             }
@@ -759,6 +1023,7 @@ finally:
                 safe_error: None,
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             Err(msg) => ToolCallOutcome {
@@ -771,6 +1036,7 @@ finally:
                 safe_error: Some(json!({"code": "delegate_read_rejected"})),
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
         }
@@ -795,6 +1061,7 @@ finally:
                 safe_error: Some(json!({"code": "insufficient_authority"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         }
@@ -837,6 +1104,7 @@ finally:
                     }),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 },
                 Err(e) => {
@@ -851,6 +1119,7 @@ finally:
                         safe_error: Some(json!({"code": "mcp_error"})),
                         effect_claim_id: None,
                         duration_ms: started.elapsed().as_millis() as i32,
+                        images: Vec::new(),
                         park_run_status: None,
                     }
                 }
@@ -880,6 +1149,7 @@ finally:
                     safe_error: Some(json!({"code": "missing_final_reply_reservation"})),
                     effect_claim_id: None,
                     duration_ms: 0,
+                    images: Vec::new(),
                     park_run_status: None,
                 };
             };
@@ -965,6 +1235,7 @@ finally:
                         }),
                         effect_claim_id: Some(claim_id),
                         duration_ms: started.elapsed().as_millis() as i32,
+                        images: Vec::new(),
                         park_run_status: ambiguous.then_some(RunStatus::ReconciliationRequired),
                     }
                 }
@@ -1007,6 +1278,7 @@ finally:
                         })),
                         effect_claim_id: Some(claim_id),
                         duration_ms: started.elapsed().as_millis() as i32,
+                        images: Vec::new(),
                         park_run_status: (!not_sent).then_some(RunStatus::ReconciliationRequired),
                     }
                 }
@@ -1025,6 +1297,7 @@ finally:
                 safe_error: Some(json!({"code": "missing_lease"})),
                 effect_claim_id: None,
                 duration_ms: 0,
+                images: Vec::new(),
                 park_run_status: None,
             };
         };
@@ -1068,6 +1341,7 @@ finally:
                     safe_error: Some(json!({"code": "claim_prepare_error"})),
                     effect_claim_id: None,
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 };
             }
@@ -1104,6 +1378,7 @@ finally:
                     safe_error: None,
                     effect_claim_id: Some(effect_claim_id),
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: None,
                 }
             }
@@ -1126,6 +1401,7 @@ finally:
                 safe_error: None,
                 effect_claim_id: Some(effect_claim_id),
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: Some(RunStatus::WaitingConfirmation),
             },
             WriteClaimDecision::ReconciliationRequired {
@@ -1145,6 +1421,7 @@ finally:
                 safe_error: Some(json!({"code": "reconciliation_required", "reason": reason})),
                 effect_claim_id: Some(effect_claim_id),
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: Some(RunStatus::ReconciliationRequired),
             },
             WriteClaimDecision::ActionMismatch { effect_claim_id } => ToolCallOutcome {
@@ -1157,6 +1434,7 @@ finally:
                 safe_error: Some(json!({"code": "claim_action_mismatch"})),
                 effect_claim_id: Some(effect_claim_id),
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             WriteClaimDecision::GuardSuspended { guard_key, reason } => ToolCallOutcome {
@@ -1174,6 +1452,7 @@ finally:
                 safe_error: Some(json!({"code": "credential_lane_suspended", "guard_key": guard_key})),
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             WriteClaimDecision::GuardOpen { guard_key } => ToolCallOutcome {
@@ -1190,6 +1469,7 @@ finally:
                 safe_error: Some(json!({"code": "credential_lane_open", "guard_key": guard_key})),
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             WriteClaimDecision::DailyCapExceeded {
@@ -1212,6 +1492,7 @@ finally:
                 safe_error: Some(json!({"code": "daily_mutation_cap_exceeded", "guard_key": guard_key})),
                 effect_claim_id: None,
                 duration_ms: started.elapsed().as_millis() as i32,
+                images: Vec::new(),
                 park_run_status: None,
             },
             WriteClaimDecision::Dispatched {
@@ -1390,6 +1671,7 @@ finally:
                         safe_error: Some(json!({"code": "claim_finalize_failed"})),
                         effect_claim_id: Some(effect_claim_id),
                         duration_ms: started.elapsed().as_millis() as i32,
+                        images: Vec::new(),
                         park_run_status: Some(RunStatus::ReconciliationRequired),
                     };
                 }
@@ -1414,6 +1696,7 @@ finally:
                     safe_error: safe_err,
                     effect_claim_id: Some(effect_claim_id),
                     duration_ms: started.elapsed().as_millis() as i32,
+                    images: Vec::new(),
                     park_run_status: park_status,
                 }
             }
@@ -1470,6 +1753,23 @@ impl ToolExecutor for CompositeToolExecutor {
                     "required": ["path", "content"]
                 }),
             });
+            tools.push(ToolDefinition {
+                name: BUILTIN_VIEW_IMAGE.into(),
+                description: "Inspect an image file (PNG, JPEG, WebP, or GIF) from the user's \
+                     isolated workspace so you can examine photos, maps, diagrams, or rendered PDF pages directly."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "detail": {
+                            "type": "string",
+                            "enum": ["auto", "low", "high", "original"]
+                        }
+                    },
+                    "required": ["path"]
+                }),
+            });
         }
 
         tools.push(ToolDefinition {
@@ -1503,6 +1803,7 @@ impl ToolExecutor for CompositeToolExecutor {
             BUILTIN_FILE_WRITE => (BUILTIN_FILE_WRITE.into(), EffectClass::Write),
             BUILTIN_FILE_READ => (BUILTIN_FILE_READ.into(), EffectClass::Read),
             BUILTIN_FILE_LIST => (BUILTIN_FILE_LIST.into(), EffectClass::Read),
+            BUILTIN_VIEW_IMAGE => (BUILTIN_VIEW_IMAGE.into(), EffectClass::Read),
             BUILTIN_READ_SKILL => (BUILTIN_READ_SKILL.into(), EffectClass::Read),
             DELEGATE_READ_TOOL_NAME => (DELEGATE_READ_TOOL_NAME.into(), EffectClass::Read),
             other => match self.mcp.get_tool(other).await {
@@ -1535,6 +1836,7 @@ impl ToolExecutor for CompositeToolExecutor {
             BUILTIN_FILE_READ => self.execute_file_read(ctx, call).await,
             BUILTIN_FILE_LIST => self.execute_file_list(ctx, call, cancel).await,
             BUILTIN_FILE_WRITE => self.execute_file_write(ctx, call).await,
+            BUILTIN_VIEW_IMAGE => self.execute_view_image(ctx, call).await,
             BUILTIN_READ_SKILL => self.execute_read_skill(ctx, call).await,
             DELEGATE_READ_TOOL_NAME => self.execute_delegate_read(ctx, call, cancel).await,
             other => match self.mcp.get_tool(other).await {
@@ -1549,6 +1851,7 @@ impl ToolExecutor for CompositeToolExecutor {
                     safe_error: Some(json!({"code": "unknown_tool"})),
                     effect_claim_id: None,
                     duration_ms: 0,
+                    images: Vec::new(),
                     park_run_status: None,
                 },
             },
@@ -1600,6 +1903,7 @@ fn fail_closed_sandbox(tool: &str, eff: EffectClass) -> ToolCallOutcome {
         safe_error: Some(json!({"code": "sandbox_unavailable"})),
         effect_claim_id: None,
         duration_ms: 0,
+        images: Vec::new(),
         park_run_status: None,
     }
 }

@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::compaction::{build_canonical_messages, maybe_compact_window, CompactionOutcome};
-use crate::prefix::assemble_or_load_prefix;
-use crate::subagent::BUILTIN_SHELL_EXEC;
+use crate::compaction::{
+    count_evictable_historical_images_for_run, enforce_provider_tool_batch_image_limits,
+    enforce_tool_batch_image_budget, estimate_canonical_messages_wire_bytes_for_protocol,
+    estimate_content_blocks_wire_bytes, estimate_retained_messages_wire_bytes_for_next_tool_turn,
+    maybe_compact_window, newest_inline_images_b64_bytes_for_run, open_tool_turn_start_for_run,
+    plan_replay_turn_request, project_window_for_replay_budget, row_has_replay_projectable_blocks,
+    summarize_existing_images_for_anthropic, summarize_retained_images_for_next_tool_turn,
+    CompactionOutcome, IncrementalToolBatchImageGate, ReplayPlanConfig,
+};
+use crate::prefix::{assemble_or_load_prefix, preview_prefix_for_sizing};
+use crate::subagent::{BUILTIN_SHELL_EXEC, BUILTIN_VIEW_IMAGE};
 use crate::tools::{
     project_and_cap_tool_output, scrub_call_id, BrokerEnvelopeVerdict, ToolCallOutcome,
     ToolCallRequest, ToolExecutionContext, ToolExecutor,
@@ -15,19 +23,20 @@ use petunia_db::{
     SteerConsumeOutcome,
 };
 use petunia_mcp::strip_locked_arguments_from_value;
-use petunia_providers::{collect_turn_stream_bounded, ProviderError, ProviderRegistry, TurnRequest};
+use petunia_providers::{collect_turn_stream_bounded, ProviderError, ProviderRegistry};
 use petunia_types::{
-    canonical_json_sha256, collect_locked_secret_values, normalize_bearer_secret,
-    redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets,
-    scrub_exact_secrets_in_json, sha256_hex, Authority, CallKind, CallOutcomeStatus, ContentBlock,
-    EffectClass, ModelSpec, NormalizedUsage, OwnershipMode, PetuniaConfig, RequestStatus, RunKind,
-    RunStatus, SignalType, TranscriptRole, UserScope, UserStatus,
+    canonical_json_sha256, collect_locked_secret_values, estimate_content_blocks_tokens,
+    normalize_bearer_secret, redact_sensitive_text_with_secrets,
+    sanitize_safe_output_with_secrets, scrub_exact_secrets_in_json, sha256_hex, Authority,
+    CallKind, CallOutcomeStatus, ContentBlock, EffectClass, ImageContent, ModelSpec,
+    NormalizedUsage, OwnershipMode, PetuniaConfig, RequestStatus, RunKind, RunStatus, SignalType,
+    TranscriptRole, UserScope, UserStatus,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -303,9 +312,13 @@ impl RunExecutor {
             })
         };
 
-        let result = self
-            .run_loop(&lease, cancel_wakeup, lease_cancel.clone(), shutdown_token)
-            .await;
+        let result = Box::pin(self.run_loop(
+            &lease,
+            cancel_wakeup,
+            lease_cancel.clone(),
+            shutdown_token,
+        ))
+        .await;
 
         heartbeat_stop.cancel();
         let _ = hb_handle.await;
@@ -346,6 +359,12 @@ impl RunExecutor {
         let idle_timeout = Duration::from_secs(self.config.worker.stream_idle_timeout_seconds);
         let mut turn_index = lease.turn_count;
         let mut overflow_retried = false;
+        let mut db_image_b64_cap_override: Option<usize> = None;
+        let mut replay_byte_cap_override: Option<usize> = None;
+        let mut max_hist_images_override: Option<usize> = None;
+        let mut pinned_dropped_slots: Option<Vec<String>> = None;
+        let mut pinned_retained_reasoning_seqs: Option<Vec<i64>> = None;
+        let mut payload_shrink_retries: u8 = 0;
 
         // Mint a true 256-bit CSPRNG opaque `context_handle` (`ring::rand::SystemRandom`,
         // zero timestamp bits!) bound strictly to `runs.opaque_context_handle_sha256`.
@@ -449,7 +468,17 @@ impl RunExecutor {
                     }
                     // Cancel was revoked concurrently between check and lock; continue run cleanly!
                 }
-                SignalDrainResult::Continue { .. } => {}
+                SignalDrainResult::Continue { applied_steers } => {
+                    if applied_steers > 0 {
+                        // A human steer starts a new user turn, ending any prior open tool loop.
+                        pinned_dropped_slots = None;
+                        pinned_retained_reasoning_seqs = None;
+                        db_image_b64_cap_override = None;
+                        replay_byte_cap_override = None;
+                        max_hist_images_override = None;
+                        payload_shrink_retries = 0;
+                    }
+                }
             }
 
             if lease_cancel.is_cancelled() {
@@ -467,12 +496,189 @@ impl RunExecutor {
                 .db
                 .get_conversation_scoped(&scope, lease.conversation_id)
                 .await?;
-            let mut window = self
+            // AH9: Load authorized tools BEFORE computing signed-prefix image headroom so byte and
+            // count reservations run ONLY when the advertised `view_image` tool is available!
+            let mut authorized_tools = self.tools.list_tools(active_authority).await;
+            let has_view_image_tool = authorized_tools
+                .iter()
+                .any(|t| t.name == BUILTIN_VIEW_IMAGE);
+            // R4-2 + AH7: On worker crash/restart or `WaitingConfirmation` resume mid-tool-loop,
+            // restore BOTH persisted `replay_dropped_image_slots` AND
+            // `replay_retained_reasoning_seqs` from the active open tool turn's `ToolCall`
+            // metadata so the prefix preceding an active signed thinking block stays byte-identical.
+            if pinned_dropped_slots.is_none()
+                && payload_shrink_retries == 0
+                && let Some((restored_slots, restored_reasoning_seqs)) = self
+                    .db
+                    .load_open_tool_turn_replay_pins(&scope, lease.conversation_id)
+                    .await?
+            {
+                pinned_dropped_slots = Some(restored_slots);
+                pinned_retained_reasoning_seqs = restored_reasoning_seqs;
+            }
+            let configured_request_cap = model_spec
+                .effective_max_request_body_bytes(self.config.compaction.max_request_body_bytes);
+            let effective_replay_cap = replay_byte_cap_override.unwrap_or(configured_request_cap);
+            let effective_image_raw_cap = model_spec.effective_max_inline_image_bytes(
+                self.config.compaction.max_inline_image_bytes,
+                self.config.compaction.max_request_body_bytes,
+            );
+            // L4 + M4 + AE7 + AF6 + AH9: Use the full replay allowance for ordinary models (and
+            // whenever `view_image` is NOT advertised!), reserving single-image headroom ONLY when
+            // `view_image` is available AND the Anthropic model enables thinking (either explicitly
+            // via `reasoning_effort` OR via provider-default adaptive thinking). Keep this distinct
+            // from `db_image_b64_cap_override` (which is a raw image-only cap used on HTTP 413
+            // retries, NOT a total wire budget).
+            let needs_signed_prefix_headroom = has_view_image_tool
+                && model_spec.api_protocol == petunia_types::ApiProtocol::AnthropicMessages
+                && petunia_providers::anthropic_model_enables_thinking(
+                    &model_spec.model,
+                    model_spec.reasoning_effort.as_deref(),
+                );
+            let signed_prefix_reserved_cap = if needs_signed_prefix_headroom {
+                // AG6: Reserve one max-sized base64 image PLUS signed thinking / tool_use /
+                // tool_result framing overhead (~1.5 KiB) for evictable history with NO half-cap
+                // floor (so lower configured request caps like 12 MB with default 7.5 MB images
+                // honor the full reservation rather than clamping back up to 6 MB!).
+                const SIGNED_TOOL_TURN_OVERHEAD_BYTES: usize = 1_536;
+                let img_headroom_b64 = effective_image_raw_cap
+                    .div_ceil(3)
+                    .saturating_mul(4)
+                    .saturating_add(SIGNED_TOOL_TURN_OVERHEAD_BYTES);
+                effective_replay_cap.saturating_sub(img_headroom_b64)
+            } else {
+                effective_replay_cap
+            };
+            let effective_db_image_cap =
+                db_image_b64_cap_override.unwrap_or(signed_prefix_reserved_cap);
+            let (mut window, mut turn_dropped_slots) = self
                 .db
-                .load_active_primary_window(&scope, lease.conversation_id)
+                .load_active_primary_window_for_replay(
+                    &scope,
+                    lease.conversation_id,
+                    Some(effective_db_image_cap),
+                    pinned_dropped_slots.as_deref(),
+                    Some(lease.run_id),
+                    Some(&model_spec),
+                    Some(effective_image_raw_cap),
+                )
                 .await?;
 
-            {
+            // Defer routine compaction ONLY while inside an active Anthropic open tool loop
+            // carrying signed `OpaqueReasoning` (e.g., Opus 5.6), where mutating the preceding
+            // prefix mid-loop would invalidate the open turn's thinking signature.
+            let defer_routine_compaction = pinned_dropped_slots.is_some()
+                && model_spec.api_protocol == petunia_types::ApiProtocol::AnthropicMessages
+                && window
+                    .rows
+                    .iter()
+                    .rev()
+                    .take_while(|r| {
+                        !matches!(
+                            r.role,
+                            TranscriptRole::User | TranscriptRole::SystemNote
+                        )
+                    })
+                    .any(|r| {
+                        matches!(r.role, TranscriptRole::Assistant | TranscriptRole::ToolCall)
+                            && r.content.as_array().is_some_and(|arr| {
+                                arr.iter().any(|b| {
+                                    b.get("type").and_then(Value::as_str)
+                                        == Some("opaque_reasoning")
+                                })
+                            })
+                    });
+            if !defer_routine_compaction {
+                // AL4 + AM4 + AM6: When the window contains inline images or opaque reasoning,
+                // project final in-memory replay omissions (compatibility, wire budget, exact
+                // serialized framing overhead, and discarded reasoning) via the shared replay
+                // planner BEFORE routine compaction evaluates trigger thresholds and split points!
+                let compaction_window = if window.rows.iter().any(row_has_replay_projectable_blocks)
+                {
+                    let preview_wire_cap =
+                        if pinned_dropped_slots.is_none() && replay_byte_cap_override.is_none() {
+                            signed_prefix_reserved_cap
+                        } else {
+                            effective_replay_cap
+                        };
+                    match preview_prefix_for_sizing(
+                        &self.db,
+                        &scope,
+                        &user,
+                        &conv,
+                        &self.config.company_agents_md,
+                        &model_spec,
+                        authorized_tools.clone(),
+                        true,
+                    )
+                    .await
+                    {
+                        Ok((
+                            cache_key,
+                            sys_blocks,
+                            sorted_tools,
+                            sys_hash,
+                            tool_hash,
+                        )) => match project_window_for_replay_budget(
+                            &window,
+                            &model_spec,
+                            &cache_key,
+                            &sys_blocks,
+                            &sorted_tools,
+                            Some(&sys_hash),
+                            Some(&tool_hash),
+                            preview_wire_cap,
+                            configured_request_cap,
+                            effective_image_raw_cap,
+                            lease.run_id,
+                            needs_signed_prefix_headroom
+                                && pinned_dropped_slots.is_none()
+                                && replay_byte_cap_override.is_none(),
+                            pinned_dropped_slots.is_none(),
+                            max_hist_images_override,
+                            pinned_retained_reasoning_seqs.as_deref(),
+                            &turn_dropped_slots,
+                        ) {
+                            Ok(projected) => Some(projected),
+                            Err(failure) => {
+                                return self
+                                    .finish_failed(
+                                        lease,
+                                        turn_index,
+                                        &failure.details,
+                                        &failure.message,
+                                    )
+                                    .await;
+                            }
+                        },
+                        Err(EngineError::Db(DbError::LeaseLost { .. })) => {
+                            return Ok(ExecutionOutcome::LeaseLost);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    // AO8: Validate model/effort configuration BEFORE routine compaction even on
+                    // text-only windows so an invalid model setting fails cleanly without paying
+                    // for a compaction LLM call first!
+                    if let Err(err) = petunia_providers::validate_model_request_config(&model_spec)
+                    {
+                        let msg = err.to_string();
+                        return self
+                            .finish_failed(
+                                lease,
+                                turn_index,
+                                &json!({
+                                    "code": "request_serialization_failed",
+                                    "message": msg,
+                                }),
+                                &msg,
+                            )
+                            .await;
+                    }
+                    None
+                };
+                let window_for_compaction = compaction_window.as_ref().unwrap_or(&window);
+
                 let mut compact_secrets = vec![run_context_handle.clone()];
                 compact_secrets.extend(self.tools.redaction_secrets().await);
                 compact_secrets.extend(self.db.redaction_secrets());
@@ -488,7 +694,7 @@ impl RunExecutor {
                     &scope,
                     lease,
                     &conv,
-                    &window,
+                    window_for_compaction,
                     turn_index,
                     &model_spec,
                     &compaction_spec,
@@ -508,10 +714,24 @@ impl RunExecutor {
                             .db
                             .get_conversation_scoped(&scope, lease.conversation_id)
                             .await?;
-                        window = self
+                        // AE7: Retain `effective_db_image_cap` (including Anthropic signed-prefix
+                        // headroom reservation) when reloading the active window after compaction!
+                        let (reloaded_win, reloaded_dropped) = self
                             .db
-                            .load_active_primary_window(&scope, lease.conversation_id)
+                            .load_active_primary_window_for_replay(
+                                &scope,
+                                lease.conversation_id,
+                                Some(effective_db_image_cap),
+                                None,
+                                Some(lease.run_id),
+                                Some(&model_spec),
+                                Some(effective_image_raw_cap),
+                            )
                             .await?;
+                        window = reloaded_win;
+                        turn_dropped_slots = reloaded_dropped;
+                        pinned_dropped_slots = None;
+                        pinned_retained_reasoning_seqs = None;
                     }
                     Ok(CompactionOutcome::Cancelled) => {
                         if lease_cancel.is_cancelled() {
@@ -535,9 +755,32 @@ impl RunExecutor {
                     }
                     Err(e) => return Err(e),
                 }
+
+                // BC1: Re-verify live user status & authority right after `maybe_compact_window`
+                // completes (since the compaction LLM call is async and an admin may have demoted
+                // or disabled the user while compaction was in flight!). Restart the turn cleanly
+                // on demotion so we NEVER freeze higher-rank skills under the stale `scope`!
+                let live_user = self.db.get_user(&lease.user_email).await?.ok_or_else(|| {
+                    EngineError::Invariant(format!("missing user {}", lease.user_email))
+                })?;
+                if live_user.status != UserStatus::Active {
+                    return self
+                        .finish_failed(
+                            lease,
+                            turn_index,
+                            &json!({"code": "user_disabled", "message": "user was disabled mid-run"}),
+                            "user_disabled",
+                        )
+                        .await;
+                }
+                if live_user.authority.rank() < active_authority.rank() {
+                    active_authority = live_user.authority;
+                    pinned_dropped_slots = None;
+                    pinned_retained_reasoning_seqs = None;
+                    continue;
+                }
             }
 
-            let mut authorized_tools = self.tools.list_tools(active_authority).await;
             let (prefix, updated_conv) = match assemble_or_load_prefix(
                 &self.db,
                 lease,
@@ -559,15 +802,95 @@ impl RunExecutor {
             };
             conv = updated_conv;
 
-            let messages = build_canonical_messages(&window);
-            let turn_req = TurnRequest {
-                model: model_spec.clone(),
-                prompt_cache_key: prefix.prompt_cache_key.clone(),
-                system_blocks: prefix.system_blocks.clone(),
-                tools: prefix.sorted_tools.clone(),
-                messages,
-                allow_parallel_tool_calls: true,
+            // AF6 + AM6: Before entering a signed open tool loop (`pinned_dropped_slots.is_none()`)
+            // and outside an explicit HTTP 413 retry override, apply `signed_prefix_reserved_cap`
+            // to the IN-MEMORY historical wire budget too, then run the unified fixed-point replay
+            // planner shared with pre-compaction projection!
+            let historical_wire_cap =
+                if pinned_dropped_slots.is_none() && replay_byte_cap_override.is_none() {
+                    signed_prefix_reserved_cap
+                } else {
+                    effective_replay_cap
+                };
+            let planned = match plan_replay_turn_request(
+                &window,
+                &ReplayPlanConfig {
+                    model_spec: &model_spec,
+                    prompt_cache_key: &prefix.prompt_cache_key,
+                    system_blocks: &prefix.system_blocks,
+                    sorted_tools: &prefix.sorted_tools,
+                    expected_system_hash: Some(&prefix.system_hash),
+                    expected_tool_contract_hash: Some(&prefix.tool_contract_hash),
+                    historical_wire_cap,
+                    configured_request_cap,
+                    effective_image_raw_cap,
+                    current_run_id: lease.run_id,
+                    reserve_one_slot: needs_signed_prefix_headroom
+                        && pinned_dropped_slots.is_none()
+                        && replay_byte_cap_override.is_none(),
+                    allow_historical_reasoning_eviction: pinned_dropped_slots.is_none(),
+                    max_hist_images_override,
+                    pinned_retained_reasoning_seqs: pinned_retained_reasoning_seqs.as_deref(),
+                    initial_dropped_slots: &turn_dropped_slots,
+                    enforce_dispatch_limits: true,
+                },
+            ) {
+                Ok(p) => p,
+                Err(failure) => {
+                    return self
+                        .finish_failed(lease, turn_index, &failure.details, &failure.message)
+                        .await;
+                }
             };
+            turn_dropped_slots = planned.dropped_slots;
+            let turn_retained_reasoning_seqs = planned.retained_reasoning_seqs;
+            let turn_req = planned.turn_req;
+            let prefix_bytes = planned.prefix_bytes;
+            let current_run_upload_start = planned.current_run_upload_start;
+            let sent_protected_upload_count = planned.sent_protected_upload_count;
+            if planned.total_elided_images > 0 || planned.total_compat_omitted > 0 {
+                info!(
+                    run_id = %lease.run_id,
+                    turn_index,
+                    elided_images = planned.total_elided_images,
+                    compat_omitted = planned.total_compat_omitted,
+                    max_request_bytes = effective_replay_cap,
+                    "omitted historical inline images from replay window to stay within provider limits"
+                );
+            }
+            let sent_all_msg_bytes = estimate_canonical_messages_wire_bytes_for_protocol(
+                &turn_req.messages,
+                model_spec.api_protocol,
+            );
+            let sent_unsealed_msg_bytes = estimate_retained_messages_wire_bytes_for_next_tool_turn(
+                &turn_req.messages,
+                model_spec.api_protocol,
+                false,
+            );
+            let sent_evictable_hist_count = count_evictable_historical_images_for_run(
+                &turn_req.messages,
+                current_run_upload_start,
+            );
+            // B3: On the final shrink retry (`payload_shrink_retries >= 1`), drop ALL remaining
+            // evictable historical images (`0`) so a valid new upload is always tried cleanly
+            // without historical images before ever blaming `attachment_too_large`.
+            let next_target_keep = if payload_shrink_retries >= 1 {
+                0
+            } else {
+                sent_evictable_hist_count / 2
+            };
+            let next_keep_image_b64_bytes = newest_inline_images_b64_bytes_for_run(
+                &turn_req.messages,
+                next_target_keep,
+                current_run_upload_start,
+            );
+            let sent_all_images =
+                summarize_existing_images_for_anthropic(&turn_req.messages);
+            let sent_unsealed_open_images =
+                summarize_retained_images_for_next_tool_turn(&turn_req.messages, false);
+            let in_open_tool_turn =
+                open_tool_turn_start_for_run(&turn_req.messages, current_run_upload_start)
+                    .is_some();
 
             let _ = self
                 .db
@@ -671,6 +994,51 @@ impl RunExecutor {
                             warn!(run_id = %lease.run_id, error = %usage_err, "failed to record pre-stream error ai_usage");
                         }
 
+                        if e.is_payload_too_large() {
+                            if payload_shrink_retries < 2 && sent_evictable_hist_count > 0 {
+                                let target_keep = next_target_keep;
+                                let next_db_cap = next_keep_image_b64_bytes;
+                                let next_replay_cap = if target_keep == 0
+                                    && sent_protected_upload_count == 0
+                                {
+                                    0
+                                } else {
+                                    prefix_bytes
+                                        .saturating_add(sent_all_msg_bytes)
+                                        .saturating_sub(1)
+                                };
+                                db_image_b64_cap_override = Some(next_db_cap);
+                                replay_byte_cap_override = Some(next_replay_cap);
+                                max_hist_images_override = Some(target_keep);
+                                if !in_open_tool_turn {
+                                    pinned_dropped_slots = None;
+                                    pinned_retained_reasoning_seqs = None;
+                                }
+                                payload_shrink_retries += 1;
+                                warn!(
+                                    run_id = %lease.run_id,
+                                    turn_index,
+                                    sent_evictable_hist_count,
+                                    target_keep,
+                                    next_db_cap,
+                                    next_replay_cap,
+                                    "provider returned payload-too-large; shrinking historical replay images while preserving current attachments"
+                                );
+                                continue;
+                            }
+                            if sent_protected_upload_count > 0 {
+                                let msg = "uploaded image attachment(s) exceed the provider's request size limit; resize, compress, or send fewer images per message and retry";
+                                return self
+                                    .finish_failed(
+                                        lease,
+                                        turn_index,
+                                        &json!({"code": "attachment_too_large", "message": msg}),
+                                        msg,
+                                    )
+                                    .await;
+                            }
+                        }
+
                         if !overflow_retried && e.is_context_overflow() {
                             overflow_retried = true;
                             match self
@@ -691,7 +1059,11 @@ impl RunExecutor {
                                 )
                                 .await?
                             {
-                                OverflowAction::RetryTurn => continue,
+                                OverflowAction::RetryTurn => {
+                                    pinned_dropped_slots = None;
+                                    pinned_retained_reasoning_seqs = None;
+                                    continue;
+                                }
                                 OverflowAction::RetryAfterRevokedCancel => {
                                     overflow_retried = false;
                                     continue;
@@ -839,6 +1211,49 @@ impl RunExecutor {
             if let Some(err) = collected.error {
                 let safe_err =
                     redact_sensitive_text_with_secrets(&err.to_string(), &turn_secret_refs);
+                if err.is_payload_too_large() {
+                    if payload_shrink_retries < 2 && sent_evictable_hist_count > 0 {
+                        let target_keep = next_target_keep;
+                        let next_db_cap = next_keep_image_b64_bytes;
+                        let next_replay_cap =
+                            if target_keep == 0 && sent_protected_upload_count == 0 {
+                                0
+                            } else {
+                                prefix_bytes
+                                    .saturating_add(sent_all_msg_bytes)
+                                    .saturating_sub(1)
+                            };
+                        db_image_b64_cap_override = Some(next_db_cap);
+                        replay_byte_cap_override = Some(next_replay_cap);
+                        max_hist_images_override = Some(target_keep);
+                        if !in_open_tool_turn {
+                            pinned_dropped_slots = None;
+                            pinned_retained_reasoning_seqs = None;
+                        }
+                        payload_shrink_retries += 1;
+                        warn!(
+                            run_id = %lease.run_id,
+                            turn_index,
+                            sent_evictable_hist_count,
+                            target_keep,
+                            next_db_cap,
+                            next_replay_cap,
+                            "provider stream returned payload-too-large; shrinking historical replay images while preserving current attachments"
+                        );
+                        continue;
+                    }
+                    if sent_protected_upload_count > 0 {
+                        let msg = "uploaded image attachment(s) exceed the provider's request size limit; resize, compress, or send fewer images per message and retry";
+                        return self
+                            .finish_failed(
+                                lease,
+                                turn_index,
+                                &json!({"code": "attachment_too_large", "message": msg}),
+                                msg,
+                            )
+                            .await;
+                    }
+                }
                 if !overflow_retried && err.is_context_overflow() {
                     overflow_retried = true;
                     match self
@@ -859,7 +1274,11 @@ impl RunExecutor {
                         )
                         .await?
                     {
-                        OverflowAction::RetryTurn => continue,
+                        OverflowAction::RetryTurn => {
+                            pinned_dropped_slots = None;
+                            pinned_retained_reasoning_seqs = None;
+                            continue;
+                        }
                         OverflowAction::RetryAfterRevokedCancel => {
                             overflow_retried = false;
                             continue;
@@ -932,6 +1351,25 @@ impl RunExecutor {
                         text: redact_sensitive_text_with_secrets(text, &turn_secret_refs),
                         thought_signature: scrub_sig(thought_signature),
                     },
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                        detail,
+                        source_path,
+                        width,
+                        height,
+                        is_animated,
+                    } => ContentBlock::Image {
+                        media_type: media_type.clone(),
+                        data_base64: data_base64.clone(),
+                        detail: detail.clone(),
+                        source_path: source_path
+                            .as_deref()
+                            .map(|sp| redact_sensitive_text_with_secrets(sp, &turn_secret_refs)),
+                        width: *width,
+                        height: *height,
+                        is_animated: *is_animated,
+                    },
                     ContentBlock::ToolCall {
                         call_id,
                         provider_call_id,
@@ -953,6 +1391,7 @@ impl RunExecutor {
                         tool_name,
                         is_error,
                         content,
+                        images,
                     } => ContentBlock::ToolResult {
                         call_id: scrub_call_id(call_id, &turn_secret_refs),
                         provider_call_id: provider_call_id
@@ -961,6 +1400,20 @@ impl RunExecutor {
                         tool_name: tool_name.clone(),
                         is_error: *is_error,
                         content: sanitize_safe_output_with_secrets(content, &turn_secret_refs),
+                        images: images
+                            .iter()
+                            .map(|img| ImageContent {
+                                media_type: img.media_type.clone(),
+                                data_base64: img.data_base64.clone(),
+                                detail: img.detail.clone(),
+                                source_path: img.source_path.as_deref().map(|sp| {
+                                    redact_sensitive_text_with_secrets(sp, &turn_secret_refs)
+                                }),
+                                width: img.width,
+                                height: img.height,
+                                is_animated: img.is_animated,
+                            })
+                            .collect(),
                     },
                     ContentBlock::OpaqueReasoning { origin, raw } => {
                         ContentBlock::OpaqueReasoning {
@@ -978,10 +1431,31 @@ impl RunExecutor {
             };
             let blocks_json = serde_json::to_value(&sanitized_blocks)
                 .map_err(|e| EngineError::Invariant(e.to_string()))?;
+            let assistant_turn_wire_bytes =
+                estimate_content_blocks_wire_bytes(&sanitized_blocks, model_spec.api_protocol);
+            let assistant_has_opaque_reasoning = sanitized_blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::OpaqueReasoning { .. }));
+            // G4: Account for evictable historical images before rejecting fresh tool-result
+            // images, while retaining full signed-prefix protection whenever the open tool turn
+            // or this assistant response carries `OpaqueReasoning`.
+            let retained_turn_images = if assistant_has_opaque_reasoning {
+                sent_all_images
+            } else {
+                sent_unsealed_open_images
+            };
+            let retained_msg_bytes = if assistant_has_opaque_reasoning {
+                sent_all_msg_bytes
+            } else {
+                sent_unsealed_msg_bytes
+            };
             let safe_provider_req_id = collected
                 .provider_request_id
                 .as_deref()
                 .map(|r| redact_sensitive_text_with_secrets(r, &turn_secret_refs));
+            // Persist `replay_dropped_image_slots` on BOTH `Assistant` and `ToolCall` rows (R4-2 + A5)
+            // so both mid-tool-loop resume AND later turns after a budget increase know the exact
+            // image-omission state that this turn's signed thinking block was bound to.
             let provider_meta = json!({
                 "origin": model_spec.origin(),
                 "provider": model_spec.provider,
@@ -989,6 +1463,9 @@ impl RunExecutor {
                 "model": collected.served_model,
                 "provider_request_id": safe_provider_req_id,
                 "request_prefix_hash": prefix.system_hash,
+                "tool_contract_hash": prefix.tool_contract_hash,
+                "replay_dropped_image_slots": turn_dropped_slots,
+                "replay_retained_reasoning_seqs": turn_retained_reasoning_seqs,
             });
             let est = (blocks_json.to_string().len() / 4).max(1) as i32;
 
@@ -1106,6 +1583,12 @@ impl RunExecutor {
                                 }
                                 SignalDrainResult::Continue { applied_steers } => {
                                     if applied_steers > 0 {
+                                        pinned_dropped_slots = None;
+                                        pinned_retained_reasoning_seqs = None;
+                                        db_image_b64_cap_override = None;
+                                        replay_byte_cap_override = None;
+                                        max_hist_images_override = None;
+                                        payload_shrink_retries = 0;
                                         turn_index += 1;
                                         break;
                                     }
@@ -1182,8 +1665,36 @@ impl RunExecutor {
                 Some(cancel_wakeup.clone()),
             );
 
-            // 3a. Run authorized read-only calls concurrently in a JoinSet (auto-aborts children on drop!).
-            let read_sem = Arc::new(Semaphore::new(8));
+            // 3a. Run authorized read-only calls concurrently in a bounded sliding ordered window
+            //     (H2): regular read tools run up to 8-wide concurrently, while `view_image` waits
+            //     until `next_budget_idx` reaches it and non-`view_image` reads pause if buffered
+            //     out-of-order image bytes reach the remaining budget. Excess image base64 buffers
+            //     are rejected & freed immediately in source order so a delayed first read NEVER
+            //     causes later images to accumulate unboundedly in RAM!
+            let tool_loop_request_cap = model_spec.effective_max_request_body_bytes(
+                self.config.compaction.max_request_body_bytes,
+            );
+            let base_request_bytes = prefix_bytes
+                .saturating_add(retained_msg_bytes)
+                .saturating_add(assistant_turn_wire_bytes)
+                .saturating_add(64);
+            let mut inc_image_gate = IncrementalToolBatchImageGate::new(
+                retained_turn_images,
+                base_request_bytes,
+                tool_loop_request_cap,
+                &model_spec,
+            );
+            let mut next_budget_idx = 0usize;
+            while next_budget_idx < classified.len() && classified[next_budget_idx].6.is_mutating()
+            {
+                next_budget_idx += 1;
+            }
+
+            const MAX_CONCURRENT_READS: usize = 8;
+            let mut read_queue: std::collections::VecDeque<usize> = classified
+                .iter()
+                .filter_map(|(idx, _, _, _, _, _, eff)| (*eff == EffectClass::Read).then_some(*idx))
+                .collect();
             let mut read_set: JoinSet<IndexedToolOutcome> = JoinSet::new();
             let mut read_task_meta: std::collections::HashMap<
                 tokio::task::Id,
@@ -1192,9 +1703,38 @@ impl RunExecutor {
             let mut read_idx_map: std::collections::HashMap<tokio::task::Id, usize> =
                 std::collections::HashMap::new();
 
-            for (idx, call_id, prov_id, name, canon, args, eff) in &classified {
-                if *eff == EffectClass::Read {
-                    let idx = *idx;
+            loop {
+                // Spawn eligible read calls within the bounded ordered sliding window:
+                while let Some(&q_idx) = read_queue.front() {
+                    if read_set.len() >= MAX_CONCURRENT_READS {
+                        break;
+                    }
+                    let (_, ref call_id, ref prov_id, ref name, ref canon, ref args, _) =
+                        classified[q_idx];
+                    // Gate `view_image` behind `next_budget_idx` so a slow earlier read never lets
+                    // later `view_image` payloads accumulate in memory before budget admission!
+                    if name == BUILTIN_VIEW_IMAGE && q_idx != next_budget_idx {
+                        break;
+                    }
+                    if !read_set.is_empty() {
+                        if q_idx.saturating_sub(next_budget_idx) >= MAX_CONCURRENT_READS {
+                            break;
+                        }
+                        let buffered_out_of_order_img_bytes: usize = results[next_budget_idx..]
+                            .iter()
+                            .flatten()
+                            .flat_map(|(_, _, _, o)| o.images.iter())
+                            .map(|img| img.data_base64.len())
+                            .sum();
+                        if buffered_out_of_order_img_bytes > 0
+                            && buffered_out_of_order_img_bytes
+                                >= inc_image_gate.remaining_image_budget_bytes()
+                        {
+                            break;
+                        }
+                    }
+
+                    read_queue.pop_front();
                     let call_id_c = call_id.clone();
                     let prov_id_c = prov_id.clone();
                     let name_c = name.clone();
@@ -1203,12 +1743,10 @@ impl RunExecutor {
                     let tools = self.tools.clone();
                     let ctx_c = ctx.clone();
                     let cancel = tool_abort.token();
-                    let sem = read_sem.clone();
                     let is_allowed =
                         !requester_disabled_mid_turn && authorized_names.contains(name);
 
                     let handle = read_set.spawn(async move {
-                        let _permit = sem.acquire_owned().await;
                         let outcome = if !is_allowed {
                             synthetic_denied_outcome(
                                 &name_c,
@@ -1238,18 +1776,25 @@ impl RunExecutor {
                         (call_id_c, prov_id_c, name_c, outcome)
                     });
                     let tid = handle.id();
-                    read_idx_map.insert(tid, idx);
+                    read_idx_map.insert(tid, q_idx);
                     read_task_meta.insert(
                         tid,
-                        (idx, call_id.clone(), prov_id.clone(), name.clone(), canon.clone()),
+                        (q_idx, call_id.clone(), prov_id.clone(), name.clone(), canon.clone()),
                     );
                 }
-            }
-            while let Some(res) = read_set.join_next_with_id().await {
+
+                let Some(res) = read_set.join_next_with_id().await else {
+                    break;
+                };
                 match res {
-                    Ok((tid, outcome_tuple)) => {
+                    Ok((tid, mut outcome_tuple)) => {
                         if let Some(idx) = read_idx_map.remove(&tid) {
                             read_task_meta.remove(&tid);
+                            if idx > next_budget_idx {
+                                let tool_name = outcome_tuple.2.clone();
+                                inc_image_gate
+                                    .drop_if_provably_over_budget(&mut outcome_tuple.3, &tool_name);
+                            }
                             results[idx] = Some(outcome_tuple);
                         }
                     }
@@ -1281,6 +1826,7 @@ impl RunExecutor {
                                         "code": code,
                                         "tool": name,
                                     }),
+                                    images: Vec::new(),
                                     safe_error: Some(json!({"code": code})),
                                     effect_claim_id: None,
                                     duration_ms: 0,
@@ -1288,6 +1834,19 @@ impl RunExecutor {
                                 },
                             ));
                         }
+                    }
+                }
+                while next_budget_idx < classified.len() {
+                    if classified[next_budget_idx].6.is_mutating() {
+                        next_budget_idx += 1;
+                        continue;
+                    }
+                    if let Some((_, _, tool_name, outcome)) = results[next_budget_idx].as_mut() {
+                        let name_copy = tool_name.clone();
+                        let _ = inc_image_gate.admit_in_source_order(outcome, &name_copy, None);
+                        next_budget_idx += 1;
+                    } else {
+                        break;
                     }
                 }
             }
@@ -1474,6 +2033,7 @@ impl RunExecutor {
                                     "guard_key": guard_key,
                                     "reason": reason,
                                 }),
+                                images: Vec::new(),
                                 safe_error: Some(json!({"code": "credential_lane_suspended", "guard_key": guard_key})),
                                 effect_claim_id: None,
                                 duration_ms: 0,
@@ -1491,6 +2051,7 @@ impl RunExecutor {
                                 "code": "credential_lane_open",
                                 "guard_key": guard_key,
                             }),
+                            images: Vec::new(),
                             safe_error: Some(json!({"code": "credential_lane_open", "guard_key": guard_key})),
                             effect_claim_id: None,
                             duration_ms: 0,
@@ -1513,6 +2074,7 @@ impl RunExecutor {
                                 "limit": limit,
                                 "used": used,
                             }),
+                            images: Vec::new(),
                             safe_error: Some(json!({"code": "daily_mutation_cap_exceeded", "guard_key": guard_key})),
                             effect_claim_id: None,
                             duration_ms: 0,
@@ -1548,6 +2110,7 @@ impl RunExecutor {
                                 status: "succeeded".to_string(),
                                 is_error: false,
                                 output: out,
+                                images: Vec::new(),
                                 safe_error: None,
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
@@ -1566,6 +2129,7 @@ impl RunExecutor {
                                     "effect_claim_id": effect_claim_id,
                                     "reason": "existing final reply claim is ambiguous; refusing to auto-replay",
                                 }),
+                                images: Vec::new(),
                                 safe_error: Some(json!({"code": "ambiguous_existing_final_reply"})),
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
@@ -1584,6 +2148,7 @@ impl RunExecutor {
                                     "effect_claim_id": effect_claim_id,
                                     "reason": "final reply claim was reconciled as not_executed",
                                 }),
+                                images: Vec::new(),
                                 safe_error: Some(json!({"code": "reconciled_not_executed"})),
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
@@ -1601,6 +2166,7 @@ impl RunExecutor {
                                     "waiting_confirmation": true,
                                     "effect_claim_id": effect_claim_id,
                                 }),
+                                images: Vec::new(),
                                 safe_error: None,
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
@@ -1619,6 +2185,7 @@ impl RunExecutor {
                                     "effect_claim_id": effect_claim_id,
                                     "reason": "existing pending final reply claim targets a different tool or arguments",
                                 }),
+                                images: Vec::new(),
                                 safe_error: Some(json!({"code": "final_reply_action_mismatch"})),
                                 effect_claim_id: Some(effect_claim_id),
                                 duration_ms: 0,
@@ -1889,10 +2456,14 @@ impl RunExecutor {
                 return Ok(ExecutionOutcome::LeaseLost);
             }
 
-            // 3c. Build source-ordered ToolResults & audit rows, then commit ATOMICALLY with turn_count
-            // and optional parked status!
-            let mut result_blocks = Vec::with_capacity(classified.len());
-            let mut audits = Vec::with_capacity(classified.len());
+            // 3c. Build source-ordered ToolResults & audit rows using the shared two-pass combined
+            // request-byte budget gate (R3-6: accounts for ALL text outputs in mixed batches before
+            // accepting images), then commit ATOMICALLY with turn_count and optional parked status!
+            let mut prepared_calls = Vec::with_capacity(classified.len());
+            let mut batch_names: Vec<String> = Vec::with_capacity(classified.len());
+            let mut batch_outcomes: Vec<ToolCallOutcome> = Vec::with_capacity(classified.len());
+            let mut batch_outputs: Vec<Value> = Vec::with_capacity(classified.len());
+
             for (idx, call_id, prov_id, name, _canon, args, eff) in classified {
                 let (_, _, _, outcome) = results[idx].take().unwrap_or_else(|| {
                     (
@@ -1925,7 +2496,45 @@ impl RunExecutor {
                     &locked_secrets,
                 )
                 .await;
-                let safe_output = projected.safe_output;
+                prepared_calls.push((
+                    call_id,
+                    prov_id,
+                    name.clone(),
+                    unique_tc_id,
+                    effective_args,
+                    args_sha,
+                    projected.harness_offloaded_path,
+                ));
+                batch_names.push(name);
+                batch_outcomes.push(outcome);
+                batch_outputs.push(projected.safe_output);
+            }
+
+            enforce_provider_tool_batch_image_limits(
+                retained_turn_images,
+                &mut batch_outputs,
+                &mut batch_outcomes,
+                &batch_names,
+                &model_spec,
+            );
+            enforce_tool_batch_image_budget(
+                &mut batch_outputs,
+                &mut batch_outcomes,
+                &batch_names,
+                base_request_bytes,
+                tool_loop_request_cap,
+                &model_spec.model,
+            );
+
+            let mut result_blocks = Vec::with_capacity(prepared_calls.len());
+            let mut audits = Vec::with_capacity(prepared_calls.len());
+            for (
+                (call_id, prov_id, name, unique_tc_id, effective_args, args_sha, offloaded_path),
+                (outcome, safe_output),
+            ) in prepared_calls
+                .into_iter()
+                .zip(batch_outcomes.into_iter().zip(batch_outputs))
+            {
                 let safe_error = outcome
                     .safe_error
                     .as_ref()
@@ -1943,10 +2552,27 @@ impl RunExecutor {
                     status: outcome.status,
                     safe_output: Some(safe_output.clone()),
                     safe_error,
-                    harness_offloaded_path: projected.harness_offloaded_path,
+                    harness_offloaded_path: offloaded_path,
                     effect_claim_id: outcome.effect_claim_id,
                     duration_ms: Some(outcome.duration_ms),
                 });
+
+                let safe_images: Vec<ImageContent> = outcome
+                    .images
+                    .into_iter()
+                    .map(|img| ImageContent {
+                        media_type: img.media_type,
+                        data_base64: img.data_base64,
+                        detail: img.detail,
+                        source_path: img
+                            .source_path
+                            .as_deref()
+                            .map(|sp| redact_sensitive_text_with_secrets(sp, &secret_refs)),
+                        width: img.width,
+                        height: img.height,
+                        is_animated: img.is_animated,
+                    })
+                    .collect();
 
                 result_blocks.push(ContentBlock::ToolResult {
                     call_id,
@@ -1954,12 +2580,13 @@ impl RunExecutor {
                     tool_name: name,
                     is_error: outcome.is_error,
                     content: safe_output,
+                    images: safe_images,
                 });
             }
 
             let res_json = serde_json::to_value(&result_blocks)
                 .map_err(|e| EngineError::Invariant(e.to_string()))?;
-            let est = (res_json.to_string().len() / 4).max(1) as i32;
+            let est = estimate_content_blocks_tokens(&result_blocks).min(i32::MAX as u64) as i32;
             let next_turn = turn_index + 1;
 
             // ReconciliationRequired ALWAYS beats cancel; cancel beats WaitingConfirmation!
@@ -2024,6 +2651,16 @@ impl RunExecutor {
                 return Ok(outcome);
             }
 
+            // G1 + AH7: Always update BOTH pinned dropped-slot and retained-reasoning sets after
+            // every tool step so later evictions and historical reasoning decisions inside
+            // multi-turn tool loops stay carried forward byte-identically, while resetting
+            // per-turn 413 retry overrides cleanly.
+            pinned_dropped_slots = Some(turn_dropped_slots);
+            pinned_retained_reasoning_seqs = Some(turn_retained_reasoning_seqs);
+            db_image_b64_cap_override = None;
+            replay_byte_cap_override = None;
+            max_hist_images_override = None;
+            payload_shrink_retries = 0;
             turn_index = next_turn;
         }
     }
@@ -2107,12 +2744,11 @@ impl RunExecutor {
         turn_index: &mut i32,
     ) -> Result<Option<ExecutionOutcome>, EngineError> {
         let scope = UserScope::new(&lease.user_email, authority);
-        let window = self
+        let Some(last_row) = self
             .db
-            .load_active_primary_window(&scope, lease.conversation_id)
-            .await?;
-
-        let Some(last_row) = window.rows.last() else {
+            .load_latest_active_primary_row(&scope, lease.conversation_id)
+            .await?
+        else {
             return Ok(None);
         };
         if last_row.role != TranscriptRole::ToolCall {
@@ -2195,6 +2831,7 @@ impl RunExecutor {
                 tool_name: name,
                 is_error: true,
                 content: safe_out,
+                images: Vec::new(),
             });
         }
 
@@ -2395,6 +3032,7 @@ fn synthetic_cancelled_outcome(tool_name: &str, effect_class: EffectClass) -> To
             "reason": "run cancelled before tool dispatch",
             "tool": tool_name,
         }),
+        images: Vec::new(),
         safe_error: Some(json!({"code": "aborted_before_dispatch"})),
         effect_claim_id: None,
         duration_ms: 0,
@@ -2419,6 +3057,7 @@ fn synthetic_denied_outcome(
             "reason": reason,
             "tool": tool_name,
         }),
+        images: Vec::new(),
         safe_error: Some(json!({"code": "unauthorized_tool_dispatch", "reason": reason})),
         effect_claim_id: None,
         duration_ms: 0,
@@ -2438,6 +3077,7 @@ fn synthetic_steered_final_reply_outcome(tool_name: &str) -> ToolCallOutcome {
             "reason": "new steering instruction arrived before final reply dispatch; read the steer and re-evaluate before replying",
             "tool": tool_name,
         }),
+        images: Vec::new(),
         safe_error: Some(json!({"code": "steered_before_final_reply"})),
         effect_claim_id: None,
         duration_ms: 0,

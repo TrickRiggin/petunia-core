@@ -103,8 +103,7 @@ pub fn extract_confirmation_tokens(text: &str) -> HashSet<String> {
         let parts: Vec<&str> = cleaned_line.split_whitespace().collect();
         if parts.len() == 2
             && parts[0].eq_ignore_ascii_case("CONFIRM")
-            && parts[1].len() == 64
-            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+            && petunia_types::is_confirmation_token_hex(parts[1])
         {
             saw_any_line = true;
             out.insert(parts[1].to_ascii_lowercase());
@@ -1425,8 +1424,13 @@ impl PetuniaDb {
         conversation_id: Uuid,
         user_email: &str,
     ) -> Result<HashSet<String>, DbError> {
-        let rows = sqlx::query(
-            "SELECT t.role, t.content, t.provider_metadata, req.ingested_untrusted_external
+        // Strip canonical inline image base64 inside Postgres while keeping non-text `"type":"image"`
+        // block markers intact so confirmation grammar still rejects mixed image+CONFIRM messages
+        // without transferring historical image megabytes on every tool batch.
+        let rows = sqlx::query(concat!(
+            "SELECT t.role, ",
+            sql_strip_canonical_inline_images!("t.content"),
+            " AS content, t.provider_metadata, req.ingested_untrusted_external
              FROM transcripts t
              JOIN runs r ON r.run_id = t.run_id
              JOIN requests req ON req.request_id = r.request_id
@@ -1434,8 +1438,8 @@ impl PetuniaDb {
                AND r.user_email = $2
                AND t.run_kind = 'primary'
                AND t.role IN ('user', 'steer')
-             ORDER BY t.seq ASC",
-        )
+             ORDER BY t.seq ASC"
+        ))
         .bind(conversation_id)
         .bind(user_email)
         .fetch_all(&self.pool)

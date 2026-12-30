@@ -13,7 +13,9 @@ pub use replay::{
     ReplayRunner,
 };
 
-use axum::extract::{Path, Query, State};
+use axum::body::{to_bytes, Body};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::CONTENT_LENGTH;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,7 +27,8 @@ use petunia_sandbox::{ProfileKeyProvider, SandboxBackend};
 use petunia_types::{
     canonical_json_sha256, normalize_bearer_secret, redact_sensitive_text,
     redact_sensitive_text_with_secrets, sanitize_safe_output_with_secrets,
-    sandbox_profile_for_email, sha256_hex, Authority, PetuniaConfig, UserStatus,
+    sandbox_profile_for_email, sha256_hex, Authority, ContentBlock, ModelSpec,
+    PetuniaConfig, UserStatus,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -196,11 +199,242 @@ impl CompatHermesState {
         Ok(user)
     }
 
-    fn default_model_for_authority(&self, authority: Authority) -> &str {
+    fn model_spec_for_authority(&self, authority: Authority) -> &ModelSpec {
         match authority {
-            Authority::Executive | Authority::Admin => &self.config.roles.executive.model,
-            Authority::Employee => &self.config.roles.employee.model,
+            Authority::Executive | Authority::Admin => &self.config.roles.executive,
+            Authority::Employee => &self.config.roles.employee,
         }
+    }
+
+    fn default_model_for_authority(&self, authority: Authority) -> &str {
+        &self.model_spec_for_authority(authority).model
+    }
+}
+
+struct ParsedCompatInput {
+    text: String,
+    blocks: Option<petunia_types::ValidatedUserBlocks>,
+}
+
+/// Parses `input` on `POST /p/<profile>/v1/runs`:
+/// - Plain non-empty string -> `(text, None)` (exact legacy Hermes contract).
+/// - Non-empty JSON array of multimodal content blocks (`input_text`/`text`,
+///   `input_image`/`image_url`/`image` with inline base64 or `data:` URI) -> `(plain_summary, Some(blocks))`,
+///   bounded by provider-specific formats, per-image size, and request-byte budgets.
+fn parse_compat_run_input(
+    val: &Value,
+    target_model: &ModelSpec,
+    max_image_bytes: usize,
+    max_request_bytes: usize,
+) -> Result<ParsedCompatInput, (&'static str, String)> {
+    match val {
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Err(("empty_input", "input must be a non-empty string".to_string()))
+            } else {
+                Ok(ParsedCompatInput {
+                    text: s.clone(),
+                    blocks: None,
+                })
+            }
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err((
+                    "empty_input",
+                    "input array must contain at least one text or image block".to_string(),
+                ));
+            }
+            let mut builder = petunia_types::ValidatedUserBlocksBuilder::with_capacity(items.len());
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut image_count: usize = 0;
+            let mut total_payload_bytes: usize = 0;
+
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    return Err((
+                        "invalid_input_block",
+                        "each input array element must be a JSON object".to_string(),
+                    ));
+                };
+                let block_type = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                match block_type {
+                    "text" | "input_text" => {
+                        let Some(text) = obj.get("text").and_then(Value::as_str) else {
+                            return Err((
+                                "invalid_input_block",
+                                "text block requires string 'text' field".to_string(),
+                            ));
+                        };
+                        if !text.trim().is_empty() {
+                            total_payload_bytes = total_payload_bytes.saturating_add(text.len());
+                            text_parts.push(text.to_string());
+                            builder.push_text(text);
+                        }
+                    }
+                    "input_image" | "image_url" | "image" => {
+                        image_count += 1;
+                        let (raw_payload, declared_mime, detail_opt) = match block_type {
+                            "input_image" | "image_url" => {
+                                let top_detail = obj
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string);
+                                match obj.get("image_url") {
+                                    Some(Value::String(u)) => (u.as_str(), None, top_detail),
+                                    Some(Value::Object(iu)) => {
+                                        let Some(u) = iu.get("url").and_then(Value::as_str) else {
+                                            return Err((
+                                                "invalid_image",
+                                                "image_url object requires string 'url'".to_string(),
+                                            ));
+                                        };
+                                        let d = iu
+                                            .get("detail")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string)
+                                            .or(top_detail);
+                                        (u, None, d)
+                                    }
+                                    _ => {
+                                        return Err((
+                                            "invalid_image",
+                                            "image block requires 'image_url' data URI".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Supports both Anthropic `{"type":"image","source":{"type":"base64","media_type":...,"data":...}}`
+                                // and canonical `{"type":"image","media_type":...,"data_base64":...}`.
+                                let detail = obj
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string);
+                                if let Some(src) = obj.get("source").and_then(Value::as_object) {
+                                    let src_type = src
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if src_type != "base64" {
+                                        return Err((
+                                            "invalid_image",
+                                            "image source.type must be 'base64'".to_string(),
+                                        ));
+                                    }
+                                    let Some(data) = src.get("data").and_then(Value::as_str) else {
+                                        return Err((
+                                            "invalid_image",
+                                            "image source requires string 'data'".to_string(),
+                                        ));
+                                    };
+                                    let mime = src.get("media_type").and_then(Value::as_str);
+                                    (data, mime, detail)
+                                } else if let Some(data) =
+                                    obj.get("data_base64").and_then(Value::as_str)
+                                {
+                                    let mime = obj.get("media_type").and_then(Value::as_str);
+                                    (data, mime, detail)
+                                } else {
+                                    return Err((
+                                        "invalid_image",
+                                        "image block requires base64 'source' or 'data_base64'"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        };
+                        let source_path = obj
+                            .get("source_path")
+                            .or_else(|| obj.get("name"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let img = builder
+                            .push_image_from_base64_or_data_uri(
+                                raw_payload,
+                                declared_mime,
+                                max_image_bytes,
+                                detail_opt,
+                                source_path,
+                            )
+                            .map_err(|msg| ("invalid_image", msg))?;
+                        let is_anim = img.is_animated.unwrap_or_else(|| {
+                            petunia_types::is_animated_gif_base64(
+                                &img.media_type,
+                                &img.data_base64,
+                            )
+                        });
+                        target_model
+                            .validate_image_support(&img.media_type, is_anim, false)
+                            .map_err(|msg| ("unsupported_image_format", msg))?;
+                        total_payload_bytes =
+                            total_payload_bytes.saturating_add(img.data_base64.len() + 128);
+                        if total_payload_bytes > max_request_bytes {
+                            return Err((
+                                "payload_too_large",
+                                format!(
+                                    "inline multimodal payload ({total_payload_bytes} bytes) exceeds the configured provider request limit ({max_request_bytes} bytes)"
+                                ),
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err((
+                            "invalid_input_block",
+                            format!("unsupported input block type '{other}'"),
+                        ));
+                    }
+                }
+            }
+
+            if builder.is_empty() {
+                return Err((
+                    "empty_input",
+                    "input must contain at least one non-empty text or image block".to_string(),
+                ));
+            }
+            // B4 + D7: Enforce provider pixel-dimension, patch, and detail rules against the
+            // actual total uploaded image count.
+            for blk in builder.blocks() {
+                if let ContentBlock::Image {
+                    detail,
+                    width: Some(w),
+                    height: Some(h),
+                    ..
+                } = blk
+                {
+                    target_model
+                        .validate_image_dimensions_with_detail(
+                            *w,
+                            *h,
+                            detail.as_deref(),
+                            image_count,
+                        )
+                        .map_err(|msg| ("image_dimensions_exceeded", msg))?;
+                }
+            }
+            let validated_blocks = builder
+                .finish()
+                .map_err(|msg| ("empty_input", msg))?;
+            let summary = if text_parts.is_empty() {
+                format!("[{image_count} inline image(s)]")
+            } else {
+                text_parts.join("\n")
+            };
+            Ok(ParsedCompatInput {
+                text: summary,
+                blocks: Some(validated_blocks),
+            })
+        }
+        _ => Err((
+            "empty_input",
+            "input must be a non-empty string or multimodal content array".to_string(),
+        )),
     }
 }
 
@@ -216,7 +450,12 @@ pub fn compat_router(state: Arc<CompatHermesState>) -> Router {
             get(ensure_profile_probe).post(ensure_profile_enroll),
         )
         .route("/p/{profile}/v1/capabilities", get(profile_capabilities))
-        .route("/p/{profile}/v1/runs", post(submit_profile_run))
+        .route(
+            "/p/{profile}/v1/runs",
+            // Disable Axum's pre-handler body buffering cap; `submit_profile_run` authenticates
+            // strictly from headers first, then stream-reads bounded to the profile's model budget.
+            post(submit_profile_run).layer(DefaultBodyLimit::disable()),
+        )
         .route("/p/{profile}/v1/runs/{run_id}", get(get_profile_run))
         .route("/p/{profile}/v1/runs/{run_id}/stop", post(stop_profile_run))
         .route(
@@ -566,13 +805,26 @@ async fn submit_profile_run(
     State(state): State<Arc<CompatHermesState>>,
     Path(profile): Path<String>,
     headers: HeaderMap,
-    Json(raw_body): Json<Value>,
+    body: Body,
 ) -> Response {
+    // Authenticate strictly from request headers BEFORE reading any body bytes so unauthenticated
+    // callers can never force the server to buffer large multimodal payloads.
     let user = match state.authenticate_profile(&profile, &headers).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
 
+    let active_model = state.model_spec_for_authority(user.authority);
+    let max_req_bytes = active_model
+        .effective_max_request_body_bytes(state.config.compaction.max_request_body_bytes);
+    let max_img_bytes = active_model.effective_max_inline_image_bytes(
+        state.config.compaction.max_inline_image_bytes,
+        state.config.compaction.max_request_body_bytes,
+    );
+
+    // Validate Idempotency-Key from headers BEFORE reading body bytes so we can detect an
+    // existing admission (C2) and replay it cleanly even if the profile switched to a provider
+    // with stricter image format or request-byte limits since the original admission.
     let idem_raw = match headers.get("Idempotency-Key") {
         Some(v) => match v.to_str() {
             Ok(s) => s,
@@ -597,6 +849,70 @@ async fn submit_profile_run(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_idempotency_key", msg),
     };
 
+    // D5: Propagate transient DB errors as retryable 503 Service Unavailable (never swallow as
+    // `false`, which would turn an identical retry after a provider switch into a misleading 413!).
+    let has_existing_idem = match state
+        .db
+        .has_compat_hermes_idempotency_key(&profile, idempotency_key)
+        .await
+    {
+        Ok(exists) => exists,
+        Err(e) => {
+            warn!(error = %state.redact_text(&e.to_string()), "compat_hermes idempotency pre-check failed");
+            return state.json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "failed to verify idempotency key; retry shortly",
+            );
+        }
+    };
+    // For brand-new admissions enforce the active profile's cap immediately; for an existing
+    // idempotency key allow up to the highest supported provider budget (120 MiB) so an identical
+    // retry after switching to a smaller-budget provider (e.g. OpenAI -> Gemini) still hashes and
+    // replays the existing run instead of falsely returning 413/400.
+    let body_read_cap = if has_existing_idem {
+        max_req_bytes.max(120 * 1024 * 1024)
+    } else {
+        max_req_bytes
+    };
+
+    if let Some(cl_val) = headers.get(CONTENT_LENGTH)
+        && let Ok(cl_str) = cl_val.to_str()
+        && let Ok(cl) = cl_str.trim().parse::<usize>()
+        && cl > body_read_cap
+    {
+        return state.json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            &format!(
+                "request body ({cl} bytes) exceeds the configured provider request limit ({max_req_bytes} bytes)"
+            ),
+        );
+    }
+
+    let raw_bytes = match to_bytes(body, body_read_cap).await {
+        Ok(b) => b,
+        Err(_) => {
+            return state.json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                &format!(
+                    "request body exceeds the configured provider request limit ({max_req_bytes} bytes)"
+                ),
+            );
+        }
+    };
+    let raw_body: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                &format!("request body must be valid JSON: {e}"),
+            );
+        }
+    };
+
     let Some(body_obj) = raw_body.as_object() else {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -614,15 +930,12 @@ async fn submit_profile_run(
         }
     }
 
-    let input_raw = match body_obj.get("input") {
-        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
-        _ => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "empty_input",
-                "input must be a non-empty string",
-            );
-        }
+    let Some(input_val) = body_obj.get("input") else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "empty_input",
+            "input must be a non-empty string or multimodal content array",
+        );
     };
 
     let session_id = match body_obj.get("session_id") {
@@ -673,10 +986,59 @@ async fn submit_profile_run(
 
     let payload_sha256 = canonical_json_sha256(&json!({
         "profile": profile,
-        "input": input_raw,
+        "input": input_val,
         "session_id": session_id,
         "session_key": session_key,
     }));
+
+    // C2 + D5: Compare existing admission fingerprint BEFORE applying new-run provider
+    // restrictions so identical retries replay cleanly after a provider switch; propagate transient
+    // DB errors as retryable 503 and share outcome-to-HTTP response mapping.
+    match state
+        .db
+        .lookup_compat_hermes_idempotency(&profile, &user.email, idempotency_key, &payload_sha256)
+        .await
+    {
+        Ok(Some(outcome)) => return compat_submit_outcome_response(outcome),
+        Ok(None) => {}
+        Err(DbError::Forbidden(msg)) => {
+            return json_error(StatusCode::FORBIDDEN, "user_disabled", &msg);
+        }
+        Err(e) => {
+            warn!(error = %state.redact_text(&e.to_string()), "compat_hermes idempotency lookup failed");
+            return state.json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "failed to verify idempotency key; retry shortly",
+            );
+        }
+    }
+
+    if raw_bytes.len() > max_req_bytes {
+        return state.json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            &format!(
+                "request body ({} bytes) exceeds the configured provider request limit ({max_req_bytes} bytes)",
+                raw_bytes.len()
+            ),
+        );
+    }
+
+    let ParsedCompatInput {
+        text: input_text,
+        blocks: initial_blocks,
+    } = match parse_compat_run_input(input_val, active_model, max_img_bytes, max_req_bytes) {
+        Ok(parsed) => parsed,
+        Err((code, msg)) => {
+            let status = if code == "payload_too_large" {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return state.json_error(status, code, &msg);
+        }
+    };
 
     match state
         .db
@@ -685,14 +1047,31 @@ async fn submit_profile_run(
             user_email: &user.email,
             idempotency_key,
             payload_sha256: &payload_sha256,
-            input_text: input_raw,
+            input_text: &input_text,
+            initial_blocks: None,
+            validated_blocks: initial_blocks.as_ref(),
             session_id: &session_id,
             session_key: &session_key,
             max_concurrent_runs: state.max_concurrent_runs,
         })
         .await
     {
-        Ok(CompatSubmitOutcome::Started(acc)) => {
+        Ok(outcome) => compat_submit_outcome_response(outcome),
+        Err(DbError::Forbidden(msg)) => json_error(StatusCode::FORBIDDEN, "user_disabled", &msg),
+        Err(e) => {
+            warn!(error = %state.redact_text(&e.to_string()), "compat submit_run failed");
+            state.json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "submit_failed",
+                "failed to submit compat run",
+            )
+        }
+    }
+}
+
+fn compat_submit_outcome_response(outcome: CompatSubmitOutcome) -> Response {
+    match outcome {
+        CompatSubmitOutcome::Started(acc) => {
             let mut resp = (
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -711,7 +1090,7 @@ async fn submit_profile_run(
             );
             resp
         }
-        Ok(CompatSubmitOutcome::Replayed(acc)) => {
+        CompatSubmitOutcome::Replayed(acc) => {
             let mut resp = (
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -730,12 +1109,12 @@ async fn submit_profile_run(
             );
             resp
         }
-        Ok(CompatSubmitOutcome::PayloadConflict) => json_error(
+        CompatSubmitOutcome::PayloadConflict => json_error(
             StatusCode::CONFLICT,
             "idempotency_key_conflict",
             "idempotency key was already used with a different request payload",
         ),
-        Ok(CompatSubmitOutcome::RateLimited) => {
+        CompatSubmitOutcome::RateLimited => {
             let mut resp = json_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -746,15 +1125,6 @@ async fn submit_profile_run(
                 HeaderValue::from_static("5"),
             );
             resp
-        }
-        Err(DbError::Forbidden(msg)) => json_error(StatusCode::FORBIDDEN, "user_disabled", &msg),
-        Err(e) => {
-            warn!(error = %state.redact_text(&e.to_string()), "compat submit_run failed");
-            state.json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "submit_failed",
-                "failed to submit compat run",
-            )
         }
     }
 }
